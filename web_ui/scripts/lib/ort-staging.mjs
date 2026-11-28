@@ -21,7 +21,7 @@
  *     bytes. Otherwise the packaged runtime and the manifest checksums would
  *     describe a runtime the app no longer loads.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 /** ORT ships `.wasm` binaries and `ort-*.mjs` loaders next to them. */
@@ -51,5 +51,19 @@ export function stageOnnxRuntimeWasm({ candidateDirs, destDir }) {
       copied++;
     }
   }
+
+  // A destination file that this run did NOT stage is a leftover from an
+  // earlier build (possibly a different onnxruntime-web version). Nothing else
+  // writes into public/models/ort/ - this staging directory is the only writer
+  // - so such a file is stale: leaving it in place would let the packaging
+  // checksum pass describe a runtime the installed packages no longer offer.
+  // Removing it makes the build fail loudly instead (the manifest requires the
+  // runtime artifacts by name).
+  for (const entry of readdirSync(destDir)) {
+    if (!ORT_ARTIFACT_PATTERN.test(entry)) continue;
+    if (stagedThisRun.has(entry)) continue;
+    rmSync(join(destDir, entry), { force: true });
+  }
+
   return copied;
 }

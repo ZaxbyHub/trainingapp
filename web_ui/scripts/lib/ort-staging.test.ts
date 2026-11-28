@@ -80,9 +80,21 @@ describe('stageOnnxRuntimeWasm', () => {
 
     expect(copied).toBe(1);
     expect(readFileSync(join(dest, 'ort-wasm-simd-threaded.asyncify.wasm'), 'utf8')).toBe('current wasm');
-    // A file the current packages do not offer is left alone (it belongs to a
-    // different tool), but nothing in the CURRENT set may survive stale.
-    expect(readFileSync(join(dest, 'ort-wasm-simd-threaded.jsep.mjs'), 'utf8')).toBe('stale loader');
+    // A file the CURRENT packages no longer offer is a leftover of an earlier
+    // build: this staging directory is the only writer, so it must not survive
+    // into the packaged runtime (or its checksums).
+    expect(() => readFileSync(join(dest, 'ort-wasm-simd-threaded.jsep.mjs'), 'utf8')).toThrow();
+  });
+
+  test('a leftover that is not an ORT artifact is left alone', () => {
+    const current = join(root, 'onnxruntime-web');
+    const dest = join(root, 'dest');
+    write(current, 'ort-wasm-simd-threaded.asyncify.wasm', 'current wasm');
+    write(dest, 'NOTES.txt', 'not an artifact');
+
+    stageOnnxRuntimeWasm({ candidateDirs: [current], destDir: dest });
+
+    expect(readFileSync(join(dest, 'NOTES.txt'), 'utf8')).toBe('not an artifact');
   });
 
   test('files that are not ORT artifacts are never staged', () => {
