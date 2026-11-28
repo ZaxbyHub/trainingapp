@@ -86,6 +86,18 @@ describe('stageOnnxRuntimeWasm', () => {
     expect(() => readFileSync(join(dest, 'ort-wasm-simd-threaded.jsep.mjs'), 'utf8')).toThrow();
   });
 
+  test('when nothing could be staged, a hand-copied artifact survives', () => {
+    const dest = join(root, 'dest');
+    // The operator copied the runtime in by hand (what the prepare-models
+    // warning tells them to do) and no package offers it in this environment.
+    write(dest, 'ort-wasm-simd-threaded.asyncify.wasm', 'hand-copied wasm');
+
+    const copied = stageOnnxRuntimeWasm({ candidateDirs: [join(root, 'missing')], destDir: dest });
+
+    expect(copied).toBe(0);
+    expect(readFileSync(join(dest, 'ort-wasm-simd-threaded.asyncify.wasm'), 'utf8')).toBe('hand-copied wasm');
+  });
+
   test('a leftover that is not an ORT artifact is left alone', () => {
     const current = join(root, 'onnxruntime-web');
     const dest = join(root, 'dest');

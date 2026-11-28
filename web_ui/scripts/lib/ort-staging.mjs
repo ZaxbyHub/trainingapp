@@ -59,10 +59,17 @@ export function stageOnnxRuntimeWasm({ candidateDirs, destDir }) {
   // checksum pass describe a runtime the installed packages no longer offer.
   // Removing it makes the build fail loudly instead (the manifest requires the
   // runtime artifacts by name).
-  for (const entry of readdirSync(destDir)) {
-    if (!ORT_ARTIFACT_PATTERN.test(entry)) continue;
-    if (stagedThisRun.has(entry)) continue;
-    rmSync(join(destDir, entry), { force: true });
+  //
+  // Only when this run staged something: when NOTHING could be staged (no
+  // onnxruntime-web in node_modules) the directory may hold files the operator
+  // copied in by hand - exactly what the warning in prepare-models.mjs tells
+  // them to do - and those must survive.
+  if (copied > 0) {
+    for (const entry of readdirSync(destDir)) {
+      if (!ORT_ARTIFACT_PATTERN.test(entry)) continue;
+      if (stagedThisRun.has(entry)) continue;
+      rmSync(join(destDir, entry), { force: true });
+    }
   }
 
   return copied;
