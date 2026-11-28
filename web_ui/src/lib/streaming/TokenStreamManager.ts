@@ -158,6 +158,7 @@ export class TokenStreamManager {
         this.flushTimerKind = null;
         this.flushBuffer();
       });
+      this.flushTimerKind = "raf";
     }
   }
 
@@ -322,10 +323,10 @@ export class TokenStreamManager {
    */
   private clearFlushTimer(): void {
     if (this.flushTimer !== null) {
-      // jsdom 31 rejects clearing a RAF handle with clearTimeout (and vice
-      // versa), so cancel through the canceller matching how it was scheduled.
+      // vitest's fake-timers type-check distinguishes timer handle types, and
+      // jsdom keeps timer and RAF id spaces separate; use the matching canceller.
       if (this.flushTimerKind === "timeout") clearTimeout(this.flushTimer);
-      else cancelAnimationFrame(this.flushTimer);
+      else if (this.flushTimerKind === "raf") cancelAnimationFrame(this.flushTimer);
       this.flushTimer = null;
       this.flushTimerKind = null;
     }

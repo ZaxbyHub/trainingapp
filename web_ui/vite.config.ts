@@ -5,13 +5,13 @@ import path from 'path';
 
 /**
  * Vite plugin to handle edgevec WASM package internal imports.
- * edgevec's JS bundle imports from ./snippets/ which may not resolve
- * during Rollup production builds. edgevec 0.6.0 shipped without snippets/;
- * edgevec 0.9.0 ships its OWN snippets backend with a different IndexedDB
- * schema. The stub below is kept intentionally so the app's Clear-Cache and
- * profile code keep one storage contract; the divergence is pinned by
- * src/lib/search/edgevec-backend-parity.test.ts and is an owner decision
- * (ASK-D3), not a claimed parity with the shipped 0.9 backend.
+ * edgevec's JS bundle imports from ./snippets/; Vite 8's resolver otherwise
+ * picks edgevec 0.9's shipped backend before this stub. edgevec 0.6.0 shipped
+ * without snippets/; edgevec 0.9.0 ships its OWN snippets backend with a
+ * different IndexedDB schema. The pre-enforced stub below is kept intentionally
+ * so the app's Clear-Cache and profile code keep one storage contract; the
+ * divergence is pinned by src/lib/search/edgevec-backend-parity.test.ts and is
+ * an owner decision (ASK-D3), not a claimed parity with the shipped 0.9 backend.
  *
  * Contract note (F17): the stub must match the real edgevec backend's miss
  * behavior. The real IndexedDbBackend lives at the content-addressed snippet
@@ -29,6 +29,7 @@ export function edgevecSnippetPlugin(): Plugin {
   const VIRTUAL_SNIPPET_ID = '\0edgevec-snippet';
   return {
     name: 'edgevec-snippet-stub',
+    enforce: 'pre',
     resolveId(source, importer) {
       if (source.startsWith('./snippets/') && importer?.includes('edgevec')) {
         return VIRTUAL_SNIPPET_ID;

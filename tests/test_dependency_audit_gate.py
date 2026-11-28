@@ -193,6 +193,11 @@ def test_expired_allowlist_entry_exits_one():
     assert rc == audit_gate.EXIT_ADVISORY, "expired entries must NOT clear the findings"
 
 
+def test_shipped_allowlist_parses_and_has_no_entries():
+    allowlist = json.loads(ALLOWLIST.read_text(encoding="utf-8"))
+    assert allowlist["entries"] == []
+
+
 def test_inherited_via_string_cleared_by_parent_entry_only():
     # transformers high, via [STR:sharp] only: cleared iff sharp's advisories
     # are (id,package)-allowlisted; removing those entries re-offends.

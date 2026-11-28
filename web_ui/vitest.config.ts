@@ -21,20 +21,10 @@ export default defineConfig({
     // (matchMedia, IntersectionObserver) once for every test file.
     setupFiles: ['./src/test/setup.ts'],
     css: true,
-    // Pool/memory tuning: the default `vitest run` OOMs because some test files
-    // accumulate memory (mocked model pipelines, large fixtures). The effective
-    // OOM protection comes from `maxForks: 2` + `isolate: true` (each test file
-    // gets a FRESH fork, so cross-file leaks can't compound and a leaky file's
-    // fork is discarded after it). `memoryLimit: '3GB'` is a latent backstop:
-    // note that for `pool: 'forks'`, vitest does not currently forward
-    // `memoryLimit` to tinypool's `maxMemoryLimitBeforeRecycle`, AND `isolate:
-    // true` short-circuits tinypool's recycle check — so the value is not
-    // reached today. It is set correctly (string unit — a bare number is raw
-    // bytes per tinypool) so that if `pool` or `isolate` changes, the limit
-    // becomes active at the intended size rather than ~3KB.
+    // Run at most two fork workers concurrently. `isolate: true` gives each
+    // test file its own module environment; it does not impose a memory limit.
     pool: 'forks',
-    // vitest 5 removed poolOptions; the fork cap and isolation are top-level
-    // options now. Keep the same OOM-protection contract at the new surface.
+    // vitest 5 exposes the worker cap at the top level.
     maxWorkers: 2,
     isolate: true,
     // vitest 5 flipped clearMocks to true and changed mockReset to restore the

@@ -301,8 +301,8 @@ function prepareOnnxRuntimeWasm() {
 
   if (copied === 0) {
     warn(
-      'no ONNX Runtime JSEP .wasm files found in node_modules. Run `npm install` first, ' +
-        'or copy ort-wasm-simd-threaded.jsep.wasm (and ort-wasm-simd-threaded.jsep.mjs) ' +
+      'no ONNX Runtime .wasm files found in node_modules. Run `npm install` first, ' +
+        'or copy ort-wasm-simd-threaded.asyncify.wasm (and ort-wasm-simd-threaded.asyncify.mjs) ' +
         'into public/models/ort/ manually. The app will not embed offline without them.'
     );
   } else {

@@ -625,14 +625,12 @@ function flushRafFrames(frames = 3): Promise<void> {
 async function waitForPartialContent(
   getMessages: () => ChatMessage[],
   partialToken: string,
-  // jsdom 31 schedules requestAnimationFrame on a slower cadence than jsdom 25.
-  maxIters = 160
+  maxIters = 40
 ): Promise<void> {
   for (let i = 0; i < maxIters; i++) {
     await Promise.resolve();
     await Promise.resolve();
     await flushRafFrames(2);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const msgs = getMessages();
     const has = msgs.some(
       (m) => m.role === 'assistant' && typeof m.content === 'string' && m.content.includes(partialToken)
@@ -828,7 +826,7 @@ describe('ChatPage PRR-001: switch mid-stream PERSISTS the partial turn to the o
  * cancelActiveStream().
  *
  * Timing approach (deterministic, no brittle microtask counts):
- *   - We use FAKE TIMERS so the RAF that TokenStreamManager.pushToken schedules
+ *   - We stub requestAnimationFrame for this test so TokenStreamManager's RAF
  *     does NOT auto-fire. Tokens therefore stay buffered in tokenBuffer and
  *     never reach onToken/messagesRef during streaming.
  *   - We push several tokens (they buffer).
@@ -840,8 +838,8 @@ describe('ChatPage PRR-001: switch mid-stream PERSISTS the partial turn to the o
  *     content would contain ZERO streamed tokens (the buffer was never flushed
  *     into messagesRef before cancel ran).
  *
- * Fake timers do NOT block Promise microtasks, so the async orchestrator loop
- * still advances and calls pushToken; only the macrotask-driven RAF is gated.
+ * The RAF stub does NOT block Promise microtasks, so the async orchestrator
+ * loop still advances and calls pushToken while the tokens remain buffered.
  */
 describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', () => {
   beforeEach(() => {
@@ -873,11 +871,10 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
   });
 
   test('Stop persists the FULL streamed content including tokens that were buffered (unflushed) at cancel time', async () => {
-    vi.useFakeTimers();
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
 
-    // Three tokens pushed in sequence; all stay buffered (RAF never fires under
-    // fake timers), so messagesRef's assistant content is EMPTY until cancel()
-    // flushes the buffer.
+    // Three tokens pushed in sequence; all stay buffered (RAF is stubbed), so
+    // messagesRef's assistant content is EMPTY until cancel() flushes the buffer.
     const TOKENS = ['T1-', 'T2-', 'T3-TAIL'];
     const FULL = TOKENS.join('');
 
@@ -930,12 +927,9 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
       fireEvent.click(sendButton);
     });
 
-    // Advance microtasks (NOT macrotimers) so initialize() resolves and the
-    // orchestrator yields all three tokens into the TokenStreamManager buffer.
-    // Fake timers do not block Promise microtask resolution, so the for-await
-    // loop advances. We do NOT advance fake timers, so the scheduled RAF never
-    // fires — tokens remain buffered and messagesRef's assistant content is
-    // still empty.
+    // Advance microtasks so initialize() resolves and the orchestrator yields
+    // all three tokens into the TokenStreamManager buffer. The RAF stub keeps
+    // them buffered and messagesRef's assistant content still empty.
     await act(async () => {
       for (let i = 0; i < 12; i++) await Promise.resolve();
     });
@@ -956,8 +950,6 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
     await act(async () => {
       for (let i = 0; i < 4; i++) await Promise.resolve();
     });
-
-    vi.useRealTimers();
 
     // === PRR-005 ASSERTIONS =================================================
 

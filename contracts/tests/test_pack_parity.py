@@ -74,7 +74,7 @@ def _node_chunk_ids(workspace: Path) -> set:
     env["C3_PARITY_FIXTURE"] = str(fixture)
     env["C3_PARITY_OUT"] = str(out_path)
     completed = subprocess.run(
-        "npx vitest run src/__tests__/c3-pack-parity.test.ts --reporter=basic",
+        "npx vitest run src/__tests__/c3-pack-parity.test.ts --reporter=default",
         shell=True,
         cwd=str(DESKTOP),
         env=env,

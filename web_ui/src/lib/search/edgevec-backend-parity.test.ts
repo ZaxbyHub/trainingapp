@@ -6,7 +6,7 @@
  * one IndexedDB schema. This spec does not claim parity: it pins the exact
  * difference so an owner decision cannot be made on an undocumented assumption.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
 
@@ -16,6 +16,22 @@ const edgevecEntry = readFileSync(
   path.join(ROOT, 'node_modules/edgevec/edgevec.js'),
   'utf8'
 );
+
+const assetsDir = path.join(ROOT, 'dist/assets');
+
+describe('built edgevec backend contract', () => {
+  // Fail closed: the required web-ui lane builds before testing, so a missing
+  // or empty bundle set means the build did not run — never a pass.
+  test('bundles contain the app stub and not the shipped EdgeVecDB schema', () => {
+    expect(existsSync(assetsDir), 'web_ui must be built before this spec runs').toBe(true);
+    const bundles = readdirSync(assetsDir)
+      .filter((file) => file.endsWith('.js'))
+      .map((file) => readFileSync(path.join(assetsDir, file), 'utf8'));
+    expect(bundles.length, 'expected built JS bundles in dist/assets').toBeGreaterThan(0);
+    expect(bundles.some((bundle) => bundle.includes('EdgeVec index not found'))).toBe(true);
+    expect(bundles.every((bundle) => !bundle.includes('EdgeVecDB'))).toBe(true);
+  });
+});
 
 describe('edgevec 0.9 backend divergence (ASK-D3)', () => {
   test('the shipped 0.9 entry imports its own content-addressed snippet', () => {
