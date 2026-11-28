@@ -100,10 +100,10 @@ vi.mock('../../lib/storage/profile', () => ({
   }),
 }));
 vi.mock('../../lib/llm/model-download', () => ({
-  ModelDownloadManager: vi.fn().mockImplementation(() => ({ downloadModel: vi.fn(), cancelDownload: vi.fn() })),
+  ModelDownloadManager: vi.fn().mockImplementation(function () { return ({ downloadModel: vi.fn(), cancelDownload: vi.fn() }); }),
 }));
 vi.mock('../../lib/llm/model-readiness', () => ({
-  ModelReadinessGate: vi.fn().mockImplementation(() => ({ checkModelCached: vi.fn(() => Promise.resolve(false)) })),
+  ModelReadinessGate: vi.fn().mockImplementation(function () { return ({ checkModelCached: vi.fn(() => Promise.resolve(false)) }); }),
 }));
 vi.mock('../../lib/embeddings/memory-aware', () => ({
   getMemoryBudget: vi.fn(() => ({ availableMB: 8192, totalMB: 16384 })),
@@ -594,23 +594,31 @@ describe('Lumen phase 4: six sections + section nav (design-language.md section 
     expect(screen.getByRole('heading', { level: 2, name: /^storage & privacy$/i })).toHaveFocus();
     expect(link).toHaveAttribute('aria-current', 'true');
     expect(within(nav).getByRole('link', { name: 'Answers' })).not.toHaveAttribute('aria-current');
-    // M1 (WCAG 3.2.2): changing the select only scrolls; focus stays on the select.
-    const select = within(nav).getByLabelText(/^jump to section$/i) as HTMLSelectElement;
-    select.focus();
-    fireEvent.change(select, { target: { value: 'updates' } });
-    fireEvent.change(select, { target: { value: 'about' } });
-    expect(select).toHaveFocus();
-    expect(select.value).toBe('about');
-    // Explicit activation moves focus: Enter on the select (read one frame later, after
-    // a Firefox open-dropdown commit has fired change; review L-d) ...
-    fireEvent.keyDown(select, { key: 'Enter' });
-    await waitFor(() => expect(screen.getByRole('heading', { level: 2, name: /^about$/i })).toHaveFocus());
-    // ... or the adjacent Go button ("Go to section"), which reads the select's actual value.
-    select.focus();
-    fireEvent.change(select, { target: { value: 'updates' } });
-    expect(select).toHaveFocus();
-    fireEvent.click(within(nav).getByRole('button', { name: /^go to section$/i, hidden: true }));
-    expect(screen.getByRole('heading', { level: 2, name: /^updates$/i })).toHaveFocus();
+    // jsdom's default 1024px viewport hides this compact navigation control.
+    const style = document.createElement('style');
+    style.textContent = '.settings-nav__jump{display:flex !important}';
+    document.head.appendChild(style);
+    try {
+      // M1 (WCAG 3.2.2): changing the select only scrolls; focus stays on the select.
+      const select = within(nav).getByLabelText(/^jump to section$/i) as HTMLSelectElement;
+      select.focus();
+      fireEvent.change(select, { target: { value: 'updates' } });
+      fireEvent.change(select, { target: { value: 'about' } });
+      expect(select).toHaveFocus();
+      expect(select.value).toBe('about');
+      // Explicit activation moves focus: Enter on the select (read one frame later, after
+      // a Firefox open-dropdown commit has fired change; review L-d) ...
+      fireEvent.keyDown(select, { key: 'Enter' });
+      await waitFor(() => expect(screen.getByRole('heading', { level: 2, name: /^about$/i })).toHaveFocus());
+      // ... or the adjacent Go button ("Go to section"), which reads the select's actual value.
+      select.focus();
+      fireEvent.change(select, { target: { value: 'updates' } });
+      expect(select).toHaveFocus();
+      fireEvent.click(within(nav).getByRole('button', { name: /^go to section$/i, hidden: true }));
+      expect(screen.getByRole('heading', { level: 2, name: /^updates$/i })).toHaveFocus();
+    } finally {
+      style.remove();
+    }
   });
 
   // M1 with REAL arrow keys (which change a select's value only in a real browser) is

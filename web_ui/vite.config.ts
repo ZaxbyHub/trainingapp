@@ -5,25 +5,40 @@ import path from 'path';
 
 /**
  * Vite plugin to handle edgevec WASM package internal imports.
- * edgevec's JS bundle imports from ./snippets/ which may not resolve
- * during Rollup production builds (edgevec 0.6.0 ships without its snippets/
- * directory), so we stub the storage backend it imports.
  *
- * Contract note (F17): the stub must match the real edgevec backend's miss
- * behavior. The real IndexedDbBackend lives at the content-addressed snippet
- * path `edgevec-98e271a617b3aceb` (the hash edgevec.js:1 imports). That exact
- * directory is shipped in edgevec 0.9.0 on npm; its `read(name)` REJECTS with
- * "File <name> not found" when there is no saved index, and resolves with the
- * Uint8Array data on hit. The previous stub resolved `null` on miss, which the
- * Rust `edgevec_load` deserializer treated as truncated/corrupt data and
- * rejected with ERR_CORRUPTION on every fresh boot. Rejecting on miss makes
- * `edgevec_load` reject cleanly, which VectorIndex.load() already catches as
- * the "no index yet" path — no console error on a fresh boot.
+ * edgevec's JS bundle imports its IndexedDB backend from ./snippets/. The
+ * published edgevec@0.6.0 tarball omits the whole snippets/ directory (its
+ * package "files" list has no snippets/), so that import cannot be resolved
+ * from node_modules at all — this stub is what makes the module graph
+ * resolvable in the Vite build and under vitest. `enforce: 'pre'` keeps the
+ * stub ahead of Vite's own resolver, which would otherwise try to resolve the
+ * missing file.
+ *
+ * Contract note (F17): `read(name)` must REJECT on a miss, not resolve null.
+ * The Rust `edgevec_load` deserializer treats a null resolution as
+ * truncated/corrupt data and rejects with ERR_CORRUPTION on every fresh boot;
+ * rejecting on miss makes `edgevec_load` reject cleanly, which
+ * VectorIndex.load() already catches as the "no index yet" path — no console
+ * error on a fresh boot.
+ *
+ * The stub keeps the app-owned schema (DB 'edgevec-db', store 'data') that the
+ * app's Clear Cache (src/pages/SettingsPage.tsx) and the profile storage
+ * (src/lib/storage/profile.ts) address, so one storage contract stays in
+ * force.
+ *
+ * edgevec 0.9.0 is deliberately NOT shipped: its EdgeVec.save() persists bytes
+ * that its own EdgeVec.load() rejects (ERR_CORRUPTION "corrupted data:
+ * Deserialization failed"), so VectorIndex.save()'s baseline merge fails,
+ * document deletion fails closed ("Could not fully remove ... from the search
+ * index") and the persisted corpus cannot be reloaded after a restart. The
+ * pin and its evidence live in
+ * src/lib/search/edgevec-backend-parity.test.ts.
  */
 export function edgevecSnippetPlugin(): Plugin {
   const VIRTUAL_SNIPPET_ID = '\0edgevec-snippet';
   return {
     name: 'edgevec-snippet-stub',
+    enforce: 'pre',
     resolveId(source, importer) {
       if (source.startsWith('./snippets/') && importer?.includes('edgevec')) {
         return VIRTUAL_SNIPPET_ID;
@@ -45,8 +60,7 @@ export class IndexedDbBackend {
           if (getReq.result) {
             resolve(getReq.result);
           } else {
-            // Match the real edgevec backend contract (content-addressed
-            // snippet edgevec-98e271a617b3aceb, shipped in 0.9.0): reject on
+            // Match the real edgevec backend miss contract: reject on
             // miss so the Rust edgevec_load surfaces a Promise rejection
             // (clean "no index" path) rather than resolving null, which the
             // WASM deserializer treats as corrupt data (ERR_CORRUPTION).
