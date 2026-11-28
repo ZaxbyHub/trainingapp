@@ -5,25 +5,34 @@ import path from 'path';
 
 /**
  * Vite plugin to handle edgevec WASM package internal imports.
- * edgevec's JS bundle imports from ./snippets/; Vite 8's resolver otherwise
- * picks edgevec 0.9's shipped backend before this stub. edgevec 0.6.0 shipped
- * without snippets/; edgevec 0.9.0 ships its OWN snippets backend with a
- * different IndexedDB schema. The pre-enforced stub below is kept intentionally
- * so the app's Clear-Cache and profile code keep one storage contract; the
- * divergence is pinned by src/lib/search/edgevec-backend-parity.test.ts and is
- * an owner decision (ASK-D3), not a claimed parity with the shipped 0.9 backend.
  *
- * Contract note (F17): the stub must match the real edgevec backend's miss
- * behavior. The real IndexedDbBackend lives at the content-addressed snippet
- * path `edgevec-98e271a617b3aceb` in the 0.6 tarball. edgevec 0.9.0's shipped
- * snippet uses a different hash (`edgevec-d2ba0e32c31531f9`) and DB schema;
- * the miss contract pinned here is still `read(name)` REJECTING with
- * "File <name> not found" when there is no saved index, and resolving with the
- * Uint8Array data on hit. The previous stub resolved `null` on miss, which the
- * Rust `edgevec_load` deserializer treated as truncated/corrupt data and
- * rejected with ERR_CORRUPTION on every fresh boot. Rejecting on miss makes
- * `edgevec_load` reject cleanly, which VectorIndex.load() already catches as
- * the "no index yet" path — no console error on a fresh boot.
+ * edgevec's JS bundle imports its IndexedDB backend from ./snippets/. The
+ * published edgevec@0.6.0 tarball omits the whole snippets/ directory (its
+ * package "files" list has no snippets/), so that import cannot be resolved
+ * from node_modules at all — this stub is what makes the module graph
+ * resolvable in the Vite build and under vitest. `enforce: 'pre'` keeps the
+ * stub ahead of Vite's own resolver, which would otherwise try to resolve the
+ * missing file.
+ *
+ * Contract note (F17): `read(name)` must REJECT on a miss, not resolve null.
+ * The Rust `edgevec_load` deserializer treats a null resolution as
+ * truncated/corrupt data and rejects with ERR_CORRUPTION on every fresh boot;
+ * rejecting on miss makes `edgevec_load` reject cleanly, which
+ * VectorIndex.load() already catches as the "no index yet" path — no console
+ * error on a fresh boot.
+ *
+ * The stub keeps the app-owned schema (DB 'edgevec-db', store 'data') that the
+ * app's Clear Cache (src/pages/SettingsPage.tsx) and the profile storage
+ * (src/lib/storage/profile.ts) address, so one storage contract stays in
+ * force.
+ *
+ * edgevec 0.9.0 is deliberately NOT shipped: its EdgeVec.save() persists bytes
+ * that its own EdgeVec.load() rejects (ERR_CORRUPTION "corrupted data:
+ * Deserialization failed"), so VectorIndex.save()'s baseline merge fails,
+ * document deletion fails closed ("Could not fully remove ... from the search
+ * index") and the persisted corpus cannot be reloaded after a restart. The
+ * pin and its evidence live in
+ * src/lib/search/edgevec-backend-parity.test.ts.
  */
 export function edgevecSnippetPlugin(): Plugin {
   const VIRTUAL_SNIPPET_ID = '\0edgevec-snippet';
