@@ -27,7 +27,7 @@
     "@playwright/test": "^1.65.0",
     "@types/node": "^26.6.6",
     "concurrently": "^10.0.7",
-    "electron": "^45.2.3",
+    "electron": "^45.5.0",
     "electron-builder": "^26.15.3",
     "typescript": "^5.7.2",
     "vitest": "^5.1.2"
