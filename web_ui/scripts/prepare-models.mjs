@@ -291,12 +291,17 @@ function prepareOnnxRuntimeWasm() {
     for (const entry of readdirSync(dir)) {
       // ORT ships .wasm and supporting .mjs/.js loaders; copy the wasm binaries
       // and any ort-*.mjs glue next to them.
-      if (/^ort.*\.(wasm|mjs)$/.test(entry)) {
-        copyInto(join(dir, entry), join(destDir, entry));
-        copied++;
-      }
+      if (!/^ort.*\.(wasm|mjs)$/.test(entry)) continue;
+      const dest = join(destDir, entry);
+      // Scan EVERY candidate dir: transformers 4.3.2 ships only the
+      // `.jsep.mjs` loader, while the `.wasm` binaries (and the asyncify pair
+      // the WebGPU bundle actually requests) live in onnxruntime-web. Stopping
+      // at the first dir that has any ort* file left the runtime wasm unstaged.
+      // First dir wins per file name, so transformers keeps its own loader.
+      if (existsSync(dest)) continue;
+      copyInto(join(dir, entry), dest);
+      copied++;
     }
-    if (copied > 0) break; // first dir that has them wins
   }
 
   if (copied === 0) {
