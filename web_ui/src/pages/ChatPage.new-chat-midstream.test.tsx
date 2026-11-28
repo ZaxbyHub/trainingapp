@@ -267,6 +267,7 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
     const createCalls = onSaveConversation.mock.calls.filter(([id]) => id === undefined);
     expect(createCalls.length, 'the next send must take the create path (undefined id)').toBeGreaterThanOrEqual(1);
     const created = (createCalls[createCalls.length - 1][1] as ChatMessage[]).map((m) => `${m.role}:${m.content}`);
+    expect(created.length, 'the created conversation holds exactly two messages').toBe(2);
     expect(created[0], 'the next conversation starts with the new turn').toBe('user:NEXT-QUESTION');
     expect(
       ['assistant:', `assistant:${PARTIAL_TOKEN_B}`],

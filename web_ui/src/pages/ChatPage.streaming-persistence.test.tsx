@@ -1317,10 +1317,18 @@ describe('ChatPage #269 AC1 (C1): mid-stream switch keeps B\'s view and record i
   test('mid-stream switch to existing B keeps view.messages equal to B\'s messages and B\'s record clean after a follow-up send (C1)', async () => {
     const gate = makeDeferred();
     const PARTIAL_TOKEN = 'PARTIAL-A-';
+    // One token per turn. The mock used to yield the SAME token for every
+    // query, so the follow-up send's OWN first token was indistinguishable from
+    // a leak of turn A's token, and the assertions below only held while that
+    // token stayed buffered - a ~16 ms race (the same one the new-chat
+    // mid-stream spec had). With a per-turn token the assertions can say what
+    // the tripwire is about: B's thread plus the new turn, and nothing from A.
+    const FOLLOWUP_TOKEN = 'PARTIAL-B-';
 
     const orchestrator = { query: vi.fn() };
     vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
-    orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
+    orchestrator.query.mockImplementation(makeParkingStream(gate, FOLLOWUP_TOKEN));
+    orchestrator.query.mockImplementationOnce(makeParkingStream(gate, PARTIAL_TOKEN));
 
     // Fake store: seeded with B's own record; every defined-id save overwrites
     // that conversation's record (mirrors saveMessages' update branch).
@@ -1409,20 +1417,39 @@ describe('ChatPage #269 AC1 (C1): mid-stream switch keeps B\'s view and record i
     });
 
     // === ASSERTION 2: the view is B's thread + the new turn only =============
+    // The new turn's OWN first token may or may not have been flushed by now
+    // (a frame-timing question, not the defect under test), so the assertion
+    // is about what must NOT be there: anything from turn A.
+    const viewThread = view.messages.map((m) => `${m.role}:${m.content}`);
+    expect(viewThread.length, 'the view holds exactly three messages').toBe(3);
+    expect(viewThread.slice(0, 2), 'the view holds B\'s thread plus the new turn').toEqual([
+      'user:B-QUESTION',
+      'user:FOLLOW-UP-B',
+    ]);
     expect(
-      view.messages.map((m) => `${m.role}:${m.content}`),
-      'the view after a follow-up send in B must be B\'s thread plus the new turn only'
-    ).toEqual(['user:B-QUESTION', 'user:FOLLOW-UP-B', 'assistant:']);
+      ['assistant:', `assistant:${FOLLOWUP_TOKEN}`],
+      'the assistant entry is the placeholder or carries the NEW turn\'s own token'
+    ).toContain(viewThread[2]);
+    expect(
+      viewThread.some((m) => m.includes('A-QUESTION') || m.includes(PARTIAL_TOKEN)),
+      'the view must not carry anything from turn A'
+    ).toBe(false);
 
     // === ASSERTION 3: B's stored record equals the same thread ===============
     // At base the send-time save writes A's polluted thread into B's record.
     const storedB = store.get('B') ?? [];
+    const storedThread = storedB.map((m) => `${m.role}:${m.content}`);
+    expect(storedThread.length, 'B\'s record holds exactly three messages').toBe(3);
+    expect(storedThread.slice(0, 2), 'B\'s record holds B\'s thread plus the new turn').toEqual([
+      'user:B-QUESTION',
+      'user:FOLLOW-UP-B',
+    ]);
     expect(
-      storedB.map((m) => `${m.role}:${m.content}`),
-      'B\'s stored record after the follow-up send must be B\'s thread plus the new turn only'
-    ).toEqual(['user:B-QUESTION', 'user:FOLLOW-UP-B', 'assistant:']);
+      ['assistant:', `assistant:${FOLLOWUP_TOKEN}`],
+      'the recorded assistant entry is the placeholder or carries the NEW turn\'s own token'
+    ).toContain(storedThread[2]);
     expect(
-      storedB.some((m) => m.content.includes('A-QUESTION')),
+      storedB.some((m) => m.content.includes('A-QUESTION') || m.content.includes(PARTIAL_TOKEN)),
       'B\'s record must not contain A\'s messages'
     ).toBe(false);
   });
