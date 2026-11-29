@@ -151,8 +151,17 @@ order, then verify:
 
 Verify each part, then the rejoined archive:
 
-  sha256sum -c SHA256SUMS-parts.txt          # every part
-  sha256sum ${archiveName}                   # must equal ${archiveName}.sha256
+  Windows (PowerShell):
+    Get-ChildItem "${archiveName}.part-*" | Sort-Object Name | ForEach-Object {
+      (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name
+    } | Set-Content SHA256SUMS-parts.txt
+    Get-FileHash "${archiveName}" -Algorithm SHA256 |
+      ForEach-Object { $_.Hash.ToLower() + "  ${archiveName}" } |
+      Set-Content "${archiveName}.sha256"
+
+  Linux/macOS:
+    sha256sum -c SHA256SUMS-parts.txt          # every part
+    sha256sum ${archiveName}                   # must equal ${archiveName}.sha256
 
 The whole-archive digest is in ${archiveName}.sha256 (the ".sha256" sidecar).
 `;

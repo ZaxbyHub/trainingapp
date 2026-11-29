@@ -101,10 +101,20 @@ check(
 // required group can be proven to carry a real weight file.
 const entries = [];
 for (const group of models) {
-  for (const file of group.files ?? []) entries.push({ ...file, group: group.group ?? group.kind, kind: 'model' });
+  const files = group.files ?? [];
+  if (!Array.isArray(group.files) || files.length === 0) {
+    failures.push(`manifest model ${group.id ?? '(unnamed)'}: declares no files`);
+    continue;
+  }
+  for (const file of files) entries.push({ ...file, group: group.group ?? group.kind, kind: 'model' });
 }
 for (const group of packs) {
-  for (const file of group.files ?? []) entries.push({ ...file, group: group.id ?? group.dir, kind: 'pack' });
+  const files = group.files ?? [];
+  if (!Array.isArray(group.files) || files.length === 0) {
+    failures.push(`manifest pack ${group.id ?? '(unnamed)'}: declares no files`);
+    continue;
+  }
+  for (const file of files) entries.push({ ...file, group: group.id ?? group.dir, kind: 'pack' });
 }
 
 /** Resolve a manifest path inside the bundle, refusing anything that escapes
@@ -205,9 +215,24 @@ if (fs.existsSync(rendererManifestPath)) {
       'renderer model manifest declares no models',
     );
     for (const entry of rendererModels) {
-      for (const file of entry.files ?? []) {
+      const entryFiles = entry.files ?? [];
+      if (!Array.isArray(entry.files) || entryFiles.length === 0) {
+        failures.push(
+          `resources/web_ui/models/manifest.json: ${entry.id ?? '(unnamed)'} declares no files`,
+        );
+        continue;
+      }
+      for (const file of entryFiles) {
         if (file.required === false) continue;
-        if (typeof file.path !== 'string' || file.path.length === 0) continue;
+        // A REQUIRED entry with no usable path is a failure, not an optional
+        // entry that happens to be skipped: skipping it would let a bundle
+        // that is missing a browser offline runtime asset pass the gate.
+        if (typeof file.path !== 'string' || file.path.length === 0) {
+          failures.push(
+            `resources/web_ui/models/manifest.json: ${entry.id ?? '(unnamed)'} declares a required file with no usable path`,
+          );
+          continue;
+        }
         const abs = path.resolve(rendererManifestPath, '..', file.path);
         check(
           `resources/web_ui/models/${file.path}`,

@@ -46,9 +46,10 @@ runs `prepare-models` → renderer `build:desktop` → desktop `compile` →
 `electron-builder --win --dir --x64`, writes `README-portable.txt`, runs the
 fail-closed `scripts/check-portable-bundle.mjs` gate **with
 `--verify-hashes`**, creates and tests the 7z archive, splits it into sub-2 GiB
-parts, and writes all checksums. It clears the output directory first: `7z a`
-updates an existing archive and keeps entries that are no longer in the
-source, so a rerun must not publish a stale archive or stale parts.
+parts, and writes all checksums. It removes the previous run's archive, its
+`.sha256` sidecar and its `.part-NN` files first: `7z a` updates an existing
+archive and keeps entries that are no longer in the source, so a rerun must
+not publish a stale archive or stale parts.
 
 To verify an already-built tree without rebuilding:
 

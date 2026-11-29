@@ -3,16 +3,20 @@
 The executable gate is scripts/check-portable-bundle.mjs; this test proves the
 gate rejects an incomplete tree and accepts a complete one, that it REJECTS the
 recorded fixture-stub failure mode, that it refuses a manifest whose entries
-escape the bundle or omit the fields the gate compares, and that the canonical
-recipe still wires the gate into the build before it archives anything.
+escape the bundle or omit the fields the gate compares, that it verifies the
+packaged bytes against the manifest digests, and that the canonical recipe still
+wires the gate into the build before it archives anything.
 (User rule 2026-11-27: a notes-only or ZIP-only release is not a usable
 testers release.)
 
 The builder is never executed here: it would run npm builds, electron-builder
-and a multi-GB 7z archive. Its fail-closed chain is pinned statically instead.
+and a multi-GB 7z archive. Its fail-closed chain is pinned against the source
+instead - each pin names the exact statement it requires, so a mutation that
+disables the behaviour cannot leave the pin satisfied.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -22,10 +26,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKER = REPO_ROOT / "scripts" / "check-portable-bundle.mjs"
 BUILDER = REPO_ROOT / "scripts" / "build-portable-release.mjs"
 CONTRACT = REPO_ROOT / "docs" / "releases" / "offline-bundle-contract.md"
+SECURITY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "security.yml"
 
 # A real weight file is far above this; the fixture must clear the gate's
 # stub floor (1 MiB) so the "complete bundle" fixture is actually complete.
 WEIGHT_BYTES = 1024 * 1024
+# The browser offline runtime assets are named by the renderer's own model
+# manifest, so the gate must follow THAT manifest. The fixture declares the
+# production asset AND a second, non-default one: a check that hard-codes the
+# production name would still accept the bundle, so only the non-default
+# asset's removal discriminates it.
+RENDERER_ASSET = "ort/ort-wasm-simd-threaded.wasm"
+RENDERER_ASSET_CUSTOM = "runtime/custom-wasm-runtime.wasm"
 
 
 def _write(root: Path, rel: str, data: bytes | str) -> None:
@@ -34,6 +46,14 @@ def _write(root: Path, rel: str, data: bytes | str) -> None:
     if isinstance(data, str):
         data = data.encode("utf-8")
     target.write_bytes(data)
+
+
+def _code(source: str) -> str:
+    """The source with comment-only lines removed, so a pin cannot be
+    satisfied by a prose mention of a file name."""
+    return "\n".join(
+        ln for ln in source.splitlines() if not ln.strip().startswith("//")
+    )
 
 
 def _synthetic_bundle(tmp_path: Path) -> Path:
@@ -47,6 +67,39 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
     (root / "README-portable.txt").write_text("portable build\n")
 
     groups = ["embedding", "reranker", "llm-quality", "llm-fast"]
+    model_files = [
+        {
+            "path": f"models/{group}/m{i}/model.onnx",
+            "required": True,
+        }
+        for i, group in enumerate(groups)
+    ]
+    pack_files = [
+        {
+            "path": "packs/bundled-docs/opmed-initial-1.0.0/pack.json",
+        },
+        {
+            "path": "packs/training/opmed-cdp-mlc-1.0.1/pack.json",
+        },
+    ]
+    docs_files = [{"path": "docs/licenses.md"}]
+
+    # Write the payload FIRST, then record its real size and digest, so the
+    # fixture is a self-consistent manifest exactly like a real one.
+    for entry in model_files:
+        _write(root, f"resources/{entry['path']}", b"x" * WEIGHT_BYTES)
+    for entry in pack_files + docs_files:
+        _write(root, f"resources/{entry['path']}", b"x" * 16)
+
+    def sized(entry: dict) -> dict:
+        blob = (root / "resources" / entry["path"]).read_bytes()
+        return {
+            "path": entry["path"],
+            "required": True,
+            "sizeBytes": len(blob),
+            "sha256": hashlib.sha256(blob).hexdigest(),
+        }
+
     manifest = {
         "version": "1",
         "airgap": False,
@@ -55,64 +108,32 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
                 "id": f"m{i}",
                 "kind": group,
                 "group": group,
-                "files": [
-                    {
-                        "path": f"models/{group}/m{i}/model.onnx",
-                        "required": True,
-                        "sizeBytes": WEIGHT_BYTES,
-                        "sha256": "0" * 64,
-                    }
-                ],
+                "files": [sized(entry)],
             }
-            for i, group in enumerate(groups)
+            for i, (group, entry) in enumerate(zip(groups, model_files))
         ]
         + [
             {
                 "id": "installer-docs",
                 "kind": "docs",
                 "group": "docs",
-                "files": [
-                    {
-                        "path": "docs/licenses.md",
-                        "required": True,
-                        "sizeBytes": 16,
-                        "sha256": "1" * 64,
-                    }
-                ],
+                "files": [sized(entry) for entry in docs_files],
             }
         ],
         "packs": [
             {
                 "id": "docs",
                 "dir": "bundled-docs/opmed-initial-1.0.0",
-                "files": [
-                    {
-                        "path": "packs/bundled-docs/opmed-initial-1.0.0/pack.json",
-                        "sizeBytes": 16,
-                        "sha256": "2" * 64,
-                    }
-                ],
+                "files": [sized(entry)],
             },
             {
                 "id": "course",
                 "dir": "training/opmed-cdp-mlc-1.0.1",
-                "files": [
-                    {
-                        "path": "packs/training/opmed-cdp-mlc-1.0.1/pack.json",
-                        "sizeBytes": 16,
-                        "sha256": "3" * 64,
-                    }
-                ],
+                "files": [sized(entry)],
             },
         ],
     }
     (root / "resources" / "manifest.json").write_text(json.dumps(manifest))
-    for entry in [f["files"][0]["path"] for f in manifest["models"]] + [
-        f["files"][0]["path"] for f in manifest["packs"]
-    ]:
-        size = WEIGHT_BYTES if entry.endswith(".onnx") else 16
-        # Manifest paths are relative to the packaged resources root.
-        _write(root, f"resources/{entry}", b"x" * size)
 
     # The browser offline runtime assets are declared by the renderer's own
     # model manifest (the stager reconciles it against the excluded native
@@ -128,23 +149,25 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
                         "id": "onnxruntime-web",
                         "group": "core",
                         "files": [
-                            {
-                                "path": "ort/ort-wasm-simd-threaded.wasm",
-                                "required": True,
-                            }
+                            {"path": RENDERER_ASSET, "required": True},
+                            {"path": RENDERER_ASSET_CUSTOM, "required": True},
                         ],
                     }
                 ],
             }
         ),
     )
-    _write(root, "resources/web_ui/models/ort/ort-wasm-simd-threaded.wasm", b"wasm")
+    _write(root, f"resources/web_ui/models/{RENDERER_ASSET}", b"wasm")
+    _write(root, f"resources/web_ui/models/{RENDERER_ASSET_CUSTOM}", b"wasm")
     return root
 
 
-def _check(root: Path) -> subprocess.CompletedProcess[str]:
+def _check(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["node", str(CHECKER), str(root)], capture_output=True, text=True
+        ["node", str(CHECKER), str(root), *extra],
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
 
 
@@ -173,9 +196,30 @@ def test_release_contract_files_exist():
 
 
 def test_checker_accepts_complete_bundle(tmp_path: Path):
-    result = _check(_synthetic_bundle(tmp_path))
+    """The complete bundle must pass WITH hash verification on: the recipe
+    ships the gate with --verify-hashes."""
+    result = _check(_synthetic_bundle(tmp_path), "--verify-hashes")
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+    # The gate must report how many hashes it actually verified.
+    match = re.search(r"\((\d+)/(\d+) hashes verified\)", result.stdout)
+    assert match, f"the gate did not report the hash count: {result.stdout!r}"
+    verified, total = int(match.group(1)), int(match.group(2))
+    assert (
+        total > 0 and verified == total
+    ), f"the gate verified {verified}/{total} hashes, not every manifest entry"
+
+
+def test_checker_rejects_a_tampered_file_of_the_same_size(tmp_path: Path):
+    """A same-size corruption must be caught by the digest comparison."""
+    root = _synthetic_bundle(tmp_path)
+    target = root / "resources" / "models" / "embedding" / "m0" / "model.onnx"
+    blob = bytearray(target.read_bytes())
+    blob[0] ^= 0xFF
+    target.write_bytes(bytes(blob))
+    result = _check(root, "--verify-hashes")
+    assert result.returncode == 1, result.stdout
+    assert "sha256 mismatch" in result.stderr
 
 
 def test_checker_rejects_missing_payload(tmp_path: Path):
@@ -210,6 +254,24 @@ def test_checker_rejects_stub_weight_at_a_non_canonical_path(tmp_path: Path):
     embedding["files"][0]["sizeBytes"] = 1024
     _write_manifest(root, manifest)
     _write(root, "resources/models/embedding/m0/model.onnx", b"x" * 1024)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "stub/fixture" in result.stderr
+
+
+def test_checker_rejects_a_weight_one_byte_below_the_floor(tmp_path: Path):
+    """Pin the floor EXACTLY: a weight of 1 MiB - 1 byte is still a stub and
+    must be rejected, while a weight of exactly 1 MiB passes."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    embedding = next(m for m in manifest["models"] if m["group"] == "embedding")
+    embedding["files"][0]["sizeBytes"] = WEIGHT_BYTES - 1
+    _write_manifest(root, manifest)
+    _write(
+        root,
+        "resources/models/embedding/m0/model.onnx",
+        b"x" * (WEIGHT_BYTES - 1),
+    )
     result = _check(root)
     assert result.returncode == 1, result.stdout
     assert "stub/fixture" in result.stderr
@@ -250,6 +312,18 @@ def test_checker_rejects_path_escaping_the_bundle(tmp_path: Path):
     assert "escapes the bundle resources root" in result.stderr
 
 
+def test_checker_rejects_a_manifest_group_with_no_files(tmp_path: Path):
+    """A group that counts toward the pack/model count but carries no file
+    must not pass as a verified payload."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    manifest["packs"][1]["files"] = []
+    _write_manifest(root, manifest)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "declares no files" in result.stderr
+
+
 def test_checker_requires_the_readme(tmp_path: Path):
     root = _synthetic_bundle(tmp_path)
     (root / "README-portable.txt").unlink()
@@ -269,13 +343,17 @@ def test_checker_requires_the_docs_licenses_entry(tmp_path: Path):
 
 
 def test_checker_requires_the_browser_offline_runtime_assets(tmp_path: Path):
+    """The assets are named by the renderer's own manifest, so the gate must
+    follow THAT manifest rather than a hard-coded asset name: removing the
+    non-default required asset must be caught."""
     root = _synthetic_bundle(tmp_path)
-    (
-        root / "resources" / "web_ui" / "models" / "ort" / "ort-wasm-simd-threaded.wasm"
-    ).unlink()
+    (root / "resources" / "web_ui" / "models" / RENDERER_ASSET_CUSTOM).unlink()
     result = _check(root)
     assert result.returncode == 1, result.stdout
-    assert "ort-wasm-simd-threaded.wasm" in result.stderr
+    assert RENDERER_ASSET_CUSTOM in result.stderr
+    # The production-named asset is still present, so the failure above cannot
+    # be explained by the hard-coded name being absent.
+    assert (root / "resources" / "web_ui" / "models" / RENDERER_ASSET).exists()
 
 
 def test_checker_requires_the_renderer_model_manifest(tmp_path: Path):
@@ -286,6 +364,26 @@ def test_checker_requires_the_renderer_model_manifest(tmp_path: Path):
     result = _check(root)
     assert result.returncode == 1, result.stdout
     assert "renderer model manifest missing" in result.stderr
+
+
+def test_checker_rejects_a_required_renderer_entry_without_a_path(tmp_path: Path):
+    """A required renderer entry with no usable path is a FAILURE, not an
+    optional entry that happens to be skipped."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = json.loads(
+        (root / "resources" / "web_ui" / "models" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    manifest["models"][0]["files"].append({"required": True})
+    _write(
+        root,
+        "resources/web_ui/models/manifest.json",
+        json.dumps(manifest),
+    )
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "no usable path" in result.stderr
 
 
 def test_checker_rejects_a_group_without_a_weight_file(tmp_path: Path):
@@ -303,25 +401,40 @@ def test_checker_rejects_a_group_without_a_weight_file(tmp_path: Path):
     assert "weight file" in result.stderr
 
 
-def test_builder_runs_the_gate_before_it_archives():
-    """The canonical recipe must gate the tree BEFORE the archive is built,
-    and must verify hashes while it does."""
-    source = BUILDER.read_text(encoding="utf-8")
-    gate = source.find("scripts/check-portable-bundle.mjs")
-    archive = source.find("run(sevenZip, ['a'")
-    assert gate != -1, "the builder no longer invokes the bundle gate"
-    assert archive != -1, "the builder no longer creates the 7z archive"
-    assert gate < archive, "the bundle gate must run BEFORE the archive is created"
-    # The quoted literal is the argv entry; a prose mention does not count.
+def test_checker_streams_the_hash():
+    """The hash must be STREAMED: fs.readFileSync cannot read a file of 2 GiB
+    or more (ERR_FS_FILE_TOO_LARGE) and the real payload's model binaries are
+    close to that ceiling."""
+    source = _code(CHECKER.read_text(encoding="utf-8"))
+    assert "createReadStream" in source, "the gate no longer streams the hash"
     assert (
-        "'--verify-hashes'" in source
+        "readFileSync(file)" not in source
+    ), "the gate buffers the whole payload file in memory to hash it"
+
+
+def test_builder_runs_the_gate_before_it_archives():
+    """The canonical recipe must gate the tree BEFORE the archive is built, in
+    a real call that also verifies the hashes."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    gate_call = re.search(
+        r"run\(\s*process\.execPath,\s*\[([^\]]*check-portable-bundle\.mjs[^\]]*)\]",
+        source,
+    )
+    assert gate_call, "the builder no longer invokes the bundle gate"
+    assert "'--verify-hashes'" in gate_call.group(
+        1
     ), "the gate call must verify hashes, not only sizes"
+    archive = source.find("run(sevenZip, ['a'")
+    assert archive != -1, "the builder no longer creates the 7z archive"
+    assert (
+        gate_call.start() < archive
+    ), "the bundle gate must run BEFORE the archive is created"
 
 
 def test_builder_writes_the_readme_before_the_gate():
     """The README is a required gate item, so it must exist before the gate
     runs. Pin the WRITE statement, not a prose mention of the file name."""
-    source = BUILDER.read_text(encoding="utf-8")
+    source = _code(BUILDER.read_text(encoding="utf-8"))
     readme = source.find("writeFileSync(path.join(unpacked, 'README-portable.txt')")
     gate = source.find("scripts/check-portable-bundle.mjs")
     assert (
@@ -333,21 +446,106 @@ def test_builder_writes_the_readme_before_the_gate():
 
 def test_builder_clears_stale_output_before_archiving():
     """`7z a` updates an existing archive and keeps entries that are no longer
-    in the source, so the output set must be cleared first."""
-    source = BUILDER.read_text(encoding="utf-8")
-    cleanup = source.find("fs.rmSync")
+    in the source, so the previous run's archive AND its parts must be removed
+    before the new archive is created."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
     archive = source.find("run(sevenZip, ['a'")
-    assert cleanup != -1, "the builder no longer clears stale output"
+    assert archive != -1, "the builder no longer creates the 7z archive"
+    # The cleanup LIST itself must name every stale output, and it must come
+    # before the archive is created. A region-wide substring check would
+    # survive a cleanup that targets the wrong files.
+    stale_list = re.search(r"for \(const stale of \[(.*?)\]\)", source, flags=re.S)
+    assert stale_list, "the builder no longer clears stale output"
+    listed = stale_list.group(1)
+    for required in [
+        "archive",
+        "${archiveName}.sha256",
+        "SHA256SUMS-parts.txt",
+        ".part-",
+    ]:
+        assert (
+            required in listed
+        ), f"the stale-output cleanup list must include {required!r}"
     assert (
-        cleanup < archive
+        stale_list.start() < archive
     ), "stale output must be cleared before the archive is created"
+    # The list must actually be REMOVED, not merely computed.
+    removal = source[stale_list.end() : archive]
+    assert "fs.rmSync" in removal, "the stale outputs are listed but never removed"
 
 
 def test_builder_enforces_the_real_weight_floor():
-    source = BUILDER.read_text(encoding="utf-8")
-    # Pin the floor EXPRESSION, not the constant: PART_BYTES also contains
-    # "1024 * 1024", so a bare substring check would not discriminate.
-    assert re.search(
-        r"size < 1024 \* 1024", source
-    ), "the builder's real-weight size floor is gone"
-    assert "fail(" in source, "the builder no longer fails on a fixture weight"
+    """The floor must FAIL the build, not warn about it."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    floor = re.search(r"([^\n]*size < 1024 \* 1024[^\n]*)", source)
+    assert floor, "the builder's real-weight size floor is gone"
+    assert "fail(" in floor.group(
+        1
+    ), "the builder must FAIL on a fixture weight, not warn about it"
+
+
+def test_builder_honours_write_backpressure():
+    """The split writer must await the stream's drain when write() reports
+    backpressure, or the queued buffer grows without bound."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    assert (
+        "await once(partStream, 'drain')" in source
+    ), "the split writer ignores the write stream's backpressure"
+
+
+def _ci_paths_module():
+    """Import the sibling CI-path guard module (the roster pin lives there)."""
+    import sys
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import test_ci_paths
+
+    return test_ci_paths
+
+
+def test_the_roster_pin_catches_de_rostering_the_guard(tmp_path, monkeypatch):
+    """Removing the guard from the security job's Audit-guards step must turn
+    the roster guard RED - that is what _AUDIT_GUARD_ROSTER is for."""
+    cip = _ci_paths_module()
+
+    original = SECURITY_WORKFLOW.read_text(encoding="utf-8")
+    # The guard is the LAST roster entry in the pytest invocation, so
+    # de-rostering it means dropping its line and closing the previous line's
+    # continuation.
+    mutated = original.replace(
+        "            tests/test_docs_migration_notes.py \\\n"
+        "            tests/test_release_bundle_contract.py -q",
+        "            tests/test_docs_migration_notes.py -q",
+    )
+    assert mutated != original, "the guard is not rostered in security.yml"
+    workflow = tmp_path / "security.yml"
+    workflow.write_text(mutated, encoding="utf-8")
+    monkeypatch.setattr(cip, "WORKFLOWS", tmp_path)
+    try:
+        cip.test_security_job_audit_guards_step_rolls_the_guard_roster()
+    except AssertionError:
+        return
+    raise AssertionError(
+        "removing the guard from security.yml did not turn the roster guard red"
+    )
+
+
+def test_the_roster_pin_does_not_fail_when_the_workflow_still_lists_the_guard(
+    tmp_path, monkeypatch
+):
+    """Masking control: with the workflow untouched, dropping the roster entry
+    must NOT turn the guard red - the roster pin must not fire spuriously."""
+    cip = _ci_paths_module()
+
+    workflow = tmp_path / "security.yml"
+    workflow.write_text(SECURITY_WORKFLOW.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(cip, "WORKFLOWS", tmp_path)
+    roster = [
+        g
+        for g in cip._AUDIT_GUARD_ROSTER
+        if g != "tests/test_release_bundle_contract.py"
+    ]
+    monkeypatch.setattr(cip, "_AUDIT_GUARD_ROSTER", roster)
+    cip.test_security_job_audit_guards_step_rolls_the_guard_roster()
