@@ -3,7 +3,7 @@
  *
  * PR #399 moved web_ui's embedding runtime from `@huggingface/transformers`
  * 3.8.1 to 4.3.2, which also moves the bundled `onnxruntime-web` WASM build.
- * An executed probe (eval/embedding-parity/RESULT.md) measured that the two
+ * An executed probe (eval/embedding-parity-result.md) measured that the two
  * runtimes do NOT produce the same vector for the same text: across the
  * versions no vector is bit-identical and the same text lands at cosine
  * 0.9854-0.9928, while each version is internally bit-deterministic. The
@@ -126,7 +126,7 @@ describe('vector index content version (issue #400)', () => {
   it('is version 4: the corpus written by the pre-upgrade embedding runtime is incompatible', () => {
     // Version 3 was the snowflake-arctic-embed-m-v1.5 swap (issue #37 R9). The
     // transformers 3 -> 4 runtime move shifts the embedding space too (the
-    // executed probe in eval/embedding-parity/RESULT.md), so a version-3 corpus
+    // executed probe in eval/embedding-parity-result.md), so a version-3 corpus
     // must not be treated as compatible.
     expect(VECTOR_INDEX_VERSION).toBe(4);
   });

@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { VectorIndex } from './vector-index';
+import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 
 const mockEdgeVecInstance: {
   insert: ReturnType<typeof vi.fn>;
@@ -198,7 +198,7 @@ describe('VectorIndex overlay resolvability (PRR-001 pin)', () => {
   });
 
   it('a snapshot doc re-put inside the merge window never leaves a live-map id the live index cannot resolve', async () => {
-    const idb = makeStatefulIdb({ version: { key: 'version', version: 3 } });
+    const idb = makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } });
     (globalThis as { indexedDB?: unknown }).indexedDB = idb;
 
     const temp1 = makeTempInstance();

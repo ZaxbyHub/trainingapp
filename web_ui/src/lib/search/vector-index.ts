@@ -74,7 +74,7 @@ interface VectorMappingMeta {
 // the UI prompts the user to re-add documents (no production users per issue §4).
 // Issue #400: bumped 3 → 4 for the @huggingface/transformers 3.8.1 → 4.3.2
 // runtime move (which also moves the bundled onnxruntime-web WASM build). An
-// executed probe (eval/embedding-parity/RESULT.md) measured that the two
+// executed probe (eval/embedding-parity-result.md) measured that the two
 // runtimes do not produce the same vector for the same text - the same text
 // lands at cosine 0.9854-0.9928 across the versions, while each version is
 // internally bit-deterministic - so a version-3 corpus lives in a different

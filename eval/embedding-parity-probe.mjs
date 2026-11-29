@@ -14,7 +14,8 @@
  * onnxruntime-web WASM) and drives it in Chromium with the app's exact
  * configuration: dtype 'q8', device 'wasm', pooling 'cls', normalize true,
  * env.allowRemoteModels=false, env.localModelPath='/models',
- * wasm.wasmPaths='/node_modules/onnxruntime-web/dist/', wasm.numThreads=1.
+ * wasm.wasmPaths='/node_modules/onnxruntime-web/dist/', and the app's own thread rule
+ * (1 thread unless the page is cross-origin isolated, in which case up to 4).
  * The staged weights are the SAME files in both legs.
  *
  * Usage:
@@ -30,7 +31,8 @@
  * eval/embedding-parity-result.md.
  */
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 // playwright-core ships in the package trees' node_modules; resolve it through
 // web_ui/package.json the same way eval/a8-probe.mjs resolves it through desktop.
@@ -112,11 +114,19 @@ main().catch((error) => {
 
 function stageModels(worktree) {
   const dest = join(worktree, 'web_ui', 'public', 'models', 'embeddings', 'snowflake-arctic-embed-m-v1.5');
-  if (!existsSync(dest)) {
+  const existed = existsSync(dest);
+  if (!existed) {
     mkdirSync(join(worktree, 'web_ui', 'public', 'models', 'embeddings'), { recursive: true });
     cpSync(join(resolve(MODELS), 'embeddings', 'snowflake-arctic-embed-m-v1.5'), dest, { recursive: true });
   }
-  return dest;
+  // Hash the files that decide the embeddings, so the transcript can PROVE
+  // both legs ran the same weights (the copy is skipped when the destination
+  // already exists, so this is not implied by the copy itself).
+  const digests = {};
+  for (const rel of ['onnx/model_quantized.onnx', 'tokenizer.json', 'config.json', 'tokenizer_config.json']) {
+    digests[rel] = createHash('sha256').update(readFileSync(join(dest, rel))).digest('hex');
+  }
+  return { dest, created: !existed, digests };
 }
 
 async function runLeg(label, worktree, port) {
@@ -126,7 +136,7 @@ async function runLeg(label, worktree, port) {
   mkdirSync(harnessDir, { recursive: true });
   writeFileSync(join(harnessDir, 'index.html'), HARNESS_HTML, 'utf8');
   writeFileSync(join(harnessDir, 'main.js'), HARNESS_JS, 'utf8');
-  stageModels(resolve(worktree));
+  const staged = stageModels(resolve(worktree));
 
   const vite = spawn(
     process.execPath,
@@ -163,10 +173,14 @@ async function runLeg(label, worktree, port) {
     const vectors = await page.evaluate(() => window.__VECTORS__);
     const dims = await page.evaluate(() => window.__DIMS__);
     await browser.close();
-    return { label, dims, vectors };
+    return { label, dims, vectors, stagedWeights: staged.digests, stagedWeightsCreated: staged.created };
   } finally {
     vite.kill();
     rmSync(harnessDir, { recursive: true, force: true });
+    // Remove the staged weights THIS run copied in: a leftover staged model
+    // would leak into a later build (the Settings pixel baselines encode
+    // whether the embedding weights are present).
+    if (staged && staged.created) rmSync(staged.dest, { recursive: true, force: true });
   }
 }
 
@@ -199,6 +213,11 @@ const report = {
   generated: new Date().toISOString(),
   base: { worktree: resolve(BASE), dims: base.dims },
   head: { worktree: resolve(HEAD), dims: head.dims },
+  weights: {
+    base: base.stagedWeights,
+    head: head.stagedWeights,
+    identical: JSON.stringify(base.stagedWeights) === JSON.stringify(head.stagedWeights),
+  },
   control: { identicalVectors: controlIdentical, of: base.vectors.length, maxAbsDiff: controlMaxDiff },
   crossVersion: {
     identicalVectors: crossIdentical,
