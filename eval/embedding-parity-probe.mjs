@@ -136,7 +136,7 @@ async function runLeg(label, worktree, port) {
   mkdirSync(harnessDir, { recursive: true });
   writeFileSync(join(harnessDir, 'index.html'), HARNESS_HTML, 'utf8');
   writeFileSync(join(harnessDir, 'main.js'), HARNESS_JS, 'utf8');
-  const staged = stageModels(resolve(worktree));
+  let staged = null;
 
   const vite = spawn(
     process.execPath,
@@ -160,6 +160,9 @@ async function runLeg(label, worktree, port) {
   };
 
   try {
+    // Inside the try: if hashing the freshly copied weights throws, the finally
+    // block must still remove the copy the probe made.
+    staged = stageModels(resolve(worktree));
     if (!(await waitForServer(120000))) throw new Error(`vite did not start for ${label}:\n${log}`);
     const browser = await chromium.launch();
     const page = await browser.newPage();
@@ -217,6 +220,7 @@ const report = {
     base: base.stagedWeights,
     head: head.stagedWeights,
     identical: JSON.stringify(base.stagedWeights) === JSON.stringify(head.stagedWeights),
+    stagedByProbe: { base: base.stagedWeightsCreated, head: head.stagedWeightsCreated },
   },
   control: { identicalVectors: controlIdentical, of: base.vectors.length, maxAbsDiff: controlMaxDiff },
   crossVersion: {

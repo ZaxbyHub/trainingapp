@@ -243,7 +243,7 @@ describe('VectorIndex merge-window put retention (C1)', () => {
     const edgevec = await import('edgevec');
     const loadMock = (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load;
 
-    // A persisted v3 corpus with no snapshot yet: boot load misses, save
+    // A persisted corpus at the current content version with no snapshot yet: boot load misses, save
     // merges into a baseline instance (the merge window this spec holds open).
     const idb = makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } });
     (globalThis as { indexedDB?: unknown }).indexedDB = idb;
