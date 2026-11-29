@@ -134,7 +134,13 @@ describe('build-docs (issue #73)', () => {
     expect(lines).toContain('summary: 1 added, 0 removed, 1 changed');
   });
 
-  it('diff of identical packs reports the zero summary', { timeout: 30_000 }, async () => {
+  // 60000, not the 30000 the sibling legs use: this leg builds the pack
+  // TWICE and then diffs the two archives, so it does the most store work
+  // in the file. Measured on the CI runner it reached 38110ms in a loaded
+  // run (against 2605ms in an idle one) and was killed at the 30000
+  // budget; 60000 is the budget this package's other store-heavy specs
+  // already use, and a sibling leg absorbed 37293ms under it.
+  it('diff of identical packs reports the zero summary', { timeout: 60_000 }, async () => {
     const src = makeTempDir('bd-same-');
     writeSource(src, 'only.md', '# Only\n\nOne doc.\n');
     const outA = path.join(makeTempDir('bd-out-'), 'a.zip');
