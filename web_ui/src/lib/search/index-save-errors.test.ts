@@ -1,3 +1,4 @@
+import { VECTOR_INDEX_VERSION } from './vector-index';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -297,7 +298,7 @@ describe('index save error identity (C16)', () => {
       key: 'idMapping',
       data: [{ id: 7, docId: 'doc-old', chunkIndex: 0, text: 'old chunk' }],
     });
-    db.set('version', { key: 'version', version: 3 });
+    db.set('version', { key: 'version', version: VECTOR_INDEX_VERSION });
     h.failMode = 'get-error';
 
     vi.resetModules();
@@ -325,7 +326,7 @@ describe('index save error identity (C16)', () => {
     // ...and no truncating write happened: the seeded corpus is untouched.
     const row = db.get('idMapping') as { data: Array<{ docId: string }> };
     expect(row.data.map((d) => d.docId)).toEqual(['doc-old']);
-    expect(db.get('version')).toEqual({ key: 'version', version: 3 });
+    expect(db.get('version')).toEqual({ key: 'version', version: VECTOR_INDEX_VERSION });
   });
 
   it('a SNAPSHOT write failure rolls the persisted row back to the snapshot-paired baseline (PRR-007)', async () => {

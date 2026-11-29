@@ -13,7 +13,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { VectorIndex } from './vector-index';
+import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 
 // Create a mock instance that can be configured by tests - initialize at module level
 const mockEdgeVecInstance: {
@@ -213,7 +213,7 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
   it('mapping-read failure: temp disposed exactly once, live instance untouched', async () => {
     const temp = makeTempInstance();
     await bootWithTempBaseline(
-      makeStatefulIdb({ version: { key: 'version', version: 3 } }),
+      makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } }),
       temp
     );
 
@@ -249,7 +249,7 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
     const temp = makeTempInstance();
     await bootWithTempBaseline(
       makeStatefulIdb({
-        version: { key: 'version', version: 3 },
+        version: { key: 'version', version: VECTOR_INDEX_VERSION },
         idMapping: {
           key: 'idMapping',
           data: [{ id: 7, docId: 'stale-doc', chunkIndex: 0 }],
@@ -278,7 +278,7 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
   it('insert failure: temp disposed exactly once, live instance untouched', async () => {
     const temp = makeTempInstance();
     await bootWithTempBaseline(
-      makeStatefulIdb({ version: { key: 'version', version: 3 } }),
+      makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } }),
       temp
     );
 
@@ -303,7 +303,7 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
   it('write failure: temp disposed exactly once, live instance untouched', async () => {
     const temp = makeTempInstance();
     await bootWithTempBaseline(
-      makeStatefulIdb({ version: { key: 'version', version: 3 } }),
+      makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } }),
       temp
     );
 
