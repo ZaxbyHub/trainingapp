@@ -52,6 +52,34 @@ Why (from the matrix, all values above quoted from `eval/adr0003-matrix.json`):
 
 - **F1 — frozen llama-cpp-python (BLOCKER for option 2):** the packaged sidecar's GGUF inference cannot load, reproducibly, across every packaging variant attempted: (a) the shipped CI-built artifact (run 35666173313, real-file llama_cpp layout + LFS-materialized weights) fails at model load with `Windows Error 0xc000001d` (STATUS_ILLEGAL_INSTRUCTION); (b) the locally-built variant access-violates reading `0x0` inside `llama_model_load`; (c) an intermediate variant failed at the import boundary ("llama-cpp-python not installed"). The identical venv layout loads the same GGUF and streams, isolating the failure to the PyInstaller-frozen environment; mitigations attempted and recorded include real-file (non-PYZ) package layout, PE stack reserve 32 MB, `KMP_DUPLICATE_LIB_OK=TRUE` + OpenMP preloads, torch/onnxruntime/numpy generation pins, and LFS-materialized weights. Fix direction for a future revisit: an upstream llama-cpp-python release that freezes cleanly, or PyInstaller loader changes — neither exists today on the pinned stack.
 - **F2 — modern scientific-Wheel generation fails frozen:** torch 2.14+cpu fails DLL init (WinError 1114, `c10.dll`), onnxruntime 1.30 segfaults at import under PyInstaller onedir; the working sidecar pin set is torch==2.2.2 / onnxruntime==1.17.3 / numpy<2 plus chromadb walk-based module collection (`collect_submodules` misses chromadb's executor/segment plugin trees), `collect_data_files('chromadb')` for importlib.resources migrations, and explicit `chromadb.migrations`/`chromadb.telemetry.product.posthog` hiddenimports.
+  > **Amendment note (2026-11-29):** the torch pin in `requirements.txt` has moved from the
+  > 2.2.2 this finding recorded to **2.13.0**, and the ADR's pin set is no longer what the
+  > frozen build installs. Two reasons, both measured:
+  >
+  > - **The pin did not exist.** `requirements.txt` carried no torch line at all - the
+  >   `sentence-transformers` range required `torch>=1.11.0` unbounded - so the shipped
+  >   Windows build resolved torch 2.15.0, the generation this finding says cannot
+  >   initialise. The unpinned float was the defect.
+  > - **2.2.2 is no longer affordable.** Queried against OSV *with* the version, torch
+  >   2.2.2 carries **24** open advisories, and `torch` was not among the packages in
+  >   `.github/pip-audit-ignore.json`, so pinning it would have turned the required
+  >   `python-conformance` job red. **2.13.0 is the newest release below this finding's
+  >   2.14 threshold and carries zero advisories**, so it satisfies the frozen constraint
+  >   *and* the advisory gate with no new accepted-risk entry. The threshold itself is
+  >   confirmed by an executed frozen probe: torch 2.13.0 imports and runs a tensor op and
+  >   a BLAS matmul inside a PyInstaller onedir bundle built with this repo's own
+  >   `collect_dynamic_libs('torch')` plus the `hook_torch_dll.py` runtime hook.
+  >
+  > The `onnxruntime==1.17.3` and `numpy<2` pins this finding names are also not in
+  > `requirements.txt`: `onnxruntime` is not in the shipped Python graph at all (only the
+  > `bench/` and `eval/` development scripts import it), and `numpy` arrives transitively
+  > through `chromadb` and floats to the 2.x line.
+  >
+  > One caveat this finding does not cover: `vector_store.py` wraps its
+  > `sentence_transformers` import in `try/except ImportError`, so a frozen DLL-init
+  > failure surfaces as a **silently disabled** embedding stack rather than a crash. A
+  > successful `build.yml` run therefore does not prove that torch initialises frozen -
+  > the startup path imports the ML stack lazily.
 - **F3 — the reranker packaging risk (the issue's named defect) is confirmed and is TWO defects:** (a) with the repo-pinned sentence-transformers (<3.0.0; 2.7.0 in the sidecar venv), `reranking.py:62`'s `CrossEncoder(..., local_files_only=True)` raises TypeError — the packaged 2.7 CrossEncoder does not accept the kwarg at all, so the packaged reranker cannot even construct; (b) the cache-only lookup mechanism itself reproduces: with the kwarg path exercised on a sentence-transformers that accepts it, an isolated empty HF cache yields the deterministic `OSError: We couldn't connect to 'https://huggingface.co' ... couldn't find them in the cached files`. The staged-model leg proves the packaged build CAN carry the reranker when the model files ship beside it (loaded by local path, offline). Both legs are recorded verbatim in `eval/adr0003-e2e-evidence.json` (`reranker_probe`) and `spike/measure/results/probe.txt`. Fix direction: pin/upgrade sentence-transformers consistently, stage the reranker model files into the bundle, and load by local path (or invoke `scripts/precache_models.py` at install time) — recorded as a follow-up, not fixed here (out of spike scope).
 
 ## WS-B issue list adjustment
