@@ -58,6 +58,13 @@ node scripts/check-portable-bundle.mjs desktop/desktop-release/win-unpacked
 node scripts/check-portable-bundle.mjs desktop/desktop-release/win-unpacked --verify-hashes
 ```
 
+`README-portable.txt` is written by the recipe into the packaged tree, so the
+tree you verify must come from the recipe: a bare `electron-builder` tree (or
+`npm run desktop:build`) has no README and the gate refuses it. The gate also
+requires the browser offline runtime components the renderer's own manifest
+names, and one knowledge pack of each class (`bundled-docs`, `training`) — a
+count of two packs is not enough.
+
 The gate is fail-closed: a manifest entry with no `path`, no `sizeBytes` or no
 `sha256` is a failure, not a skipped check, and a manifest path that resolves
 outside the bundle's `resources/` root is a failure.

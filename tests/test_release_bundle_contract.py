@@ -124,12 +124,12 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
             {
                 "id": "docs",
                 "dir": "bundled-docs/opmed-initial-1.0.0",
-                "files": [sized(entry)],
+                "files": [sized(pack_files[0])],
             },
             {
                 "id": "course",
                 "dir": "training/opmed-cdp-mlc-1.0.1",
-                "files": [sized(entry)],
+                "files": [sized(pack_files[1])],
             },
         ],
     }
@@ -137,7 +137,8 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
 
     # The browser offline runtime assets are declared by the renderer's own
     # model manifest (the stager reconciles it against the excluded native
-    # ids), so the fixture carries one.
+    # ids), so the fixture carries the three components the contract names
+    # plus a non-default asset name.
     _write(
         root,
         "resources/web_ui/models/manifest.json",
@@ -152,13 +153,41 @@ def _synthetic_bundle(tmp_path: Path) -> Path:
                             {"path": RENDERER_ASSET, "required": True},
                             {"path": RENDERER_ASSET_CUSTOM, "required": True},
                         ],
-                    }
+                    },
+                    {
+                        "id": "wllama-runtime",
+                        "group": "llm",
+                        "files": [
+                            {"path": "wllama/wasm/llama.wasm", "required": True},
+                        ],
+                    },
+                    {
+                        "id": "snowflake-arctic-embed-m-v1.5",
+                        "group": "embedding",
+                        "files": [
+                            {
+                                "path": (
+                                    "embeddings/snowflake-arctic-embed-m-v1.5/"
+                                    "onnx/model_quantized.onnx"
+                                ),
+                                "required": True,
+                            }
+                        ],
+                    },
                 ],
             }
         ),
     )
     _write(root, f"resources/web_ui/models/{RENDERER_ASSET}", b"wasm")
     _write(root, f"resources/web_ui/models/{RENDERER_ASSET_CUSTOM}", b"wasm")
+    _write(root, "resources/web_ui/models/wllama/wasm/llama.wasm", b"wasm")
+    # A real weight: the 1 MiB stub floor applies to renderer weights too.
+    _write(
+        root,
+        "resources/web_ui/models/embeddings/snowflake-arctic-embed-m-v1.5/onnx/"
+        "model_quantized.onnx",
+        b"w" * WEIGHT_BYTES,
+    )
     return root
 
 
@@ -305,7 +334,7 @@ def test_checker_rejects_path_escaping_the_bundle(tmp_path: Path):
     outside = tmp_path / "outside.txt"
     outside.write_bytes(b"x" * 16)
     manifest = _read_manifest(root)
-    manifest["packs"][0]["files"][0]["path"] = "../../outside.txt"
+    manifest["models"][0]["files"][0]["path"] = "../../outside.txt"
     _write_manifest(root, manifest)
     result = _check(root)
     assert result.returncode == 1, result.stdout
@@ -549,3 +578,149 @@ def test_the_roster_pin_does_not_fail_when_the_workflow_still_lists_the_guard(
     ]
     monkeypatch.setattr(cip, "_AUDIT_GUARD_ROSTER", roster)
     cip.test_security_job_audit_guards_step_rolls_the_guard_roster()
+
+
+def test_checker_requires_the_named_browser_runtime_components(tmp_path: Path):
+    """The renderer's own manifest must still declare the browser offline
+    runtime components the contract names - a manifest edited to drop one
+    must not pass."""
+    root = _synthetic_bundle(tmp_path)
+    path = root / "resources" / "web_ui" / "models" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["models"] = [m for m in manifest["models"] if m["id"] != "wllama-runtime"]
+    _write(root, "resources/web_ui/models/manifest.json", json.dumps(manifest))
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "browser offline runtime component absent" in result.stderr
+
+
+def test_builder_bounds_a_hung_step():
+    """A build step that hangs forever must fail loudly instead of wedging
+    the release with no diagnosis."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    assert "timeout:" in source, "the builder sets no timeout on its child processes"
+    assert "ETIMEDOUT" in source, "a timed-out step must be reported by name"
+
+
+def test_generated_readme_verifies_without_overwriting_the_published_hashes():
+    """The Windows verify commands must COMPARE against the published
+    checksum files. Overwriting them would replace the evidence with a hash
+    of the (possibly corrupt) local bytes."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    readme = source[source.find("Rejoining the split parts") :]
+    assert (
+        "Set-Content SHA256SUMS-parts.txt" not in readme
+    ), "the generated README overwrites the published per-part checksums"
+    assert (
+        "Set-Content" not in readme
+    ), "the generated README overwrites the published checksum evidence"
+    assert "throw" in readme, "the generated README must fail on a mismatch"
+
+
+def test_checker_requires_the_named_knowledge_packs(tmp_path: Path):
+    """Two packs of the SAME class must not satisfy the pack check: the
+    contract names the bundled-docs and the training knowledge packs."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    manifest["packs"][0]["dir"] = "bundled-docs/some-other-pack-9.9.9"
+    manifest["packs"][1]["dir"] = "bundled-docs/another-pack-9.9.9"
+    _write_manifest(root, manifest)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "required knowledge pack absent" in result.stderr
+
+
+def test_checker_requires_the_named_pack_id(tmp_path: Path):
+    """The right class with the WRONG pack id must not satisfy the check."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    manifest["packs"][1]["dir"] = "training/some-other-course-9.9.9"
+    manifest["packs"][1]["files"][0][
+        "path"
+    ] = "packs/training/some-other-course-9.9.9/pack.json"
+    _write_manifest(root, manifest)
+    (root / "resources" / "packs" / "training" / "some-other-course-9.9.9").mkdir(
+        parents=True, exist_ok=True
+    )
+    (
+        root
+        / "resources"
+        / "packs"
+        / "training"
+        / "some-other-course-9.9.9"
+        / "pack.json"
+    ).write_bytes(b"x" * 16)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "required knowledge pack absent" in result.stderr
+
+
+def test_checker_rejects_pack_files_outside_the_pack_directory(tmp_path: Path):
+    """A pack's files must live under the pack's own directory, so two entries
+    cannot declare the two contracted classes while both listing the files of
+    one actual pack."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    training = next(p for p in manifest["packs"] if p["id"] == "course")
+    # The training entry claims its class but lists the DOCS pack's files.
+    training["files"][0]["path"] = "packs/bundled-docs/opmed-initial-1.0.0/pack.json"
+    _write_manifest(root, manifest)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "resolves outside packs/" in result.stderr
+
+
+def test_checker_requires_a_named_browser_component_to_carry_required_assets(
+    tmp_path: Path,
+):
+    """A named browser runtime component must carry at least one REQUIRED
+    asset; keeping the id while marking every file optional must not pass."""
+    root = _synthetic_bundle(tmp_path)
+    path = root / "resources" / "web_ui" / "models" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for model in manifest["models"]:
+        if model["id"] == "wllama-runtime":
+            for file in model["files"]:
+                file["required"] = False
+    _write(root, "resources/web_ui/models/manifest.json", json.dumps(manifest))
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "declares no required asset" in result.stderr
+
+
+def test_builder_bounds_every_external_command():
+    """Every spawn the recipe makes - the build steps AND the git/7-Zip
+    probes - must be bounded."""
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    spawns = re.findall(r"spawnSync\(", source)
+    bounded = source.count("timeout: STEP_TIMEOUT_MS")
+    assert spawns, "the builder spawns nothing"
+    assert bounded >= len(
+        spawns
+    ), f"only {bounded} of {len(spawns)} spawnSync calls carry the step timeout"
+
+
+def test_checker_rejects_a_malformed_manifest(tmp_path: Path):
+    """A manifest that is not readable JSON must fail closed with a NAMED
+    message, not an unhandled parser stack trace."""
+    root = _synthetic_bundle(tmp_path)
+    (root / "resources" / "manifest.json").write_text("{ not json")
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "not readable JSON" in result.stderr
+
+
+def test_checker_rejects_pack_files_traversing_into_a_sibling_pack(tmp_path: Path):
+    """A pack file path that TRAVERSES into a sibling pack must not satisfy
+    the pack binding: the check is on the RESOLVED path, not the string."""
+    root = _synthetic_bundle(tmp_path)
+    manifest = _read_manifest(root)
+    training = next(p for p in manifest["packs"] if p["id"] == "course")
+    # The training entry claims its class but reaches into the DOCS pack.
+    training["files"][0][
+        "path"
+    ] = "packs/training/opmed-cdp-mlc-1.0.1/../../bundled-docs/opmed-initial-1.0.0/pack.json"
+    _write_manifest(root, manifest)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "resolves outside packs/" in result.stderr

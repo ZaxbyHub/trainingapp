@@ -52,13 +52,28 @@ const PART_BYTES = 1900 * 1024 * 1024; // under GitHub's 2 GiB per-asset cap
 // modern Node (CVE-2024-27980), so ONLY those go through cmd.exe. Every
 // other program is spawned directly, so its arguments - including paths
 // with spaces - reach it unchanged instead of being re-parsed by a shell.
+// A build step that hangs forever (a stalled download, a wedged
+// electron-builder) would leave the operator with no release and no
+// diagnosis. The ceiling is deliberately generous - a real 15 GB build
+// takes minutes, not hours - so it bounds a hang without ever aborting a
+// legitimate build.
+const STEP_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+
 const needsShell = (cmd) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
 const quoteArg = (a) => (/[\s"&<>^()|]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a);
 const run = (cmd, cmdArgs, cwd = ROOT) => {
   const shell = needsShell(cmd);
   const argv = shell ? cmdArgs.map(quoteArg) : cmdArgs;
   console.log(`\n> ${cmd} ${argv.join(' ')}  [${cwd}]`);
-  const r = spawnSync(cmd, argv, { cwd, stdio: 'inherit', shell });
+  const r = spawnSync(cmd, argv, {
+    cwd,
+    stdio: 'inherit',
+    shell,
+    timeout: STEP_TIMEOUT_MS,
+  });
+  if (r.error && r.error.code === 'ETIMEDOUT') {
+    fail(`command timed out after ${STEP_TIMEOUT_MS / 60000} minutes: ${cmd} ${argv.join(' ')}`);
+  }
   if (r.status !== 0) fail(`command failed (${r.status}): ${cmd} ${argv.join(' ')}`);
 };
 const npm = (cmd) => (process.platform === 'win32' ? `${cmd}.cmd` : cmd);
@@ -80,10 +95,15 @@ for (const model of STAGED_MODELS) {
 const packSrc = path.join(ROOT, 'desktop/knowledge-pack-src');
 if (!fs.existsSync(packSrc) || fs.readdirSync(packSrc).length < 2) fail('both knowledge packs must be present in desktop/knowledge-pack-src/');
 
-const sha = spawnSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
+const sha = spawnSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: ROOT, encoding: 'utf8', timeout: STEP_TIMEOUT_MS });
 if (sha.status !== 0) fail('cannot resolve short HEAD sha');
 const shortSha = (sha.stdout ?? '').trim();
 if (!/^[0-9a-f]{7,40}$/.test(shortSha)) fail(`cannot resolve short HEAD sha (got ${JSON.stringify(shortSha)})`);
+const branchOut = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: ROOT, encoding: 'utf8', timeout: STEP_TIMEOUT_MS });
+const branch = branchOut.status === 0 ? (branchOut.stdout ?? '').trim() : '';
+// A detached HEAD has no branch name; say "detached HEAD" rather than
+// printing a branch the build did not come from.
+const branchLabel = branch && branch !== 'HEAD' ? branch : 'detached HEAD';
 const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'desktop/package.json'), 'utf8')).version ?? '0.1.0';
 const archiveName = `TrainingApp-portable-${version}-${shortSha}-win64.7z`;
 const archive = path.join(OUT, archiveName);
@@ -91,7 +111,7 @@ const archive = path.join(OUT, archiveName);
 // A dirty tree means the shipped bytes do not match the named commit (the
 // staged weights and packs are not in git at all). Say so in the build log
 // and in the README rather than implying a clean provenance.
-const dirty = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' });
+const dirty = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8', timeout: STEP_TIMEOUT_MS });
 const isDirty = dirty.status === 0 && (dirty.stdout ?? '').trim().length > 0;
 if (isDirty) {
   console.warn(`build-portable-release: WARNING — the working tree is dirty; the archive does not match commit ${shortSha} exactly`);
@@ -122,7 +142,7 @@ const unpacked = path.join(ROOT, 'desktop/desktop-release/win-unpacked');
 
 const readme = `TrainingApp portable build (real weights, offline-capable)
 ===========================================================
-Build: ${isDirty ? 'DIRTY WORKING TREE at' : 'master'} ${shortSha} (${new Date().toISOString().slice(0, 10)}), win-unpacked dir target
+Build: ${isDirty ? 'DIRTY WORKING TREE at' : branchLabel} ${shortSha} (${new Date().toISOString().slice(0, 10)}), win-unpacked dir target
 Contains: full real model weights (embedding, fast LLM, quality LLM,
 reranker), both bundled knowledge packs, docs. Fully offline-capable.
 
@@ -151,13 +171,17 @@ order, then verify:
 
 Verify each part, then the rejoined archive:
 
-  Windows (PowerShell):
+  Windows (PowerShell) - COMPARE against the published checksums; the
+  published files are the evidence and must not be overwritten:
     Get-ChildItem "${archiveName}.part-*" | Sort-Object Name | ForEach-Object {
-      (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name
-    } | Set-Content SHA256SUMS-parts.txt
-    Get-FileHash "${archiveName}" -Algorithm SHA256 |
-      ForEach-Object { $_.Hash.ToLower() + "  ${archiveName}" } |
-      Set-Content "${archiveName}.sha256"
+      $want = (Select-String -Path SHA256SUMS-parts.txt -SimpleMatch $_.Name).Line
+      $got = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+      if ($want -notmatch $got) { throw "checksum mismatch: $($_.Name)" }
+      "ok $($_.Name)"
+    }
+    $want = (Get-Content "${archiveName}.sha256").Split()[0]
+    $got = (Get-FileHash "${archiveName}" -Algorithm SHA256).Hash.ToLower()
+    if ($want -ne $got) { throw "whole-archive checksum mismatch" }
 
   Linux/macOS:
     sha256sum -c SHA256SUMS-parts.txt          # every part
@@ -177,7 +201,7 @@ const sevenZip = [
   'C:/Program Files/7-Zip/7z.exe',
   'C:/Program Files (x86)/7-Zip/7z.exe',
   '7z',
-].find((candidate) => spawnSync(candidate, ['i'], { encoding: 'utf8' }).status === 0);
+].find((candidate) => spawnSync(candidate, ['i'], { encoding: 'utf8', timeout: STEP_TIMEOUT_MS }).status === 0);
 if (!sevenZip) fail('7-Zip not found (PATH or standard Windows install path)');
 run(sevenZip, ['a', '-t7z', `-mx=${MX}`, '-y', archive, 'win-unpacked'], path.join(ROOT, 'desktop/desktop-release'));
 run(sevenZip, ['t', archive]);

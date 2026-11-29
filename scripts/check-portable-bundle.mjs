@@ -40,6 +40,23 @@ if (!root || !fs.existsSync(root)) {
 /** The model groups the release must carry (mirrors the producer's
  * MODEL_GROUPS allowlist in desktop/scripts/build-installer-manifest.mjs). */
 const REQUIRED_GROUPS = ['embedding', 'reranker', 'llm-quality', 'llm-fast'];
+/** The knowledge packs the release must carry, by class and by pack id
+ * prefix. The class is the stable identity and the id prefix tolerates a
+ * version bump (the contract names bundled-docs/opmed-initial-1.0.0 and
+ * training/opmed-cdp-mlc-1.0.1; the pack id itself does not move). */
+const REQUIRED_PACK_CLASSES = [
+  { cls: 'bundled-docs', id: 'opmed-initial' },
+  { cls: 'training', id: 'opmed-cdp-mlc' },
+];
+/** The browser offline runtime components the contract names. These are the
+ * renderer's model IDs (not file names - the file paths still come from the
+ * renderer's own manifest), so a manifest that was edited to drop a required
+ * runtime entry cannot pass. */
+const REQUIRED_RENDERER_MODELS = [
+  'onnxruntime-web',
+  'wllama-runtime',
+  'snowflake-arctic-embed-m-v1.5',
+];
 /** A weight file below this size is a fixture/stub, not a model. Mirrors the
  * builder's pre-flight floor (scripts/build-portable-release.mjs). */
 const MIN_WEIGHT_BYTES = 1024 * 1024;
@@ -83,6 +100,17 @@ const models = Array.isArray(manifest.models) ? manifest.models : [];
 const packs = Array.isArray(manifest.packs) ? manifest.packs : [];
 check('models groups', () => models.length >= 4, `expected >= 4 real model groups, found ${models.length}`);
 check('packs', () => packs.length >= 2, `expected both knowledge packs, found ${packs.length}`);
+for (const { cls, id } of REQUIRED_PACK_CLASSES) {
+  check(
+    `packs/${cls}`,
+    () =>
+      packs.some((p) => {
+        const dir = String(p.dir ?? '');
+        return dir.startsWith(`${cls}/`) && dir.split('/').pop().startsWith(id);
+      }),
+    'required knowledge pack absent from the manifest',
+  );
+}
 
 const groups = new Set(models.map((m) => m.group ?? m.kind));
 for (const group of REQUIRED_GROUPS) {
@@ -96,6 +124,9 @@ check(
   () => Boolean(docsEntry) && (docsEntry.files ?? []).some((f) => f.path === 'docs/licenses.md'),
   'required docs/licenses.md entry absent from the manifest',
 );
+
+// The packaged resources root: every manifest path resolves inside it.
+const resourcesRoot = path.resolve(root, 'resources');
 
 // Flatten the manifest into per-file entries, keeping the owning group so a
 // required group can be proven to carry a real weight file.
@@ -114,14 +145,29 @@ for (const group of packs) {
     failures.push(`manifest pack ${group.id ?? '(unnamed)'}: declares no files`);
     continue;
   }
-  for (const file of files) entries.push({ ...file, group: group.id ?? group.dir, kind: 'pack' });
+  // A pack's FILES must live under the pack's own directory. Without this
+  // binding, two entries can declare the two contracted classes while both
+  // listing the files of one actual pack, and the gate reports completeness
+  // with a required pack absent. The comparison is on the RESOLVED paths: a
+  // lexical prefix alone would accept
+  // 'packs/<dir>/../../<sibling>/...' and still resolve into the other pack.
+  const dir = String(group.dir ?? '');
+  const packRoot = dir ? path.resolve(resourcesRoot, 'packs', dir) : null;
+  for (const file of files) {
+    if (packRoot) {
+      const resolved = path.resolve(resourcesRoot, String(file.path ?? ''));
+      const relative = path.relative(packRoot, resolved);
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        failures.push(
+          `manifest pack ${group.id ?? dir}: ${file.path} resolves outside packs/${dir}/`,
+        );
+        continue;
+      }
+    }
+    entries.push({ ...file, group: group.id ?? group.dir, kind: 'pack' });
+  }
 }
 
-/** Resolve a manifest path inside the bundle, refusing anything that escapes
- * the resources root. The producer only ever emits stage-root-relative
- * paths, but a stale or hand-edited manifest must not be able to satisfy an
- * entry with a file that lives OUTSIDE the packaged tree. */
-const resourcesRoot = path.resolve(root, 'resources');
 const resolveInside = (rel) => {
   const abs = path.resolve(resourcesRoot, rel);
   const inside = path.relative(resourcesRoot, abs);
@@ -214,6 +260,29 @@ if (fs.existsSync(rendererManifestPath)) {
       () => rendererModels.length > 0,
       'renderer model manifest declares no models',
     );
+    // The contract names the browser offline runtime components; the
+    // renderer's own manifest must still declare them. The file paths come
+    // from that manifest, but the COMPONENT identities are required here, so
+    // a manifest edited to drop one cannot pass.
+    const rendererIds = new Set(rendererModels.map((m) => m.id));
+    for (const id of REQUIRED_RENDERER_MODELS) {
+      check(
+        `resources/web_ui/models/manifest.json:${id}`,
+        () => rendererIds.has(id),
+        'required browser offline runtime component absent from the renderer manifest',
+      );
+      // The component must also carry at least one REQUIRED asset: an entry
+      // that keeps the id but marks every file optional would otherwise
+      // satisfy the identity check with none of its runtime assets present.
+      const component = rendererModels.find((m) => m.id === id);
+      check(
+        `resources/web_ui/models/manifest.json:${id}`,
+        () =>
+          Boolean(component) &&
+          (component.files ?? []).some((f) => f.required !== false),
+        'required browser offline runtime component declares no required asset',
+      );
+    }
     for (const entry of rendererModels) {
       const entryFiles = entry.files ?? [];
       if (!Array.isArray(entry.files) || entryFiles.length === 0) {

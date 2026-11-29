@@ -1,5 +1,7 @@
 # Changelog
 
+## [Unreleased]
+
 - **Full offline testers-bundle contract, with a fail-closed completeness gate (PR #398)**:
   A testers release must carry the whole offline application. The normative
   contract is `docs/releases/offline-bundle-contract.md`; the canonical recipe
@@ -43,7 +45,6 @@
   - #353 (edgevec family NOT landed): edgevec stays at 0.6.x. `edgevec@0.9.0`'s `EdgeVec.save()` persists bytes its own `EdgeVec.load()` rejects (`ERR_CORRUPTION`), so the vector-index save fails, document deletion fails closed ("Could not fully remove ... from the search index") and the persisted corpus cannot be reloaded after a restart. The upgrade stays open on this issue; the repo now pins the shipped version and the storage-stub contract in a spec, so a re-pin away from `^0.6.0` fails loudly.
   - #354: the five JavaScript audit allowlist entries (3 sharp, 2 tinypool) are removed — the live `npm audit` is clean of HIGH/CRITICAL in all three package graphs — and the pypdf pip-audit ignore is removed with the requirements floor raised to the audited `pypdf>=7.2.0` (owner decision, 2026-11-28).
   - Not claimed here: the edgevec 0.9 upgrade, the seven remaining owner-gated Python families (they keep their entries and their 2027-02-04 expiry until the maintainer rules), and the live `python-conformance` pip-audit gate (unowned advisories in the ambient dev environment) all stay open.
-## [Unreleased]
 
 - **Crash-safe conversation deletes + durable desktop governance audit (issues #372/#373)**:
   - #372: conversation deletion advances the profile epoch in the same transaction, writes permanent legacy-adoption tombstones and pending-clear repair evidence, and rebinds stale tabs. Clear repair uses profile/goal-scoped insert signals and execution-time supersession checks so mixed old/new tabs cannot resurrect or incorrectly wipe post-skip rows.
