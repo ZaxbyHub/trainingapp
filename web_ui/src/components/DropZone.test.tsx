@@ -40,6 +40,23 @@ describe('DropZone', () => {
       const svg = document.querySelector('svg');
       expect(svg).toBeInTheDocument();
     });
+
+    it('derives the accessible name from the visible text (WCAG 2.5.3 Label in Name)', () => {
+      const mockOnFilesSelected = vi.fn();
+      render(<DropZone onFilesSelected={mockOnFilesSelected} />);
+
+      // No aria-label/aria-labelledby: an explicit label that paraphrases the
+      // visible text violates WCAG 2.5.3, which axe-core 4.14 enforces under
+      // the wcag21a tag set this repo's axe gate scans (rule
+      // label-content-name-mismatch, impact serious).
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
+      expect(dropZone).not.toHaveAttribute('aria-label');
+      expect(dropZone).not.toHaveAttribute('aria-labelledby');
+
+      // The name the assistive technology announces must CONTAIN the visible
+      // text, not merely restate it: the hint line is visible too.
+      expect(screen.getByRole('button', { name: /supports pdf, docx, xlsx, pptx, txt, md/i })).toBe(dropZone);
+    });
   });
 
   describe('Drag Over State', () => {
@@ -47,7 +64,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.dragOver(dropZone);
 
       expect(screen.getByText(/drop files here/i)).toBeInTheDocument();
@@ -57,7 +74,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.dragOver(dropZone);
       fireEvent.dragLeave(dropZone);
 
@@ -68,7 +85,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.dragOver(dropZone);
 
       // Should show default text, not the drag-over text "Drop files here"
@@ -82,7 +99,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
 
       const mockFile = new File(['content'], 'test.pdf', { type: 'application/pdf' });
       const mockDataTransfer = {
@@ -99,7 +116,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
 
       const mockFile = new File(['content'], 'test.pdf', { type: 'application/pdf' });
       const mockDataTransfer = {
@@ -116,7 +133,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
 
       const mockDataTransfer = {
         files: [],
@@ -134,7 +151,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.click(dropZone);
 
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -145,7 +162,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.click(dropZone);
 
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -171,7 +188,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.keyDown(dropZone, { key: 'Enter' });
 
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -182,7 +199,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.keyDown(dropZone, { key: ' ' });
 
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -193,7 +210,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       expect(dropZone).toHaveAttribute('tabIndex', '-1');
 
       fireEvent.keyDown(dropZone, { key: 'Enter' });
@@ -208,7 +225,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       expect(dropZone).toHaveAttribute('aria-disabled', 'true');
     });
 
@@ -216,7 +233,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.dragOver(dropZone);
 
       expect(mockOnFilesSelected).not.toHaveBeenCalled();
@@ -226,7 +243,7 @@ describe('DropZone', () => {
       const mockOnFilesSelected = vi.fn();
       render(<DropZone onFilesSelected={mockOnFilesSelected} disabled={true} />);
 
-      const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+      const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
       fireEvent.click(dropZone);
 
       expect(mockOnFilesSelected).not.toHaveBeenCalled();

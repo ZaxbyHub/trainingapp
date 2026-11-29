@@ -125,7 +125,7 @@ describe('Documents tabs: no switch mid-drop (review L5)', () => {
 
     const zip = new File([new Uint8Array([1, 2, 3])], 'course-a.zip', { type: 'application/zip' });
     const doc = new File(['hello'], 'notes.txt', { type: 'text/plain' });
-    fireEvent.drop(screen.getByRole('button', { name: /drop files here or click to select/i }), {
+    fireEvent.drop(screen.getByRole('button', { name: /drag and drop files here, or click to select/i }), {
       dataTransfer: { files: [zip, doc] },
     });
 
@@ -155,7 +155,7 @@ describe('Documents tabs: no switch mid-drop (review L5)', () => {
     await screen.findByTestId('packs-panel');
     const zip = new File([new Uint8Array([1, 2, 3])], 'course-a.zip', { type: 'application/zip' });
     // Zip-only drop whose install rejects: nothing installed, nothing to switch to.
-    fireEvent.drop(screen.getByRole('button', { name: /drop files here or click to select/i }), {
+    fireEvent.drop(screen.getByRole('button', { name: /drag and drop files here, or click to select/i }), {
       dataTransfer: { files: [zip] },
     });
     await act(async () => {
@@ -183,7 +183,7 @@ describe('Documents tabs: no switch mid-drop (review L5)', () => {
     await screen.findByTestId('packs-panel');
     const zip = new File([new Uint8Array([1, 2, 3])], 'course-a.zip', { type: 'application/zip' });
     const doc = new File(['hello'], 'notes.txt', { type: 'text/plain' });
-    fireEvent.drop(screen.getByRole('button', { name: /drop files here or click to select/i }), {
+    fireEvent.drop(screen.getByRole('button', { name: /drag and drop files here, or click to select/i }), {
       dataTransfer: { files: [zip, doc] },
     });
     await waitFor(() => expect(extraction.release).not.toBeNull());
@@ -209,7 +209,7 @@ const renderPage = async () => {
 const dropZipAndDoc = () => {
   const zip = new File([new Uint8Array([1, 2, 3])], 'course-a.zip', { type: 'application/zip' });
   const doc = new File(['hello'], 'notes.txt', { type: 'text/plain' });
-  fireEvent.drop(screen.getByRole('button', { name: /drop files here or click to select/i }), {
+  fireEvent.drop(screen.getByRole('button', { name: /drag and drop files here, or click to select/i }), {
     dataTransfer: { files: [zip, doc] },
   });
 };
@@ -389,7 +389,7 @@ describe('Documents tabs: two concurrent drops (review PRR-221)', () => {
     expect(store.packs).toHaveLength(1); // the pack landed mid-drop A: the switch is deferred
 
     // Drop B arrives while A is still uploading.
-    fireEvent.drop(screen.getByRole('button', { name: /drop files here or click to select/i }), {
+    fireEvent.drop(screen.getByRole('button', { name: /drag and drop files here, or click to select/i }), {
       dataTransfer: { files: [new File(['again'], 'second.txt', { type: 'text/plain' })] },
     });
     await waitFor(() => expect(extraction.byName.has('second.txt')).toBe(true));

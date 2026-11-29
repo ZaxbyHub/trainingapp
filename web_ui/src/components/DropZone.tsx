@@ -149,7 +149,15 @@ export const DropZone: React.FC<DropZoneProps> = React.memo(
         onClick={handleClick}
         role="button"
         tabIndex={disabled ? -1 : 0}
-        aria-label="Drop files here or click to select"
+        // The e2e seam for "drop a file on the zone" (the drop event itself).
+        // It was an aria-label before, which axe-core 4.14 forbids (WCAG 2.5.3).
+        data-testid="document-dropzone"
+        // No aria-label: the accessible name comes from the visible text
+        // (the upload instruction and the accepted-formats hint). An
+        // aria-label that paraphrases the visible text violates WCAG 2.5.3
+        // Label in Name, which axe-core 4.14 enforces (it promoted
+        // label-content-name-mismatch out of its experimental tag, so it now
+        // runs under the wcag21a tag set this repo's axe gate scans).
         aria-disabled={disabled}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
