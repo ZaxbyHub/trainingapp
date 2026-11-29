@@ -12,7 +12,8 @@
  *
  * UI seams (shared with the desktop app, see src/components/PacksPanel.tsx):
  *   data-testid="packs-panel", "pack-install-input", "pack-row-<id>-<ver>",
- *   "pack-status-<id>-<ver>", Training page "training-pack-select" and
+ *   "pack-status-<id>-<ver>", the document drop zone
+ *   ("document-dropzone"), Training page "training-pack-select" and
  *   "training-player-frame". The retired gate notice
  *   (data-testid="pack-gate-notice") must never appear.
  */
@@ -21,7 +22,7 @@ import zlib from 'node:zlib';
 import JSZip from 'jszip';
 import { expect, test, type Page } from '@playwright/test';
 
-const DROPZONE_SELECTOR = '[aria-label="Drop files here or click to select"]';
+const DROPZONE_SELECTOR = '[data-testid="document-dropzone"]';
 const PACK_ID = 'browser-parity-course';
 const PACK_NAME = 'Browser Parity Course';
 const SLIDE_DOC_PATH = 'docs/slide-001-5rN4PvXJM5d.json';

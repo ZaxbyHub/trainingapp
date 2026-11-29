@@ -142,7 +142,7 @@ function renderPage(): ReturnType<typeof render> {
 
 /** Drop a file onto the DropZone (the drag-and-drop upload path). */
 function dropFile(fileName: string): void {
-  const dropZone = screen.getByRole('button', { name: /drop files here or click to select/i });
+  const dropZone = screen.getByRole('button', { name: /drag and drop files here, or click to select/i });
   const file = new File(['content'], fileName, { type: 'application/pdf' });
   fireEvent.drop(dropZone, {
     dataTransfer: { files: [file], items: [{ kind: 'file', getAsFile: () => file }] },
@@ -152,7 +152,7 @@ function dropFile(fileName: string): void {
 /** Wait until the page leaves the loading branch (DropZone mounted). */
 async function waitForLoaded(): Promise<void> {
   await waitFor(() => {
-    expect(screen.getByRole('button', { name: /drop files here or click to select/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /drag and drop files here, or click to select/i })).toBeInTheDocument();
   });
 }
 
