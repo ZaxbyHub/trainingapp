@@ -1,3 +1,4 @@
+import { VECTOR_INDEX_VERSION } from './vector-index';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EmbeddingEntry } from '../../types/embedding';
@@ -348,7 +349,7 @@ describe('vector index across two tabs (shared IndexedDB + snapshot store)', () 
       key: 'idMapping',
       data: [{ id: 99, docId: 'ghost-doc', chunkIndex: 0, text: 'ghost text' }],
     });
-    db.set('version', { key: 'version', version: 3 });
+    db.set('version', { key: 'version', version: VECTOR_INDEX_VERSION });
 
     const idx = await freshIndex();
     await idx.addBatch([entry('doc-real', 0, 'real chunk', 50)]);
