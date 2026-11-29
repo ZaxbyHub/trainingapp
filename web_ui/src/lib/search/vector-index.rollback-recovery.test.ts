@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { VectorIndex } from './vector-index';
+import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 
 const mockEdgeVecInstance: {
   insert: ReturnType<typeof vi.fn>;
@@ -195,7 +195,7 @@ describe('VectorIndex save-failure rollback recovery (U1 probe)', () => {
     const edgevec = await import('edgevec');
     const loadMock = (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load;
 
-    const idb = makeStatefulIdb({ version: { key: 'version', version: 3 } });
+    const idb = makeStatefulIdb({ version: { key: 'version', version: VECTOR_INDEX_VERSION } });
     (globalThis as { indexedDB?: unknown }).indexedDB = idb;
 
     // save #1's merged snapshot: its temp.save is a PARKED write (the

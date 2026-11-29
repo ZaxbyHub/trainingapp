@@ -65,13 +65,25 @@ test.describe('axe below-fold geometry', () => {
   test('the full-page axe scan reports a below-fold color-contrast violation', async ({ page }) => {
     await openSettings(page);
 
-    // Plant the violation ~3000px below the last Settings section, inside the
-    // app's scroller (.ui-shell__main, overflow auto): light gray text on a
-    // white background is ~1.9:1, a serious color-contrast failure wherever
-    // it sits. Settings' sections are natural-height, so the grown viewport
-    // settles instead of chasing the content.
+    // Plant the violation ~3000px below the last Settings section: light gray
+    // text on a white background is ~1.9:1, a serious color-contrast failure
+    // wherever it sits. Settings' sections are natural-height, so the grown
+    // viewport settles instead of chasing the content.
+    //
+    // The plant lives INSIDE the Settings surface (.settings-page), not as a
+    // sibling of it in the scroller: the Settings page fills the viewport
+    // (min-height: 100%), so the scroller's content height grows with the
+    // viewport the shared grow loop sets. A plant parked at the END of the
+    // scroller's content therefore moves down by exactly as much as the
+    // viewport grows and can never come on screen - the grow loop would run to
+    // its cap with the node still below the fold. Inside the surface the
+    // plant is part of the page's own content (which stays put while the
+    // extra viewport height is added BELOW it), so the grow loop fits it and
+    // the tripwire keeps its meaning.
     const planted = await page.evaluate(() => {
-      const scroller = document.querySelector('.ui-shell__main') ?? document.body;
+      const surface = document.querySelector('.settings-page') as HTMLElement | null;
+      const scroller = document.querySelector('.ui-shell__main') as HTMLElement | null;
+      const host = surface ?? scroller ?? document.body;
       const spacer = document.createElement('div');
       spacer.style.height = '3000px';
       const node = document.createElement('p');
@@ -79,12 +91,17 @@ test.describe('axe below-fold geometry', () => {
       node.textContent = 'deliberate below-fold contrast violation planted for the axe gate geometry check';
       node.style.color = '#cfcfcf';
       node.style.background = '#ffffff';
-      scroller.append(spacer, node);
-      return { scroller: scroller.tagName, top: node.getBoundingClientRect().top };
+      host.append(spacer, node);
+      return {
+        scroller: scroller?.tagName ?? null,
+        host: host.className,
+        top: node.getBoundingClientRect().top,
+      };
     });
     // Non-vacuous geometry: the node starts below the initial 900px fold, so a
     // single fixed-viewport pass could never see it.
     expect(planted.scroller, 'the app scroller exists (.ui-shell__main)').toBe('MAIN');
+    expect(planted.host, 'the plant sits inside the Settings surface').toBe('settings-page');
     expect(planted.top, 'the planted node starts below the initial fold').toBeGreaterThan(900);
 
     await page.waitForTimeout(500);

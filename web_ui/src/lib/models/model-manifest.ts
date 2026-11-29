@@ -82,15 +82,16 @@ export const RERANKER_MODEL_PATH = `reranker/${RERANKER_MODEL_DIR}`;
 
 /**
  * Base path for the ONNX Runtime WASM binaries.
- * Transformers.js v3 requests the JSEP build (`ort-wasm-simd-threaded.jsep.wasm`)
- * plus its `.jsep.mjs` loader, and otherwise loads them from jsdelivr — which
- * breaks offline use. We override `env.backends.onnx.wasm.wasmPaths` to this dir.
+ * Transformers.js 4.3.2 imports `onnxruntime-web/webgpu`, whose bundle requests
+ * the asyncify build (`ort-wasm-simd-threaded.asyncify.wasm` + `.mjs`) and falls
+ * back to jsdelivr offline. We override `env.backends.onnx.wasm.wasmPaths` to
+ * this dir and list the asyncify pair in the required asset manifest.
  */
 export const ONNX_RUNTIME_WASM_BASE = `${MODELS_BASE}/ort/`;
 
-/** The exact ORT artifacts Transformers.js v3 fetches at runtime. */
-export const ONNX_RUNTIME_WASM_FILE = 'ort-wasm-simd-threaded.jsep.wasm';
-export const ONNX_RUNTIME_LOADER_FILE = 'ort-wasm-simd-threaded.jsep.mjs';
+/** The exact ORT artifacts Transformers.js v4 fetches at runtime. */
+export const ONNX_RUNTIME_WASM_FILE = 'ort-wasm-simd-threaded.asyncify.wasm';
+export const ONNX_RUNTIME_LOADER_FILE = 'ort-wasm-simd-threaded.asyncify.mjs';
 
 /**
  * wllama's own WASM runtime. wllama uses the AssetsPathConfig `default` value

@@ -19,13 +19,13 @@ vi.mock('../api/streaming', () => ({
   // watchdog default — the explicit-shape mock must provide them.
   DEFAULT_FIRST_BYTE_TIMEOUT_MS: 30_000,
   DESKTOP_FIRST_BYTE_TIMEOUT_MS: 600_000,
-  SSEStreamConsumer: vi.fn().mockImplementation(() => ({
+  SSEStreamConsumer: vi.fn().mockImplementation(function () { return ({
     onToken: vi.fn(),
     onDone: vi.fn(),
     onError: vi.fn(),
     start: vi.fn(),
     stop: vi.fn().mockResolvedValue(undefined),
-  })),
+  }); }),
 }));
 
 describe('TokenStreamManager', () => {
@@ -282,15 +282,15 @@ describe('TokenStreamManager', () => {
       expect(manager).toBeDefined();
     });
 
-    it('clears flush timer', () => {
-      // cancel() only cancels a flush timer if one was actually scheduled.
-      // Pushing a token schedules a RAF, so cancel() must tear it down.
+    it('clears the animation frame without clearing a timeout', () => {
       const cancelAnimationFrameSpy = vi.spyOn(global, 'cancelAnimationFrame');
+      const clearTimeoutSpy = vi.spyOn(global, 'clearTimeout');
 
       manager.pushToken('buffered'); // schedules a RAF
       manager.cancel();
 
       expect(cancelAnimationFrameSpy).toHaveBeenCalled();
+      expect(clearTimeoutSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -407,6 +407,35 @@ describe('TokenStreamManager', () => {
   });
 
   describe('Hidden-tab setTimeout fallback (S4)', () => {
+    it('clears the hidden-tab timeout without cancelling an animation frame', () => {
+      const originalHidden = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      const clearTimeoutSpy = vi.spyOn(global, 'clearTimeout');
+      const cancelAnimationFrameSpy = vi.spyOn(global, 'cancelAnimationFrame');
+
+      try {
+        manager.pushToken('bg-token');
+        manager.cancel();
+
+        expect(clearTimeoutSpy).toHaveBeenCalled();
+        expect(cancelAnimationFrameSpy).not.toHaveBeenCalled();
+      } finally {
+        if (originalHidden) {
+          Object.defineProperty(document, 'visibilityState', originalHidden);
+        } else {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => 'visible',
+          });
+        }
+        clearTimeoutSpy.mockRestore();
+        cancelAnimationFrameSpy.mockRestore();
+      }
+    });
+
     it('uses setTimeout fallback when document is hidden', () => {
       // NEW contract (issue #36 / S4): when the tab is hidden, RAF is
       // suspended by the browser, so scheduleFlush falls back to a setTimeout

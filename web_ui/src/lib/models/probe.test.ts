@@ -33,7 +33,7 @@ describe('probeAsset', () => {
       status: 200,
       contentType: 'application/wasm',
     });
-    expect(await probeAsset('/models/ort/ort-wasm-simd-threaded.jsep.wasm', fetcher)).toBe(true);
+    expect(await probeAsset('/models/ort/ort-wasm-simd-threaded.asyncify.wasm', fetcher)).toBe(true);
   });
 
   it('reports NOT present for the SPA fallback (200 + text/html) — the core regression', async () => {

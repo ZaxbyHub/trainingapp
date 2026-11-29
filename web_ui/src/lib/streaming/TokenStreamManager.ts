@@ -6,6 +6,7 @@
 import { SSEStreamConsumer, DEFAULT_FIRST_BYTE_TIMEOUT_MS } from '../api/streaming';
 import type { SearchResult } from '../../types/search';
 import type { Citation, Grounding, LearnResult } from '../api/types';
+import type { SafetyTurnMetadata } from '../rag/safety-classifier';
 
 type TokenCallback = (token: string) => void;
 
@@ -32,6 +33,8 @@ type DoneCallback = (data: {
   retrievalDegraded?: boolean;
   /** Number of context chunks dropped to fit the token budget (F11). */
   contextTrimmed?: number;
+  /** Issue #365 (WI4): set when the answer is a safety-branch refusal. */
+  safety?: SafetyTurnMetadata;
 }) => void;
 type ErrorCallback = (error: string) => void;
 
@@ -47,6 +50,7 @@ export class TokenStreamManager {
 
   private tokenBuffer: string[];
   private flushTimer: number | null;
+  private flushTimerKind: "raf" | "timeout" | null;
   private tokenCallback: TokenCallback | null;
   private doneCallback: DoneCallback | null;
   private errorCallback: ErrorCallback | null;
@@ -65,6 +69,7 @@ export class TokenStreamManager {
     this.firstByteTimeoutMs = firstByteTimeoutMs;
     this.tokenBuffer = [];
     this.flushTimer = null;
+    this.flushTimerKind = null;
     this.tokenCallback = null;
     this.doneCallback = null;
     this.errorCallback = null;
@@ -143,13 +148,17 @@ export class TokenStreamManager {
     if (useTimeoutFallback) {
       this.flushTimer = window.setTimeout(() => {
         this.flushTimer = null;
+        this.flushTimerKind = null;
         this.flushBuffer();
       }, 100) as unknown as number;
+      this.flushTimerKind = "timeout";
     } else {
       this.flushTimer = requestAnimationFrame(() => {
         this.flushTimer = null;
+        this.flushTimerKind = null;
         this.flushBuffer();
       });
+      this.flushTimerKind = "raf";
     }
   }
 
@@ -186,6 +195,8 @@ export class TokenStreamManager {
     abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
     retrievalDegraded?: boolean;
     contextTrimmed?: number;
+    /** Issue #365 (WI4): safety-branch refusal metadata (see DoneCallback). */
+    safety?: SafetyTurnMetadata;
   }): void {
     if (this.cancelled) return;
 
@@ -312,11 +323,12 @@ export class TokenStreamManager {
    */
   private clearFlushTimer(): void {
     if (this.flushTimer !== null) {
-      // The timer may be either a RAF handle or a setTimeout handle. Use both
-      // cancellers defensively (each is a no-op for the wrong type).
-      cancelAnimationFrame(this.flushTimer);
-      clearTimeout(this.flushTimer);
+      // vitest's fake-timers type-check distinguishes timer handle types, and
+      // jsdom keeps timer and RAF id spaces separate; use the matching canceller.
+      if (this.flushTimerKind === "timeout") clearTimeout(this.flushTimer);
+      else if (this.flushTimerKind === "raf") cancelAnimationFrame(this.flushTimer);
       this.flushTimer = null;
+      this.flushTimerKind = null;
     }
   }
 

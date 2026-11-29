@@ -20,7 +20,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "typecheck:all": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "vitest run",
+    "pretest": "npm run build",
+    "test": "node ../scripts/check-quarantine-discovery.mjs && vitest run",
     "test:watch": "vitest",
     "test:e2e": "npm run build && playwright test --config playwright.config.ts",
     "test:visual": "npm run build && playwright test --config playwright.visual.config.ts",
@@ -30,10 +31,10 @@
   },
   "dependencies": {
     "@fontsource/inter": "^5.2.8",
-    "@huggingface/transformers": "^3.0.0",
+    "@huggingface/transformers": "^4.3.2",
     "@wllama/wllama": "^3.5.1",
     "@wllama/wllama-compat": "^3.8.1",
-    "dexie": "^4.4.4",
+    "dexie": "^4.4.7",
     "edgevec": "^0.6.0",
     "flexsearch": "^0.8.0",
     "jszip": "^3.10.1",
@@ -57,12 +58,12 @@
     "@types/node": "^22.20.1",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@vitejs/plugin-react": "^6.3.0",
     "@webgpu/types": "^0.1.74",
     "fake-indexeddb": "^6.2.8",
-    "jsdom": "^25.0.0",
+    "jsdom": "^31.0.1",
     "typescript": "^5.9.3",
-    "vite": "^6.0.7",
-    "vitest": "^3.0.0"
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   }
 }
