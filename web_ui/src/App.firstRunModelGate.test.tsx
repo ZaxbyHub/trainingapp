@@ -122,6 +122,19 @@ describe('ChatPage desktop first-run model gate (AC5 UI)', () => {
     expect(dialog.closest('[inert]')).toBeNull();
   });
 
+  it('the inert boundary keeps the native boolean attribute form (React 19 turned `inert` into a boolean DOM prop)', async () => {
+    // React 18 treated `inert` as an unknown attribute, so `inert: ''` rendered
+    // `inert=""`. React 19 made `inert` a real boolean DOM prop: `inert: ''`
+    // coerces to false and DROPS the attribute entirely, while `inert: true`
+    // renders the same `inert=""`. The gates must keep the native form, so the
+    // covered content's attribute value is the empty string - neither "true"
+    // nor absent. (This is the assertion that would catch a silent flip.)
+    const { container } = renderGate(status({}));
+    await screen.findByRole('alertdialog', { name: /AI models are not installed yet/i });
+    const content = container.querySelector('.chat-page__content') as HTMLElement;
+    expect(content.getAttribute('inert')).toBe('');
+  });
+
   it('desktop gate ONLY (inference mode seeded to api, so the browser gate cannot be up): content is still inert', async () => {
     // Inside Electron the stored 'api' mode is honoured (the browser coerces it back to browser-local).
     (window as unknown as { desktopApi: unknown }).desktopApi = {};

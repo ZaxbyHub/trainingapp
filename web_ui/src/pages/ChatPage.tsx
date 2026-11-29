@@ -1401,7 +1401,13 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
 
   return (
     <div className="chat-page">
-      <div ref={gatedContentRef} className="chat-page__content" {...(modelGateUp ? { inert: '' } : {})}>
+      {/* React 19 makes `inert` a BOOLEAN DOM prop (it was an unknown attribute
+          in React 18, where `inert: ''` rendered `inert=""`). `inert: true` is
+          the React 19 spelling and renders the identical `inert=""` attribute,
+          so the DOM the gates produce is byte-for-byte what React 18 produced.
+          The fallback hook (components/inertFallback.ts) emulates `inert` only
+          where the engine lacks native support. */}
+      <div ref={gatedContentRef} className="chat-page__content" {...(modelGateUp ? { inert: true } : {})}>
       {/* Session-level retrieval-degradation notice (#268): exactly one
           persistent status line while keyword-only, nothing while ok. */}
       <RetrievalHealthNotice />

@@ -9,7 +9,9 @@
  * returns on reload until the underlying misconfiguration is fixed.
  */
 
-import { useState, useEffect } from 'react';
+// React 19's @types/react removed the GLOBAL `JSX` namespace; the module-scoped
+// one is imported explicitly instead (the supported React 19 spelling).
+import { useState, useEffect, type JSX } from 'react';
 import { Banner, Button } from '../ui';
 import '../pages/chat.css';
 
