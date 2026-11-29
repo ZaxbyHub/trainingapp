@@ -170,9 +170,7 @@ describe('ChatPage S1: switch-mid-stream does not corrupt conversation history',
     const gate = makeDeferred();
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(makeDeferredStream(gate));
 
     const onSaveConversation = vi.fn();
@@ -406,9 +404,7 @@ describe('ChatPage F1: first-turn fast-complete does not create a duplicate conv
     // creating a duplicate. Under the fix, handleSend AWAITS the send-time save
     // (with its synchronous onCreate), so the ref is set before runGeneration.
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(async function* (): AsyncGenerator<RAGEvent> {
       yield { type: 'token', data: 'FAST-' };
       yield {
@@ -703,9 +699,7 @@ describe('ChatPage PRR-001: switch mid-stream PERSISTS the partial turn to the o
     const PARTIAL_TOKEN = 'PARTIAL-A-';
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
 
     const onSaveConversation = vi.fn();
@@ -832,7 +826,7 @@ describe('ChatPage PRR-001: switch mid-stream PERSISTS the partial turn to the o
  * cancelActiveStream().
  *
  * Timing approach (deterministic, no brittle microtask counts):
- *   - We use FAKE TIMERS so the RAF that TokenStreamManager.pushToken schedules
+ *   - We stub requestAnimationFrame for this test so TokenStreamManager's RAF
  *     does NOT auto-fire. Tokens therefore stay buffered in tokenBuffer and
  *     never reach onToken/messagesRef during streaming.
  *   - We push several tokens (they buffer).
@@ -844,8 +838,8 @@ describe('ChatPage PRR-001: switch mid-stream PERSISTS the partial turn to the o
  *     content would contain ZERO streamed tokens (the buffer was never flushed
  *     into messagesRef before cancel ran).
  *
- * Fake timers do NOT block Promise microtasks, so the async orchestrator loop
- * still advances and calls pushToken; only the macrotask-driven RAF is gated.
+ * The RAF stub does NOT block Promise microtasks, so the async orchestrator
+ * loop still advances and calls pushToken while the tokens remain buffered.
  */
 describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', () => {
   beforeEach(() => {
@@ -877,18 +871,15 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
   });
 
   test('Stop persists the FULL streamed content including tokens that were buffered (unflushed) at cancel time', async () => {
-    vi.useFakeTimers();
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
 
-    // Three tokens pushed in sequence; all stay buffered (RAF never fires under
-    // fake timers), so messagesRef's assistant content is EMPTY until cancel()
-    // flushes the buffer.
+    // Three tokens pushed in sequence; all stay buffered (RAF is stubbed), so
+    // messagesRef's assistant content is EMPTY until cancel() flushes the buffer.
     const TOKENS = ['T1-', 'T2-', 'T3-TAIL'];
     const FULL = TOKENS.join('');
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(async function* (): AsyncGenerator<RAGEvent> {
       for (const t of TOKENS) {
         yield { type: 'token', data: t };
@@ -936,12 +927,9 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
       fireEvent.click(sendButton);
     });
 
-    // Advance microtasks (NOT macrotimers) so initialize() resolves and the
-    // orchestrator yields all three tokens into the TokenStreamManager buffer.
-    // Fake timers do not block Promise microtask resolution, so the for-await
-    // loop advances. We do NOT advance fake timers, so the scheduled RAF never
-    // fires — tokens remain buffered and messagesRef's assistant content is
-    // still empty.
+    // Advance microtasks so initialize() resolves and the orchestrator yields
+    // all three tokens into the TokenStreamManager buffer. The RAF stub keeps
+    // them buffered and messagesRef's assistant content still empty.
     await act(async () => {
       for (let i = 0; i < 12; i++) await Promise.resolve();
     });
@@ -962,8 +950,6 @@ describe('ChatPage PRR-005: handleCancel preserves cancel-flushed tail tokens', 
     await act(async () => {
       for (let i = 0; i < 4; i++) await Promise.resolve();
     });
-
-    vi.useRealTimers();
 
     // === PRR-005 ASSERTIONS =================================================
 
@@ -1044,9 +1030,7 @@ describe('ChatPage PRR-006a: unmount mid-stream PERSISTS the finalized partial t
     const PARTIAL_TOKEN = 'UNMOUNT-PARTIAL-';
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
 
     const onSaveConversation = vi.fn();
@@ -1171,9 +1155,7 @@ describe('ChatPage PRR-006b: engine switch mid-stream PERSISTS the finalized par
     const PARTIAL_TOKEN = 'ENGINE-SWITCH-PARTIAL-';
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
     orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
 
     const onSaveConversation = vi.fn();
@@ -1335,12 +1317,18 @@ describe('ChatPage #269 AC1 (C1): mid-stream switch keeps B\'s view and record i
   test('mid-stream switch to existing B keeps view.messages equal to B\'s messages and B\'s record clean after a follow-up send (C1)', async () => {
     const gate = makeDeferred();
     const PARTIAL_TOKEN = 'PARTIAL-A-';
+    // One token per turn. The mock used to yield the SAME token for every
+    // query, so the follow-up send's OWN first token was indistinguishable from
+    // a leak of turn A's token, and the assertions below only held while that
+    // token stayed buffered - a ~16 ms race (the same one the new-chat
+    // mid-stream spec had). With a per-turn token the assertions can say what
+    // the tripwire is about: B's thread plus the new turn, and nothing from A.
+    const FOLLOWUP_TOKEN = 'PARTIAL-B-';
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
-    orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
+    orchestrator.query.mockImplementation(makeParkingStream(gate, FOLLOWUP_TOKEN));
+    orchestrator.query.mockImplementationOnce(makeParkingStream(gate, PARTIAL_TOKEN));
 
     // Fake store: seeded with B's own record; every defined-id save overwrites
     // that conversation's record (mirrors saveMessages' update branch).
@@ -1429,20 +1417,39 @@ describe('ChatPage #269 AC1 (C1): mid-stream switch keeps B\'s view and record i
     });
 
     // === ASSERTION 2: the view is B's thread + the new turn only =============
+    // The new turn's OWN first token may or may not have been flushed by now
+    // (a frame-timing question, not the defect under test), so the assertion
+    // is about what must NOT be there: anything from turn A.
+    const viewThread = view.messages.map((m) => `${m.role}:${m.content}`);
+    expect(viewThread.length, 'the view holds exactly three messages').toBe(3);
+    expect(viewThread.slice(0, 2), 'the view holds B\'s thread plus the new turn').toEqual([
+      'user:B-QUESTION',
+      'user:FOLLOW-UP-B',
+    ]);
     expect(
-      view.messages.map((m) => `${m.role}:${m.content}`),
-      'the view after a follow-up send in B must be B\'s thread plus the new turn only'
-    ).toEqual(['user:B-QUESTION', 'user:FOLLOW-UP-B', 'assistant:']);
+      ['assistant:', `assistant:${FOLLOWUP_TOKEN}`],
+      'the assistant entry is the placeholder or carries the NEW turn\'s own token'
+    ).toContain(viewThread[2]);
+    expect(
+      viewThread.some((m) => m.includes('A-QUESTION') || m.includes(PARTIAL_TOKEN)),
+      'the view must not carry anything from turn A'
+    ).toBe(false);
 
     // === ASSERTION 3: B's stored record equals the same thread ===============
     // At base the send-time save writes A's polluted thread into B's record.
     const storedB = store.get('B') ?? [];
+    const storedThread = storedB.map((m) => `${m.role}:${m.content}`);
+    expect(storedThread.length, 'B\'s record holds exactly three messages').toBe(3);
+    expect(storedThread.slice(0, 2), 'B\'s record holds B\'s thread plus the new turn').toEqual([
+      'user:B-QUESTION',
+      'user:FOLLOW-UP-B',
+    ]);
     expect(
-      storedB.map((m) => `${m.role}:${m.content}`),
-      'B\'s stored record after the follow-up send must be B\'s thread plus the new turn only'
-    ).toEqual(['user:B-QUESTION', 'user:FOLLOW-UP-B', 'assistant:']);
+      ['assistant:', `assistant:${FOLLOWUP_TOKEN}`],
+      'the recorded assistant entry is the placeholder or carries the NEW turn\'s own token'
+    ).toContain(storedThread[2]);
     expect(
-      storedB.some((m) => m.content.includes('A-QUESTION')),
+      storedB.some((m) => m.content.includes('A-QUESTION') || m.content.includes(PARTIAL_TOKEN)),
       'B\'s record must not contain A\'s messages'
     ).toBe(false);
   });

@@ -101,11 +101,11 @@ vi.mock('./lib/llm/llm-factory', () => ({
 }));
 
 vi.mock('./lib/rag/rag-orchestrator', () => ({
-  RAGOrchestrator: vi.fn().mockImplementation(() => ({
+  RAGOrchestrator: vi.fn().mockImplementation(function () { return ({
     query: async function* () {
       yield { type: 'complete', data: { answer: 'Assistant reply', sources: [], chunks: [] } };
     },
-  })),
+  }); }),
 }));
 
 vi.mock('./components/StreamingIndicator', () => ({
@@ -115,7 +115,7 @@ vi.mock('./components/InferenceModeToggle', () => ({
   InferenceModeToggle: () => null,
 }));
 vi.mock('./lib/streaming', () => ({
-  TokenStreamManager: vi.fn().mockImplementation(() => ({
+  TokenStreamManager: vi.fn().mockImplementation(function () { return ({
     onToken: vi.fn(),
     onDone: vi.fn(),
     onError: vi.fn(),
@@ -124,7 +124,7 @@ vi.mock('./lib/streaming', () => ({
     error: vi.fn(),
     cancel: vi.fn(),
     dispose: vi.fn(),
-  })),
+  }); }),
 }));
 
 // --- Documents/Settings pages: replaced with trivial markers so navigation
@@ -151,7 +151,7 @@ describe('App — F-KEYBOARD-REGRESSION: global Ctrl+, works from any page', () 
 
     // Leave the default Chat page for Documents — this unmounts ChatPage,
     // along with its own chat-scoped useKeyboardShortcuts registration.
-    const documentsNavButton = screen.getByRole('button', { name: 'Documents' });
+    const documentsNavButton = await screen.findByRole('button', { name: 'Documents' });
     fireEvent.click(documentsNavButton);
 
     await waitFor(() => {
@@ -174,7 +174,7 @@ describe('App — F-KEYBOARD-REGRESSION: global Ctrl+, works from any page', () 
   it('does not navigate on a plain "," keydown (no Ctrl/Cmd) while on Documents', async () => {
     render(<App />);
 
-    const documentsNavButton = screen.getByRole('button', { name: 'Documents' });
+    const documentsNavButton = await screen.findByRole('button', { name: 'Documents' });
     fireEvent.click(documentsNavButton);
 
     await waitFor(() => {

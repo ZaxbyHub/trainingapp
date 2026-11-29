@@ -38,6 +38,14 @@ export interface StorageDbNames {
    * default-'' special case (getProfilePrefix always holds a random prefix).
    */
   conversations: string;
+  /**
+   * IndexedDB name for the local governance audit log (issue #366, WI5).
+   * Profile-namespaced like every other store, but a SEPARATE lifecycle from
+   * conversations: Clear Cache deliberately does NOT delete it (retention is
+   * governed by its own window + the audit viewer's explicit Clear), while a
+   * full-profile / orphan Delete removes it with the rest. See deleteNamespace.
+   */
+  audit: string;
 }
 
 /**
@@ -118,6 +126,7 @@ export function getStorageDbNames(): StorageDbNames {
     vector: `${prefix}-doc-qa-index`,
     keyword: `${prefix}-doc-qa-keywords`,
     conversations: `${prefix}-doc-qa-conversations`,
+    audit: `${prefix}-doc-qa-audit`,
   };
 }
 
@@ -128,7 +137,7 @@ export function getStorageDbNames(): StorageDbNames {
  * orphan prefix is discoverable (Adopt/Delete) and an orphan Delete removes
  * the chat history it owns.
  */
-const ORPHAN_DB_RE = /^([a-z0-9]{3,8})-doc-qa-(documents|indexes|keywords|conversations)$/;
+const ORPHAN_DB_RE = /^([a-z0-9]{3,8})-doc-qa-(documents|indexes|keywords|conversations|audit)$/;
 
 /**
  * One-time, best-effort migration of orphaned per-session databases into the
@@ -413,20 +422,47 @@ export async function deleteNamespace(
   if (typeof indexedDB === 'undefined') {
     return;
   }
+  if (options.includeConversations === true && typeof window !== 'undefined') {
+    // Full namespace destruction revokes desktop custody first, then every
+    // loaded renderer stops draining and closes its audit connection before
+    // deleteDatabase starts. Clear Cache keeps the audit log and skips this.
+    await window.desktopApi?.revokeAuditNamespace?.(prefix);
+    window.dispatchEvent(new CustomEvent('audit:namespace-revoked', { detail: { prefix } }));
+  }
   const names = [
     `${prefix}-doc-qa-documents`,
     `${prefix}-doc-qa-indexes`,
     `${prefix}-doc-qa-keywords`,
-    ...(options.includeConversations === true ? [`${prefix}-doc-qa-conversations`] : []),
+    // Issue #366 (WI5): the audit db rides the FULL-DESTRUCTION arm only.
+    // Clear Cache (default path) deliberately keeps the governance log -
+    // its lifecycle is retention + the audit viewer's own Clear (disclosed
+    // in the Clear Cache section text + CONFIGURATION.md). Destroying a
+    // namespace outright (orphan/full-profile Delete) takes it with the rest.
+    ...(options.includeConversations === true
+      ? [`${prefix}-doc-qa-conversations`, `${prefix}-doc-qa-audit`]
+      : []),
   ];
   await Promise.all(
     names.map(
       (name) =>
-        new Promise<void>((resolve) => {
+        new Promise<void>((resolve, reject) => {
           const req = indexedDB.deleteDatabase(name);
-          req.onsuccess = () => resolve();
-          req.onerror = () => resolve();
-          req.onblocked = () => resolve();
+          let settled = false;
+          const finish = (error?: Error): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) reject(error);
+            else resolve();
+          };
+          // A blocked delete can still complete when the last connection closes.
+          // Wait a bounded interval; never report success merely because blocked.
+          const timer = setTimeout(() => finish(new Error(`deleting ${name} timed out after a blocked wait`)), 5000);
+          req.onsuccess = () => finish();
+          req.onerror = () => finish(req.error ?? new Error(`deleting ${name} failed`));
+          req.onblocked = () => {
+            console.warn(`[profile] delete blocked for ${name}; waiting up to 5s for open connections to close`);
+          };
         })
     )
   );

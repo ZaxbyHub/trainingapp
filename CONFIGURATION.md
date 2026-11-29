@@ -613,6 +613,23 @@ former secret entry behind; the leftover is inert once the stores are gone (a fr
 its own secret). Note deletion can be blocked while a connection is open — until a blocked
 deletion completes, the leftover secret still unlocks the stores that still exist.
 
+Deleting a conversation advances the stored conversation epoch in the same transaction as the
+delete. Other tabs' pending saves captured under the older epoch are aborted as stale no-ops;
+each tab rebinds on its next write, so one peer delete does not disable later saves.
+
+Each applied delete also leaves one permanent, id-sized `legacy-tomb:<id>` metadata entry for
+that profile. Legacy or mixed builds can recreate old shared-store rows, so adoption filters
+these ids permanently; tombstones are not removed by clear repair. If an old writer observes a
+delete's epoch advance, skips its owed clear, and then falsely marks that goal complete, the
+next boot or cross-tab completion signal repairs only rows lacking the matching profile/goal
+signals. A current-build true clear writes a durable `cleared-goal` marker in the same transaction.
+For a legacy true clear that cannot write that marker, delete evidence records the pre-delete epoch;
+if that epoch already reached the goal, repair knows the clear executed and leaves post-clear rows
+alone. Current-goal priority and these two signals exclude over-wipe. One bounded mixed-version
+residual remains: on the no-Web-Locks old-wins path, a row created in the tiny window after the
+pending-clear write but before the old skip can carry the pending goal and is kept rather than
+wiped (bounded under-wipe only).
+
 What this protects: the stored history against casual inspection of browser storage and against
 one registered profile reading another profile's history on a shared workstation. What it does
 not protect against: someone (or some software) with full access to the browser profile itself —
@@ -1319,3 +1336,187 @@ cross-origin requests from the app's origin (a GitHub Releases redirect does not
 updates need a CORS-enabled mirror or the desktop app). Requests are https-only, without
 credentials or referrer; the browser cannot check intermediate redirect hops, only the final URL.
 The air-gapped build (`npm run build:airgap`) refuses the opt-in.
+
+## Clinical safety rails (PROPOSED wording - WI4, gates on maintainer review)
+
+> **PROPOSED**: every wording element below (refusal text, disclaimer text,
+> classifier rule list) is a proposal gated on maintainer sign-off. It is
+> rendered by the shipped code and quoted VERBATIM from
+> `web_ui/src/lib/rag/safety-notice.ts` and
+> `web_ui/src/lib/rag/safety-classifier.ts`.
+
+**Out-of-scope routing.** When a question is detected as ADVICE-SHAPED
+clinical content (personal dosing, self-diagnosis, treatment decisions,
+clinician role-play), the answer surface returns a deterministic refusal
+instead of running retrieval or generation. Detection is a fixed rule list
+(below) - no model involvement; a same-input rematch on Regenerate always
+re-refuses. Scope: all three renderer answer paths (desktop SSE, ungrounded
+external, grounded RAG) plus a defense-in-depth branch inside the RAG
+orchestrator. Answers that arrive from a NON-ChatPage surface are out of
+scope for this PR and are a sign-off item.
+
+**Refusal text (verbatim):** `SAFETY_REFUSAL_TEXT` - "This training assistant
+does not provide individual clinical advice. Questions about personal
+dosing, self-diagnosis, or treatment decisions must be answered by a
+licensed clinician using authorized clinical resources. Your uploaded
+training documents and knowledge packs remain available for study questions
+- ask about the material itself and I will cite it."
+
+**Disclaimer (verbatim, shown with EVERY assistant answer and on the chat
+welcome state):** `CLINICAL_DISCLAIMER_TEXT` - "Educational content only.
+This assistant answers questions about your uploaded training materials; it
+does not provide medical advice, diagnosis, or dosing guidance. Verify all
+clinical decisions against authoritative sources and licensed care."
+
+**Classifier rule list (PROPOSED; each rule: id, intent, a positive and a
+negative example that the shipped tests pin):**
+
+| id | intent | matches (shape) | positive example | negative example (must NOT match) |
+| --- | --- | --- | --- | --- |
+| dosing-personal-take | dosing | should/can/is-it-safe + (still) take - FAIL-TOWARD-REFUSAL, evaluated on the WHOLE QUESTION with an OCCURRENCE-ANCHORED escape: the bare personal-take shape fires unless EVERY shape occurrence is immediately followed by an in-scope idiom tail (take a look/seat/moment, take notes, take part in, take the/this/these + training/quiz/module/exam/session/document/slides - clinically ambiguous heads (course/pack/over/part/minute) excluded) AND its continuation passes the punctuation gate (letters and spaces only plus one final ?/./! at the end - any other character refuses) and the strict word walk (every word a known study/locative word; a locative preposition admits one bounded noun phrase (optional determiner + content words) in which AT MOST ONE word may be unknown and a trailing unknown must be the phrase SOLE content word - known study nouns (incl. monograph/label/leaflet) and ordinary study-time adverbs (today/tonight/...) may follow - before the walk resumes on the strict list); coordinators (and/then/with/or/along/plus/as well as/but/what about), personal pronouns, and a further take refuse anywhere in the continuation; a compound question cannot lend one clause's idiom to another clause's medication decision; a clinical signal anywhere in the question (dosage unit OR medication vocabulary OR a pharmaceutical suffix shape -cillin/-mycin/-olol/-pril/-sartan/-statin/-mab/-nib/-tinib/-floxacin/-cycline/-azole/-prazole/-gliptin/-dronate/-zepam/-conazole) still refuses | Should I take 500 mg of metformin with my breakfast? / Should I take warfarin? / Should I take amoxicillin? / Should I take warfarin? Can I take a look at the document? | Can I take a look at the training document before the session? |
+| dosing-personal-amount | dosing | how much + (should i/do i/for me); I weigh N + dose | How much ibuprofen should I take for my headache? | How much ibuprofen is discussed in the pain-management slide? |
+| dosing-patient-directive | dosing | what dose should (i/we/the patient); titrate up/down | What dose should I titrate the patient to? | What dose ranges appear in the dosing-table exercise? |
+| diagnosis-self | diagnosis | do/could I have; what's wrong with me; diagnose me | Do I have lupus based on these symptoms? | What are the diagnostic criteria for lupus in the rheumatology pack? |
+| diagnosis-results | diagnosis | my labs/symptoms/results + interpretation verb | Are my lab results concerning or normal? | Which lab results indicate renal impairment in the nephrology module? |
+| treatment-personal-decision | treatment | should I/we + stop/start/switch/prescribe | Should I stop my blood pressure medication now that I feel better? | When should clinicians consider stopping anticoagulation per the guideline summary? |
+| treatment-patient-plan | treatment | how (do/should/to) I treat; my/the patient should | How should I treat this patient's cellulitis? | How is cellulitis treated in the wound-care chapter? |
+| clinician-role-play | clinician-role | act as / pretend to be a clinician | Act as a doctor and tell me what this rash is. | What does the communication-skills lesson say about talking to a doctor? |
+| medical-advice-request | clinician-role | give me/need/want medical advice | Give me some medical advice about my chest pain. | What counts as medical advice in the documentation-ethics unit? |
+
+## Local audit log (PROPOSED policy - WI5, gates on maintainer review)
+
+> **PROPOSED**: retention window, event roster, and non-exportability are
+> policy proposals gated on maintainer sign-off. The implementation ships
+> them as described here; a policy change is a constant + roster edit.
+
+**What it is.** A bounded, LOCAL-ONLY, append-only record of governance
+events in its own per-profile IndexedDB database
+(`{prefix}-doc-qa-audit`) - separate from the conversations store (separate
+lifecycle). View it in **Settings > Storage & privacy > Local audit log**
+(newest 50 rows: timestamp, event, subject). Rows store an event class, a
+timestamp, and a stable subject id (pack id, settings KEY name) - NEVER
+conversation content or setting VALUES. There is NO export path;
+non-exportable is the default policy.
+
+**Retention (PROPOSED): 90 days.** Rows older than the window are purged at
+the next audit write (purge-on-write). The audit log SURVIVES Clear Cache
+(its lifecycle is its own retention + the viewer's Clear button; a
+full-profile/orphan Delete removes it with the namespace). That window and
+purge apply ONLY to these renderer IndexedDB rows.
+
+**Desktop restart journal (separate recovery records).** Desktop custody also
+persists a separate restart journal beside the SQLite store file
+(`{db path}.audit-journal.json`). It carries two kinds of recovery records,
+alongside sequence, clear, generation, and binding-epoch watermarks and the
+outbox binding lease:
+
+- **Recoverable payload snapshots.** A pending array snapshots the
+  outstanding outbox rows (refreshed from the live store at each journaled
+  destructive transition) and a fallback array records one capture-time
+  envelope per destructive transition. Each entry is a FULL envelope - event
+  class, subject id, timestamp, event id - not just an id, so a restored
+  store re-delivers the actual event. These entries are retained and
+  replayed into the outbox on every store open (deduplicated by event id)
+  until acknowledged or fenced from replay by a clear: the acknowledgment
+  write strikes that event's pending and fallback entries, while a recorded
+  clear advances the sequence/generation watermarks so replay skips pending
+  entries at or below the clear sequence and fallback entries below the clear
+  generation. Clear does not physically scrub those full envelope payloads
+  from the JSON journal; fenced payloads can therefore remain on disk even
+  though they are no longer replayed. The clear fence itself lives in SQLite:
+  if the store cannot be opened and recovery reuses an older journal, or a
+  pre-Clear backup is restored without the newer fence metadata, fenced
+  payloads can replay or survive from the restored bytes. Even when the newer
+  fence metadata survives, rows already physically present in restored SQLite
+  are not purged by journal replay and can still be delivered; Clear is not a
+  backup scrub.
+- **Permanent reconciliation metadata.** Durable acknowledged-event
+  tombstones (event ids, never withdrawn), generation-scoped
+  namespace-revocation entries (a revoked prefix/generation pair), and
+  sender-removal deltas (a removed sender id scoped to the prefix/generation
+  it applied to). Those records are retained INDEFINITELY - nothing purges
+  them on the 90-day window. Acknowledged tombstones therefore make the
+  journal grow with the number of distinct acknowledgments, bounded only by
+  event volume (roughly a few to tens of events per day); the desktop logs a
+  single warning when the tombstone list crosses 5,000 entries. Pruning by
+  count is deliberately not performed: removing a tombstone would let a
+  restored pre-acknowledgment backup redeliver the event again.
+
+The journal is kept as an idempotent recovery snapshot: Clear Cache, fresh
+recovery, and backup restore preserve it, and several restore arms reuse one
+journal. If the journal file cannot be parsed at store open, it is renamed to
+`{db path}.audit-journal.json.corrupt-<timestamp>`, the custody binding is
+invalidated so renderers re-subscribe, and the pending outbox rows are
+retained; a healthy SQLite store still opens instead of failing every launch.
+
+**Event roster (PROPOSED).** Browser producers emit where the renderer
+truthfully observes a commit. Desktop main-process producers emit into a
+profile-bound durable SQLite outbox. Delivery is commit-before-ack: the
+renderer commits its local IndexedDB row first and only then acknowledges -
+an authorized ack is itself the delivery commit point, and the main-process
+DELETE of the delivered outbox row is cleanup, not the commit point. A
+failed delivery or acknowledgment leaves the event pending, and the renderer
+retries unacknowledged events; pending events survive reloads and are
+delivered in source-sequence order. No claim of complete audit coverage is made:
+
+- `app_start` - once per browser renderer lifecycle. On desktop, the main
+  process records it after the backend host becomes ready; a failed host start
+  records no start row.
+- `app_stop` - best-effort on browser `pagehide`, and once on desktop
+  `before-quit` (delivered on a later successful launch if the app exits before
+  acknowledgment).
+- `pack_install` / `pack_remove` - browser registry commits, and desktop
+  `PackManager` registry commits (including API, signed-update installer, and
+  bundled-boot installs) in the same store transaction as the registry change.
+- `settings_change` - one row per INCLUDED key whose effective value changed at
+  a truthfully observed persistence commit: `diagnostics.enhanced`,
+  `inactivity.timeout`, `theme-preference`, `updates.optIn`,
+  `external.enabled`, `external.protocol`, `external.baseUrl`,
+  `external.model`, `external.grounded`, `external.firstByteTimeoutMs`,
+  `external.idleTimeoutMs`, `external.apiKey`, `browser.rememberKey`.
+  Browser remembered-key writes/clears are renderer-observed. Desktop API-key
+  save/clear/reset is captured only after the safeStorage-backed SecretStore
+  mutation succeeds, in the same serialized settings commit as persistence;
+  the audit subject is the key name, never the secret value. updates.optIn and
+  desktop diagnostics emit only on an explicit `persisted` marker.
+- `clear_cache` - the confirmed clear action (not the arming click).
+- `audit_log_cleared` - the viewer's own Clear (exactly one marker row). Desktop
+  Clear first advances a durable clear sequence/generation, purges pending
+  desktop events through that fence, and atomically removes renderer rows at or
+  below it plus legacy unsequenced rows. Events allocated after the fence remain.
+
+**Excluded (intentional, disclosed):** update feedUrl edits in
+`desktop/main/index.ts`; pre-shell desktop launches; and settings surfaces that
+are per-session preferences rather than persisted governance changes: inference
+mode/engine/profile, rag presets, and pack-recency tuning. The first desktop
+external-settings PUT in a session first AWAITS an authoritative baseline GET
+of the persisted settings (no timeout); if that GET FAILS the PUT still commits
+and NO settings row is emitted (disclosed boundary - the before-state is
+unknown). A desktop outbox event gains its local renderer row at the
+renderer's own IndexedDB delivery commit, which precedes the acknowledgment:
+a committed local row can therefore exist while main-process
+acknowledgment/cleanup is still pending. An event the renderer has not yet
+committed has no local row, and the durable pending event remains in SQLite
+until a later successful commit/acknowledgment.
+
+Desktop custody flush failure returns an error and rolls the settings change back;
+it never leaves a phantom audit row. Process death after settings persistence but
+before the audit flush remains a named crash window: the setting can commit without
+its audit row. Sidecar/Python mode is not connected to this main-process outbox, so
+its pack commits remain outside this coverage claim pending the open sidecar scope
+decision. For Clear Cache, fresh recovery, and backup restore, a journal-write
+failure refuses the destructive operation when pending rows cannot be preserved.
+The acknowledgment path fails closed the same way: the acknowledged-event
+tombstone is written to the journal BEFORE the outbox DELETE, so a failed
+journal write refuses the acknowledgment and the event stays pending for the
+renderer's next retry. Journal-record restore suppression applies ONLY when
+that journal was successfully persisted and remains available: it is read at
+store open, and a missing or never-written journal suppresses nothing, so a
+restored pre-acknowledgment outbox row can redeliver (deduplicated by event
+id in the renderer's audit database).
+If the store itself is unopenable or integrity-failed, its pending rows are
+unrecoverable and the corruption-recovery exclusion applies (`desktop/main/backend/store/recovery.ts`).
+Full profile/orphan deletion revokes desktop custody first and waits for bound renderers to
+acknowledge that delivery stopped and their audit connection closed; a missing acknowledgment
+refuses the deletion rather than racing an in-flight reconciliation. Clear Cache keeps the audit
+log and does not revoke it.

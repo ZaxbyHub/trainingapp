@@ -161,13 +161,19 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
 
   test('clearing to New Chat mid-stream displays an empty thread and the next conversation is created from the new turn only (#269 AC2)', async () => {
     const gate = makeDeferred();
-    const PARTIAL_TOKEN = 'PARTIAL-A-';
+    // One token per turn. The mock used to yield the SAME token for every
+    // query, which made the assertions depend on whether the NEW turn's own
+    // first token had been flushed inside a ~16 ms window - a racy assertion
+    // that could fail under load for a reason that has nothing to do with the
+    // defect under test. With a per-turn token the assertions can say exactly
+    // what the tripwire is about: nothing from turn A may reach the new turn.
+    const PARTIAL_TOKEN_A = 'PARTIAL-A-';
+    const PARTIAL_TOKEN_B = 'PARTIAL-B-';
 
     const orchestrator = { query: vi.fn() };
-    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(
-      () => orchestrator as unknown as ragModule.RAGOrchestrator
-    );
-    orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN));
+    vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
+    orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN_B));
+    orchestrator.query.mockImplementationOnce(makeParkingStream(gate, PARTIAL_TOKEN_A));
 
     const onSaveConversation = vi.fn();
     const setCurrentConversationId = vi.fn();
@@ -207,10 +213,10 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
       fireEvent.click(screen.getByRole('button', { name: /send message/i }));
     });
     await act(async () => {
-      await waitForPartialContent(() => view.messages, PARTIAL_TOKEN);
+      await waitForPartialContent(() => view.messages, PARTIAL_TOKEN_A);
     });
     expect(
-      view.messages.some((m) => m.role === 'assistant' && m.content.includes(PARTIAL_TOKEN)),
+      view.messages.some((m) => m.role === 'assistant' && m.content.includes(PARTIAL_TOKEN_A)),
       'sanity: the stream must be live in A before New Chat'
     ).toBe(true);
 
@@ -241,21 +247,34 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
     });
 
     // === ASSERTION 2: the view is exactly the new turn =======================
+    // The new turn's OWN first token may or may not have been flushed by now
+    // (that is a frame-timing question, not the defect under test), so the
+    // assertion is about what must NOT be there: anything from turn A.
+    expect(view.messages.length, 'the view after the next send holds only the new turn').toBe(2);
+    expect(view.messages[0].role, 'the new turn is the user message').toBe('user');
+    expect(view.messages[0].content, 'the new turn is the question that was sent').toBe('NEXT-QUESTION');
+    expect(view.messages[1].role, 'the new turn has its assistant placeholder').toBe('assistant');
     expect(
-      view.messages.map((m) => `${m.role}:${m.content}`),
-      'the view after the next send must hold only the new turn'
-    ).toEqual(['user:NEXT-QUESTION', 'assistant:']);
+      ['', PARTIAL_TOKEN_B],
+      'the assistant entry is the placeholder or carries the NEW turn\'s own token'
+    ).toContain(view.messages[1].content);
+    expect(
+      view.messages.some((m) => m.content.includes(PARTIAL_TOKEN_A) || m.content.includes('A-QUESTION')),
+      'nothing from turn A may reach the new turn'
+    ).toBe(false);
 
     // === ASSERTION 3: the create-path save carries ONLY the new turn =========
     const createCalls = onSaveConversation.mock.calls.filter(([id]) => id === undefined);
     expect(createCalls.length, 'the next send must take the create path (undefined id)').toBeGreaterThanOrEqual(1);
     const created = (createCalls[createCalls.length - 1][1] as ChatMessage[]).map((m) => `${m.role}:${m.content}`);
-    expect(created, 'the next conversation must be created from the new turn only').toEqual([
-      'user:NEXT-QUESTION',
-      'assistant:',
-    ]);
+    expect(created.length, 'the created conversation holds exactly two messages').toBe(2);
+    expect(created[0], 'the next conversation starts with the new turn').toBe('user:NEXT-QUESTION');
     expect(
-      created.some((c) => c.includes('A-QUESTION')),
+      ['assistant:', `assistant:${PARTIAL_TOKEN_B}`],
+      'the created conversation holds the new turn only (the assistant entry may already carry its own token)'
+    ).toContain(created[1]);
+    expect(
+      created.some((c) => c.includes('A-QUESTION') || c.includes(PARTIAL_TOKEN_A)),
       'the created conversation must not start from A\'s old thread'
     ).toBe(false);
   });

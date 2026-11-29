@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLfsPointer } from './lib/lfs-detect.mjs';
+import { stageOnnxRuntimeWasm } from './lib/ort-staging.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_UI = resolve(__dirname, '..');
@@ -283,26 +284,17 @@ function prepareOnnxRuntimeWasm() {
     join(REPO_ROOT, 'node_modules', 'onnxruntime-web', 'dist'),
   ];
   const destDir = join(PUBLIC_MODELS, 'ort');
-  ensureDir(destDir);
 
-  let copied = 0;
-  for (const dir of candidateDirs) {
-    if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir)) {
-      // ORT ships .wasm and supporting .mjs/.js loaders; copy the wasm binaries
-      // and any ort-*.mjs glue next to them.
-      if (/^ort.*\.(wasm|mjs)$/.test(entry)) {
-        copyInto(join(dir, entry), join(destDir, entry));
-        copied++;
-      }
-    }
-    if (copied > 0) break; // first dir that has them wins
-  }
+  // The staging rules (every candidate dir is scanned; the first dir that
+  // offers a given FILE NAME wins within the run; a destination left by an
+  // earlier build is overwritten) live in scripts/lib/ort-staging.mjs so they
+  // can be executed by a test.
+  const copied = stageOnnxRuntimeWasm({ candidateDirs, destDir });
 
   if (copied === 0) {
     warn(
-      'no ONNX Runtime JSEP .wasm files found in node_modules. Run `npm install` first, ' +
-        'or copy ort-wasm-simd-threaded.jsep.wasm (and ort-wasm-simd-threaded.jsep.mjs) ' +
+      'no ONNX Runtime .wasm files found in node_modules. Run `npm install` first, ' +
+        'or copy ort-wasm-simd-threaded.asyncify.wasm (and ort-wasm-simd-threaded.asyncify.mjs) ' +
         'into public/models/ort/ manually. The app will not embed offline without them.'
     );
   } else {

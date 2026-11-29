@@ -2,11 +2,15 @@
  * Tests for the packaged-model manifest + offline readiness gate.
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import {
   checkPackagedModels,
   EMBEDDING_MODELS_BASE,
   ONNX_RUNTIME_WASM_BASE,
+  ONNX_RUNTIME_LOADER_FILE,
+  ONNX_RUNTIME_WASM_FILE,
   type PackagedModel,
   type PackagedModelGroup,
   type HeadFetcher,
@@ -222,6 +226,40 @@ describe('EXCLUDED_MODEL_GROUPS env-var wiring (prepare-models --no-llm → Vite
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();
+    }
+  });
+});
+
+describe('ONNX Runtime artifacts (manifest coverage)', () => {
+  // The Transformers.js 4.x runtime requests the asyncify ORT build. The
+  // packaged-model manifest is what the staging/checksum gate covers, so the
+  // manifest must list exactly the artifacts the runtime loads - otherwise the
+  // shipped asset escapes both the checksum and the offline readiness check.
+  const manifest = JSON.parse(
+    readFileSync(path.resolve(__dirname, '../../../public/models/manifest.json'), 'utf8')
+  ) as { models?: { id: string; files?: { path: string; required?: boolean }[] }[] };
+  const ortModel = (manifest.models ?? []).find((m) => m.id === 'onnxruntime-web');
+  const ortFiles = (ortModel?.files ?? []).map((f) => f.path);
+
+  it('lists exactly the asyncify ORT artifacts the runtime loads', () => {
+    expect(ortFiles.sort()).toEqual(
+      [
+        'ort/ort-wasm-simd-threaded.asyncify.mjs',
+        'ort/ort-wasm-simd-threaded.asyncify.wasm',
+      ].sort()
+    );
+    expect(ortFiles).toContain(`ort/${ONNX_RUNTIME_WASM_FILE}`);
+    expect(ortFiles).toContain(`ort/${ONNX_RUNTIME_LOADER_FILE}`);
+  });
+
+  it('ships the artifacts the manifest requires (present in the installed runtime)', () => {
+    const distDir = path.resolve(__dirname, '../../../node_modules/onnxruntime-web/dist');
+    for (const file of ortFiles) {
+      const name = file.replace(/^ort\//, '');
+      expect(
+        existsSync(path.join(distDir, name)),
+        `installed onnxruntime-web must provide ${name} for the manifest entry ${file}`
+      ).toBe(true);
     }
   });
 });
