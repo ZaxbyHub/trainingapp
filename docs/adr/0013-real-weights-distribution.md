@@ -98,6 +98,17 @@ rejected for the reasons recorded above.
   not a build artifact; treat "ship the README" as an instruction to an
   operator, and do not read the old wording as evidence that a packaging step
   emits it.
+  - **Update 2026-11-29 (PR #398):** `scripts/build-portable-release.mjs` now
+    automates that interim producer — it stages the real weights and both
+    packs, runs the fail-closed completeness gate
+    (`scripts/check-portable-bundle.mjs`), creates and tests the 7z archive,
+    splits it into sub-2-GiB parts, and writes the per-part and
+    whole-archive SHA-256 files plus `README-portable.txt`. The normative
+    asset set and the rejoin/verify commands are in
+    `docs/releases/offline-bundle-contract.md`. The paragraph above records
+    the state as of 2026-10-20 and is left unchanged as history; the
+    two-artifact build-out that #171 tracks is still OPEN and is not addressed
+    by this producer.
 - The startup integrity gate is the single CORRUPTION anchor for BOTH
   artifacts: whatever is staged is verified against `resources/manifest.json`
   at every launch, so a missing or corrupted sidecar fails closed with named

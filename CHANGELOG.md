@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+- **Full offline testers-bundle contract, with a fail-closed completeness gate (PR #398)**:
+  A testers release must carry the whole offline application. The normative
+  contract is `docs/releases/offline-bundle-contract.md`; the canonical recipe
+  is `node scripts/build-portable-release.mjs`, which stages the real weights
+  and both knowledge packs, builds the `win-unpacked` tree, runs the
+  fail-closed `scripts/check-portable-bundle.mjs` gate (including a SHA-256
+  comparison of every manifest entry), creates and tests the 7z archive,
+  splits it into sub-2-GiB parts, and writes the per-part and whole-archive
+  checksums plus `README-portable.txt`. The gate rejects a stub/fixture
+  weight in any required model group, a manifest entry that omits its size or
+  digest, a manifest path that resolves outside the bundle, a missing browser
+  offline runtime asset, and a missing README or docs/licenses entry.
+  `tests/test_release_bundle_contract.py` pins that behaviour and is rostered
+  into the merge-blocking `security` job's Audit guards step.
+
 - **The Python ML dependency range moves to the CVE-fixed line, and torch is pinned**:
   - `requirements.txt` moves `sentence-transformers` from `>=2.2.0,<3.0.0` to `>=5.6.0,<6.0.0`. CVE-2026-68770 (critical) is fixed in 5.6.0, so the previous range admitted only vulnerable versions (epic #284 ASK 5, issue #354 AC4). The range stops below 6.0.0 because 6.x forces `transformers` 5.x plus `huggingface-hub>=1.3.0`, which is incompatible with the transformers 4.x line the pip-audit ignore list names.
   - The move also repairs the packaged reranker. ADR 0003 F3(a) records that the shipped 2.7.0 `CrossEncoder` did not accept the `local_files_only` kwarg at all, so `reranking.py` could not construct it - the reranker was dead in the frozen app. 5.7.0's `CrossEncoder` and `SentenceTransformer` both accept the kwarg, and the executed probe confirmed a real encode and a real cross-encode on the new range.
@@ -30,6 +45,7 @@
   - #353 (edgevec family NOT landed): edgevec stays at 0.6.x. `edgevec@0.9.0`'s `EdgeVec.save()` persists bytes its own `EdgeVec.load()` rejects (`ERR_CORRUPTION`), so the vector-index save fails, document deletion fails closed ("Could not fully remove ... from the search index") and the persisted corpus cannot be reloaded after a restart. The upgrade stays open on this issue; the repo now pins the shipped version and the storage-stub contract in a spec, so a re-pin away from `^0.6.0` fails loudly.
   - #354: the five JavaScript audit allowlist entries (3 sharp, 2 tinypool) are removed — the live `npm audit` is clean of HIGH/CRITICAL in all three package graphs — and the pypdf pip-audit ignore is removed with the requirements floor raised to the audited `pypdf>=7.2.0` (owner decision, 2026-11-28).
   - Not claimed here: the edgevec 0.9 upgrade, the seven remaining owner-gated Python families (they keep their entries and their 2027-02-04 expiry until the maintainer rules), and the live `python-conformance` pip-audit gate (unowned advisories in the ambient dev environment) all stay open.
+
 - **Crash-safe conversation deletes + durable desktop governance audit (issues #372/#373)**:
   - #372: conversation deletion advances the profile epoch in the same transaction, writes permanent legacy-adoption tombstones and pending-clear repair evidence, and rebinds stale tabs. Clear repair uses profile/goal-scoped insert signals and execution-time supersession checks so mixed old/new tabs cannot resurrect or incorrectly wipe post-skip rows.
   - #373: desktop pack commits and external API-key custody changes emit commit-faithful audit envelopes into a profile-bound SQLite outbox. The renderer deduplicates, adopts generations, compensates stale inserts, and acknowledges only after its IndexedDB commit. Clear/recovery/restore journal pending events before replacing store bytes; sender destruction invalidates empty bindings.
