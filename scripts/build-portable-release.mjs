@@ -12,9 +12,13 @@
  * weights and both knowledge packs. This script is the canonical recipe.
  * Requires real model weights under models/ and both course packs under
  * desktop/knowledge-pack-src/, plus 7-Zip on PATH or at a standard location.
+ *
+ * The recipe is Windows-first (7-Zip, TrainingApp.exe, npm.cmd) but every
+ * step below is a plain program invocation.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,21 +26,42 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const args = process.argv.slice(2);
-const outFlag = args.indexOf('--out');
-const mxFlag = args.indexOf('--mx');
-const OUT = path.resolve(outFlag >= 0 ? args[outFlag + 1] : path.join(ROOT, '.release-portable'));
-const MX = mxFlag >= 0 ? args[mxFlag + 1] : '5';
-const PART_BYTES = 1900 * 1024 * 1024; // under GitHub's 2 GiB per-asset cap
 
 const fail = (msg) => { console.error(`build-portable-release: ${msg}`); process.exit(1); };
-const run = (cmd, args, cwd = ROOT) => {
-  // shell=true on Windows does not quote an executable path with spaces.
-  const executable = process.platform === 'win32' && cmd.includes(' ') ? `"${cmd}"` : cmd;
-  console.log(`\n> ${cmd} ${args.join(' ')}  [${cwd}]`);
-  const r = spawnSync(executable, args, { cwd, stdio: 'inherit', shell: process.platform === 'win32' });
-  if (r.status !== 0) fail(`command failed (${r.status}): ${cmd} ${args.join(' ')}`);
+
+/** Read a flag that REQUIRES a value. A dangling flag (or a flag followed by
+ * another flag) is an operator error and must say so, not resolve to
+ * `undefined` and crash inside path.resolve. */
+const flagValue = (name) => {
+  const idx = args.indexOf(name);
+  if (idx < 0) return null;
+  const value = args[idx + 1];
+  if (value === undefined || value.startsWith('--')) {
+    fail(`${name} requires a value (got ${value === undefined ? 'no value' : value})`);
+  }
+  return value;
 };
-const npm = (cmd) => process.platform === 'win32' ? `npm.cmd` : 'npm';
+
+const outValue = flagValue('--out');
+const mxValue = flagValue('--mx');
+const OUT = path.resolve(outValue ?? path.join(ROOT, '.release-portable'));
+const MX = mxValue ?? '5';
+const PART_BYTES = 1900 * 1024 * 1024; // under GitHub's 2 GiB per-asset cap
+
+// Windows batch shims (.cmd/.bat) cannot be spawned without a shell on
+// modern Node (CVE-2024-27980), so ONLY those go through cmd.exe. Every
+// other program is spawned directly, so its arguments - including paths
+// with spaces - reach it unchanged instead of being re-parsed by a shell.
+const needsShell = (cmd) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
+const quoteArg = (a) => (/[\s"&<>^()|]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a);
+const run = (cmd, cmdArgs, cwd = ROOT) => {
+  const shell = needsShell(cmd);
+  const argv = shell ? cmdArgs.map(quoteArg) : cmdArgs;
+  console.log(`\n> ${cmd} ${argv.join(' ')}  [${cwd}]`);
+  const r = spawnSync(cmd, argv, { cwd, stdio: 'inherit', shell });
+  if (r.status !== 0) fail(`command failed (${r.status}): ${cmd} ${argv.join(' ')}`);
+};
+const npm = (cmd) => (process.platform === 'win32' ? `${cmd}.cmd` : cmd);
 
 if (!/^[0-9]$/.test(MX)) fail('--mx must be a single digit 0-9');
 
@@ -55,44 +80,95 @@ for (const model of STAGED_MODELS) {
 const packSrc = path.join(ROOT, 'desktop/knowledge-pack-src');
 if (!fs.existsSync(packSrc) || fs.readdirSync(packSrc).length < 2) fail('both knowledge packs must be present in desktop/knowledge-pack-src/');
 
-fs.mkdirSync(OUT, { recursive: true });
-
-run(npm(), ['--prefix', 'web_ui', 'run', 'prepare-models']);
-run(npm(), ['--prefix', 'web_ui', 'run', 'build:desktop']);
-run(npm(), ['--prefix', 'desktop', 'run', 'compile']);
-run(process.execPath, ['desktop/scripts/stage-installer-resources.mjs']);
-run(process.execPath, ['desktop/scripts/build-installer-manifest.mjs', '--stage-dir', 'desktop/installer-resources', '--out', 'desktop/installer-resources/manifest.json']);
-run('npx', ['electron-builder', '--win', '--dir', '--x64'], path.join(ROOT, 'desktop'));
-
-const unpacked = path.join(ROOT, 'desktop/desktop-release/win-unpacked');
-run(process.execPath, ['scripts/check-portable-bundle.mjs', unpacked]);
-
 const sha = spawnSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
 if (sha.status !== 0) fail('cannot resolve short HEAD sha');
-const shortSha = sha.stdout.trim();
+const shortSha = (sha.stdout ?? '').trim();
+if (!/^[0-9a-f]{7,40}$/.test(shortSha)) fail(`cannot resolve short HEAD sha (got ${JSON.stringify(shortSha)})`);
 const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'desktop/package.json'), 'utf8')).version ?? '0.1.0';
 const archiveName = `TrainingApp-portable-${version}-${shortSha}-win64.7z`;
 const archive = path.join(OUT, archiveName);
 
+// A dirty tree means the shipped bytes do not match the named commit (the
+// staged weights and packs are not in git at all). Say so in the build log
+// and in the README rather than implying a clean provenance.
+const dirty = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' });
+const isDirty = dirty.status === 0 && (dirty.stdout ?? '').trim().length > 0;
+if (isDirty) {
+  console.warn(`build-portable-release: WARNING — the working tree is dirty; the archive does not match commit ${shortSha} exactly`);
+}
+
+fs.mkdirSync(OUT, { recursive: true });
+// A previous run into the same OUT can leave an archive and split parts
+// behind. `7z a` UPDATES an existing archive (it keeps entries that are no
+// longer in the source) and stale parts would be uploaded next to the new
+// ones, so the output set is cleared before anything is written.
+for (const stale of [
+  archive,
+  path.join(OUT, `${archiveName}.sha256`),
+  path.join(OUT, 'SHA256SUMS-parts.txt'),
+  ...fs.readdirSync(OUT).filter((f) => f.startsWith(`${archiveName}.part-`)).map((f) => path.join(OUT, f)),
+]) {
+  if (fs.existsSync(stale)) fs.rmSync(stale, { force: true });
+}
+
+run(npm('npm'), ['--prefix', 'web_ui', 'run', 'prepare-models']);
+run(npm('npm'), ['--prefix', 'web_ui', 'run', 'build:desktop']);
+run(npm('npm'), ['--prefix', 'desktop', 'run', 'compile']);
+run(process.execPath, ['desktop/scripts/stage-installer-resources.mjs']);
+run(process.execPath, ['desktop/scripts/build-installer-manifest.mjs', '--stage-dir', 'desktop/installer-resources', '--out', 'desktop/installer-resources/manifest.json']);
+run(npm('npx'), ['electron-builder', '--win', '--dir', '--x64'], path.join(ROOT, 'desktop'));
+
+const unpacked = path.join(ROOT, 'desktop/desktop-release/win-unpacked');
+
 const readme = `TrainingApp portable build (real weights, offline-capable)
 ===========================================================
-Build: master ${shortSha} (${new Date().toISOString().slice(0, 10)}), win-unpacked dir target
+Build: ${isDirty ? 'DIRTY WORKING TREE at' : 'master'} ${shortSha} (${new Date().toISOString().slice(0, 10)}), win-unpacked dir target
 Contains: full real model weights (embedding, fast LLM, quality LLM,
 reranker), both bundled knowledge packs, docs. Fully offline-capable.
 
-Run: unpack this archive anywhere, then run TrainingApp.exe from the
+${isDirty ? 'WARNING: the working tree was dirty at build time, so these bytes do\nnot match commit ' + shortSha + ' exactly.\n\n' : ''}Run: unpack the archive, then run TrainingApp.exe from the
 win-unpacked folder. The app self-verifies resources/manifest.json at
 every startup (a missing/corrupt file fails closed with named files).
 
 Unsigned build (code signing deferred - ADR-0010): SmartScreen will
 show an unknown-publisher warning on first run; choose More info ->
 Run anyway.
+
+Rejoining the split parts
+-------------------------
+The release publishes the archive in sub-2GiB parts
+(${archiveName}.part-00, .part-01, ...). Rejoin them BYTE FOR BYTE, in
+order, then verify:
+
+  Windows (PowerShell):
+    $parts = Get-ChildItem "${archiveName}.part-*" | Sort-Object Name
+    $out = [System.IO.File]::Create("${archiveName}")
+    foreach ($p in $parts) { $s = [System.IO.File]::OpenRead($p.FullName); $s.CopyTo($out); $s.Dispose() }
+    $out.Dispose()
+
+  Linux/macOS:
+    cat ${archiveName}.part-* > ${archiveName}
+
+Verify each part, then the rejoined archive:
+
+  sha256sum -c SHA256SUMS-parts.txt          # every part
+  sha256sum ${archiveName}                   # must equal ${archiveName}.sha256
+
+The whole-archive digest is in ${archiveName}.sha256 (the ".sha256" sidecar).
 `;
 fs.writeFileSync(path.join(unpacked, 'README-portable.txt'), readme);
 fs.writeFileSync(path.join(OUT, 'README-portable.txt'), readme);
 
-const sevenZip = ['7z', 'C:/Program Files/7-Zip/7z.exe', 'C:/Program Files (x86)/7-Zip/7z.exe']
-  .find((candidate) => spawnSync(candidate, ['i'], { encoding: 'utf8' }).status === 0);
+// The bundle gate runs AFTER the README is in place so the README is
+// verified too, and with --verify-hashes so the packaged bytes are checked
+// against the manifest instead of only their sizes.
+run(process.execPath, ['scripts/check-portable-bundle.mjs', unpacked, '--verify-hashes']);
+
+const sevenZip = [
+  'C:/Program Files/7-Zip/7z.exe',
+  'C:/Program Files (x86)/7-Zip/7z.exe',
+  '7z',
+].find((candidate) => spawnSync(candidate, ['i'], { encoding: 'utf8' }).status === 0);
 if (!sevenZip) fail('7-Zip not found (PATH or standard Windows install path)');
 run(sevenZip, ['a', '-t7z', `-mx=${MX}`, '-y', archive, 'win-unpacked'], path.join(ROOT, 'desktop/desktop-release'));
 run(sevenZip, ['t', archive]);
@@ -122,13 +198,16 @@ for await (const chunk of input) {
     if (!partStream) {
       const name = `${archiveName}.part-${String(partIndex).padStart(2, '0')}`;
       partStream = fs.createWriteStream(path.join(OUT, name));
+      partStream.on('error', (err) => fail(`failed writing ${name}: ${err instanceof Error ? err.message : err}`));
       partBytes = 0;
       partHash = createHash('sha256');
     }
     const room = PART_BYTES - partBytes;
     const take = Math.min(room, chunk.length - offset);
     const slice = chunk.subarray(offset, offset + take);
-    partStream.write(slice);
+    // Honour the write stream's backpressure: a slow disk must not let the
+    // queued buffer grow without bound while the archive is streamed.
+    if (!partStream.write(slice)) await once(partStream, 'drain');
     partHash.update(slice);
     partBytes += take;
     offset += take;
@@ -147,5 +226,6 @@ if (partStream) {
 fs.writeFileSync(path.join(OUT, 'SHA256SUMS-parts.txt'), partLines.join('\n') + '\n');
 
 console.log(`\nbuild-portable-release: OK — ${archiveName} (${wholeHash})`);
-console.log(`Upload all ${partLines.length} parts + SHA256SUMS-parts.txt + ${archiveName}.sha256 + README-portable.txt to the release.`);
+console.log(`Upload these ${partLines.length} parts + SHA256SUMS-parts.txt + ${archiveName}.sha256 + README-portable.txt to the release:`);
+for (const line of partLines) console.log(`  ${line.split('  ')[1]}`);
 console.log(`Output directory: ${OUT}`);

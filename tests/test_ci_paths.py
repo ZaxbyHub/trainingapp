@@ -621,6 +621,10 @@ _AUDIT_GUARD_ROSTER = [
     # polices docs-only regressions, so it must bind on every PR via this
     # unbucketed roster (docs/** alone never trips the python bucket).
     "tests/test_docs_migration_notes.py",
+    # PR #398: the offline-bundle contract guard polices the testers-release
+    # recipe and asset set, so it must bind on every PR via this unbucketed
+    # roster for the same reason.
+    "tests/test_release_bundle_contract.py",
 ]
 
 

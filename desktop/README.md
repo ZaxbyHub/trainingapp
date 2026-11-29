@@ -386,18 +386,30 @@ A single-file NSIS installer cannot carry the real-weights payload
 (makensis aborts past its 2 GB embedded-file cap — see the "Known limit"
 note in `bench/RESULTS.md`). Until the two-artifact build-out (#171)
 lands, the shipping form for real weights is the portable bundle built
-from the `win-unpacked` directory target:
+from the `win-unpacked` directory target.
 
-```powershell
-7z a -mx=9 TrainingApp-portable-<version>-win64.7z .\desktop\desktop-release\win-unpacked\*
-Get-FileHash .\TrainingApp-portable-<version>-win64.7z -Algorithm SHA256 |
-  ForEach-Object { "$($_.Hash)  TrainingApp-portable-<version>-win64.7z" } |
-  Set-Content TrainingApp-portable-<version>-win64.7z.sha256
-```
+**Use the canonical recipe** — `node scripts/build-portable-release.mjs`
+— documented in
+[docs/releases/offline-bundle-contract.md](../docs/releases/offline-bundle-contract.md).
+It builds the tree, runs the fail-closed completeness gate
+(`scripts/check-portable-bundle.mjs`), creates and tests the 7z archive,
+splits it into sub-2-GiB parts, and writes every checksum.
 
-Ship the `.7z` + `.sha256` + `desktop/desktop-release/README-portable.txt`
-together; the packaged app self-verifies `resources/manifest.json` at every
-startup, so a missing/corrupt sidecar fails closed with named files.
+Ship **all** of these assets together:
+
+- `TrainingApp-portable-<version>-<sha>-win64.7z.part-00`, `part-01`, …
+  (split at 1900 MiB; never exceed GitHub's 2 GiB per-asset cap)
+- `SHA256SUMS-parts.txt` (per-part hashes)
+- `TrainingApp-portable-<version>-<sha>-win64.7z.sha256` (whole-archive hash)
+- `README-portable.txt`
+
+A single unsplit `.7z` is NOT a usable testers release: GitHub rejects
+assets over 2 GiB, and the per-part checksums are what let a tester
+verify the parts they downloaded. The release body must also give the
+rejoin and verify commands (they are in the generated
+`README-portable.txt`); the packaged app self-verifies
+`resources/manifest.json` at every startup, so a missing/corrupt sidecar
+fails closed with named files.
 
 ## Packaged-boot runtime wiring + initial knowledge pack (#133)
 
