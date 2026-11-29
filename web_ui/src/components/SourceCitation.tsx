@@ -232,7 +232,10 @@ function CitationGroup({
   count,
   children,
 }: {
-  containerRef: React.RefObject<HTMLDivElement>;
+  // React 19: `useRef<T>(null)` now yields `RefObject<T | null>`, so the prop
+  // type has to admit the null member (same convention as
+  // components/DocumentList.tsx and components/inertFallback.tsx).
+  containerRef: React.RefObject<HTMLDivElement | null>;
   listId: string;
   count: number;
   children: React.ReactNode;
