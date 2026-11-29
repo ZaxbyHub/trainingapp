@@ -203,13 +203,12 @@ names the contract it applies.
   established by maintainer merge on 2026-11-07 (PRs #302/#317): bumps to 26.x are compatible
   and bumps above it close, with a comment naming the Node-pin contract (`.nvmrc` 24 and
   `engines.node` <25 — the Node major the desktop's Electron line bundles).
-- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`, and the Python ML
-  family `sentence-transformers`) → stay open.** Label `epic-284-decision` and comment linking
-  epic #284. Two of epic #284's ASK items own these families: **ASK 6 owns the two JavaScript
-  advisory families** (`@huggingface/transformers`, `vitest`), and **ASK 5 owns the Python ML
-  family** (`sentence-transformers`, the `requirements.txt` range). An agent never merges these;
-  the maintainer decides, and closing the transformers PRs would re-open
-  `.github/audit-allowlist.json` findings.
+- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`, `sentence-transformers`) → stay open.** Label
+  `epic-284-decision` and comment linking epic #284. Two of epic #284's ASK items own these
+  families: **ASK 6 owns the two JavaScript advisory families** (`@huggingface/transformers`,
+  `vitest`), and **ASK 5 owns the Python ML family** (`sentence-transformers`, the
+  `requirements.txt` range). An agent never merges these; the maintainer decides, and closing
+  the transformers PRs would re-open `.github/audit-allowlist.json` findings.
 - **PIN, action bump without a pins.json entry → close.** A GitHub-Actions action bump whose
   new @sha is not recorded in `.github/workflows/pins.json` must add the pins.json entry in
   the same PR; otherwise close with a comment naming the pin-record contract

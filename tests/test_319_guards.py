@@ -14,11 +14,11 @@ Revision 4 (plan-critic round 3): SIX classes, precedence
     packtool), established by maintainer merge on 2026-11-07 (PRs #302/#317),
     so bumps to 26.x are compatible and bumps above it close. T2 still
     discloses that tests/test_runtime_pins.py does NOT inspect @types/node;
-  - T3, epic-#284 reserved majors — NARROWED to exactly
-    {@huggingface/transformers, vitest} (round-2 ruling: ASK 6 owns only the
-    transformers and vitest families) -> stay open, label
-    ``epic-284-decision``, comment linking #284 (ASK 6); an agent never
-    merges these;
+  - T3, epic-#284 reserved majors — exactly
+    {@huggingface/transformers, vitest, sentence-transformers} (ASK 6 owns the
+    two JavaScript advisory families, ASK 5 owns the Python ML family) ->
+    stay open, label ``epic-284-decision``, comment linking #284 (ASK 6 and
+    ASK 5); an agent never merges these;
   - PIN (new), a GitHub-Actions action bump whose new @sha is not recorded in
     .github/workflows/pins.json -> the PR must add the pins.json entry in the
     same PR, otherwise close with a comment naming the pin-record contract
@@ -37,7 +37,7 @@ not count), and per class it pins the ACTION, not just a keyword:
     "stay open"); PIN must demand the pins.json entry in the SAME PR and must
     not permit merging without it;
   - T3: label ``epic-284-decision``, stay open, the owning-epic link phrase
-    ``comment linking [epic ]#284``, ASK 6, and "an agent never merges";
+    ``comment linking [epic ]#284``, ASK 6, ASK 5, and "an agent never merges";
   - T5: label ``deps:major-review``, stay open, and NO epic-284-decision /
     owning-epic claim (a T5 that claims epic-284-decision fails);
   - T4: stays open and says no agent merges or closes it;
@@ -79,7 +79,11 @@ EXPECTED_ORDER = ["T1", "T2", "T3", "PIN", "T5", "T4"]
 CLASS_MARKER = re.compile(r"\*\*(T\d|PIN)\b")
 
 TWIN_SET = {"mammoth", "pdfjs-dist"}
-RESERVED_MAJORS = {"@huggingface/transformers", "vitest"}
+# The T3 reserved-major set. Two of epic #284's ASK items own these families:
+# ASK 6 owns the two JavaScript advisory families (@huggingface/transformers,
+# vitest) and ASK 5 owns the Python ML family (sentence-transformers - the
+# `requirements.txt` range). The T5 carve-out mirrors that split.
+RESERVED_MAJORS = {"@huggingface/transformers", "vitest", "sentence-transformers"}
 
 # A negated or contradicting action inside a CLOSE class (T1/T2/PIN).
 NEGATED_CLOSE = re.compile(
@@ -166,7 +170,8 @@ def _check_policy(section_text: str) -> None:
     assert (
         twins == TWIN_SET
     ), f"the T1 extractor-twin set must be exactly {sorted(TWIN_SET)}; got {sorted(twins)}"
-    # Round-3 ruling: ASK 6 owns ONLY the transformers and vitest families.
+    # Round-3 ruling, extended 2026-11-29: ASK 6 owns ONLY the transformers and
+    # vitest families, and ASK 5 owns the Python ML family.
     reserved = members(blocks["T3"], "T3")
     assert reserved == RESERVED_MAJORS, (
         f"the T3 reserved-major set must be exactly {sorted(RESERVED_MAJORS)} "
@@ -201,6 +206,9 @@ def _check_policy(section_text: str) -> None:
         t3
     ), "class T3 must comment linking the owning epic decision (#284)"
     assert "ASK 6" in t3, "class T3 must cite ASK 6 as the owning epic decision"
+    assert (
+        "ASK 5" in t3
+    ), "class T3 must cite ASK 5 as the owning epic decision for the Python ML family"
     assert re.search(
         r"agent never merges", t3, re.IGNORECASE
     ), "class T3 must say an agent never merges the reserved majors"
@@ -307,9 +315,10 @@ Standing policy, highest precedence first: T1 > T2 > T3 > PIN > T5 > T4.
   maintainer merge on 2026-11-07 (PRs #302/#317): bumps to 26.x are
   compatible and bumps above it close, with a comment naming the Node-pin
   contract.
-- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`) →
-  stay open.** Label `epic-284-decision` and comment linking epic #284 (ASK 6
-  owns only these two families). An agent never merges these.
+- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`,
+  `sentence-transformers`) → stay open.** Label `epic-284-decision` and
+  comment linking epic #284 (ASK 6 owns the two JavaScript advisory
+  families, ASK 5 the Python ML family). An agent never merges these.
 - **PIN, action bump without a pins.json entry → close.** A GitHub-Actions
   action bump whose new @sha is not recorded in `.github/workflows/pins.json`
   must add the pins.json entry in the same PR; otherwise close with a comment
@@ -317,8 +326,9 @@ Standing policy, highest precedence first: T1 > T2 > T3 > PIN > T5 > T4.
   `acceptance-precision-contract.test.ts`).
 - **T5, any other semver-major with no owning epic decision () → stay
   open.** Class comment and label `deps:major-review`. No epic-#284 decision
-  owns these (ASK 6 owns only the transformers and vitest families);
-  `electron` and `typescript` majors land here. The maintainer decides.
+  owns these (ASK 6 covers the transformers and vitest families, ASK 5 the
+  Python ML family); `electron` and `typescript` majors land here. The
+  maintainer decides.
 - **T4, contract-compatible minor/patch/digest () → stay open.** Class
   comment and stay open until the maintainer decides; no agent merges or
   closes these.
@@ -400,8 +410,9 @@ def test_check_policy_rejects_t3_with_electron_or_typescript():
     mutated = _block_replace(
         _EXEMPLAR,
         "T3",
-        "(`@huggingface/transformers`, `vitest`)",
-        "(`@huggingface/transformers`, `vitest`, `electron`, `typescript`)",
+        "(`@huggingface/transformers`, `vitest`,\n  `sentence-transformers`)",
+        "(`@huggingface/transformers`, `vitest`,\n  `sentence-transformers`,"
+        " `electron`, `typescript`)",
     )
     assert "`typescript`)" in mutated, "mutation did not apply"
     with pytest.raises(AssertionError):
