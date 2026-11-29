@@ -203,10 +203,13 @@ names the contract it applies.
   established by maintainer merge on 2026-11-07 (PRs #302/#317): bumps to 26.x are compatible
   and bumps above it close, with a comment naming the Node-pin contract (`.nvmrc` 24 and
   `engines.node` <25 — the Node major the desktop's Electron line bundles).
-- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`) → stay open.** Label
-  `epic-284-decision` and comment linking epic #284 (its ASK 6 owns only these two advisory
-  families). An agent never merges these; the maintainer decides, and closing the transformers
-  PRs would re-open `.github/audit-allowlist.json` findings.
+- **T3, epic-#284 reserved majors (`@huggingface/transformers`, `vitest`, and the Python ML
+  family `sentence-transformers`) → stay open.** Label `epic-284-decision` and comment linking
+  epic #284. Two of epic #284's ASK items own these families: **ASK 6 owns the two JavaScript
+  advisory families** (`@huggingface/transformers`, `vitest`), and **ASK 5 owns the Python ML
+  family** (`sentence-transformers`, the `requirements.txt` range). An agent never merges these;
+  the maintainer decides, and closing the transformers PRs would re-open
+  `.github/audit-allowlist.json` findings.
 - **PIN, action bump without a pins.json entry → close.** A GitHub-Actions action bump whose
   new @sha is not recorded in `.github/workflows/pins.json` must add the pins.json entry in
   the same PR; otherwise close with a comment naming the pin-record contract
@@ -216,8 +219,8 @@ names the contract it applies.
   instruction (see Wave merges below).
 - **T5, any other semver-major with no owning epic decision — electron, typescript,
   toolchain majors → stay open.** Class comment and label `deps:major-review`. No epic-#284
-  decision owns these (ASK 6 covers only the transformers and vitest families). The
-  maintainer decides each one.
+  decision owns these (ASK 6 covers the transformers and vitest families, ASK 5 the Python ML
+  family). The maintainer decides each one.
 - **T4, contract-compatible minor/patch/digest → stay open.** Class comment and stay open
   for normal review with the required checks; no agent merges or closes these, and the
   maintainer decides.

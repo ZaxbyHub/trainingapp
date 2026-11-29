@@ -85,7 +85,10 @@ def test_ignore_entries_owned_dated_and_packages_present():
     129 advisories across 7 packages in the legacy harness resolution -
     per-package owned windows with an expiry that forces the upgrade
     decision (scripts/pip_audit_gate.py discloses the asymmetry vs the JS
-    gate's per-advisory ids)."""
+    gate's per-advisory ids). `sentence-transformers` left this set on
+    2026-11-29: requirements.txt moved to >=5.6.0,<6.0.0, which is the
+    CVE-2026-68770 fix point, and the resolved 5.7.0 audits clean - so that
+    family is REMEDIATED, not an accepted-risk window any more."""
     data = json.loads(IGNORE.read_text(encoding="utf-8"))
     entries = data.get("entries") if isinstance(data, dict) else data
     assert isinstance(entries, list) and entries, "ignore file must list owned entries"
@@ -103,7 +106,6 @@ def test_ignore_entries_owned_dated_and_packages_present():
         ), f"ignore entry for {entry['package']} is EXPIRED ({entry['expiry']})"
         packages.add(entry["package"].lower())
     expected = {
-        "sentence-transformers",
         "pillow",
         "chromadb",
         "transformers",
