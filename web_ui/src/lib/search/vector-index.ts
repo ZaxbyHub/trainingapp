@@ -1253,6 +1253,17 @@ export class VectorIndex {
         `is incompatible with current version ${VECTOR_INDEX_VERSION} (embedding space changed). ` +
         `Discarding stored index — re-add documents to rebuild the search index.`
       );
+      // #402: a local operation that arrived during the version read owns
+      // metadata that lives ONLY in the live mapping. Clearing it would wipe
+      // that metadata AND leave an empty mapping that claims authority while
+      // the live index still holds vectors - a "no vector entries" answer
+      // would then be a failed read, not a wiped corpus. The live mapping and
+      // its index are preserved instead: they ARE the truth for this tab.
+      if (this.pendingOps.size > 0) {
+        this.loadOutcome = 'loaded';
+        this.flagReindexRequired();
+        return false;
+      }
       this.idMapping.clear();
       // #402: the corpus was discarded ON PURPOSE, so the empty mapping is
       // the authoritative answer: those vectors really are gone.
@@ -1260,7 +1271,6 @@ export class VectorIndex {
       this.flagReindexRequired();
       return false;
     }
-
     let loadedIndex = null;
 
     try {

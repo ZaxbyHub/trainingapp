@@ -320,7 +320,10 @@ export function DocumentsPage() {
   const latestDocumentsRef = useRef<DocumentEntry[]>([]);
   // F3: in-flight processFile promises keyed by docId, so handleDelete can wait
   // for processing to settle before removing chunks (avoids orphan chunks).
-  const processingPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  // #402: the promise settles with whether the document became searchable, so
+  // a replacement can wait for the complete terminal cleanup of the row it
+  // supersedes before deleting it.
+  const processingPromisesRef = useRef<Map<string, Promise<boolean>>>(new Map());
   // U2: per-document AbortControllers keyed by docId. processFile arms one at
   // start and checks controller.signal between stages; the UI Cancel button
   // calls controller.abort() so the next check throws (caught -> terminal error).
@@ -962,6 +965,8 @@ export function DocumentsPage() {
           console.error('Failed to persist document row:', persistError)
         );
       }
+      // #402: the run reached a searchable document.
+      return true;
     } catch (error) {
       const errorMessage =
         error instanceof Error
@@ -996,9 +1001,19 @@ export function DocumentsPage() {
         console.error('[DocumentsPage] terminal purge failed:', purgeError);
       }
       // PC-13: persist the terminal error row through the production path.
-      const errorRow = latestDocumentsRef.current.find((doc) => doc.id === docId);
+      //
+      // #402: the row is NOT re-persisted when a replacement has superseded
+      // it (its tombstone says the row must not come back) - otherwise a
+      // retry's purge could delete the row and this late write could put it
+      // back, leaving the old and the replacement rows in the store.
+      const errorRow = supersededIdsRef.current.has(docId)
+        ? undefined
+        : latestDocumentsRef.current.find((doc) => doc.id === docId);
       if (errorRow) {
-        void upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
+        // Awaited (not fire-and-forget): the run's promise must cover this
+        // write, so a replacement that supersedes this row can wait for the
+        // complete terminal cleanup before it deletes the row.
+        await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
           (persistError: unknown) => console.error('Failed to persist document row:', persistError)
         );
       }
@@ -1011,6 +1026,8 @@ export function DocumentsPage() {
       if (!wasCancelled) {
         showToast(`Failed to process "${file.name}": ${recordedMessage}`, 'error');
       }
+      // #402: the run ended in a terminal error, not in a searchable document.
+      return false;
     } finally {
       // U2: drop this run's AbortController unless a newer run replaced it.
       if (cancelControllersRef.current.get(docId) === controller) {
@@ -1025,7 +1042,9 @@ export function DocumentsPage() {
     const p = run();
     processingPromisesRef.current.set(docId, p);
     try {
-      await p;
+      // #402: the caller learns whether the document became searchable, so a
+      // replacement can announce what ACTUALLY happened.
+      return await p;
     } finally {
       // Only delete our entry if it still points at this promise (a later call
       // for the same docId may have replaced it).
@@ -1260,6 +1279,15 @@ export function DocumentsPage() {
           let purgeOk = true;
           let purged = 0;
           for (const supersededDoc of item.supersedes) {
+            // #402: wait for the superseded document's OWN terminal cleanup to
+            // finish before its row is deleted. A failed upload persists its
+            // error row at terminal state; without this wait that late write
+            // could land AFTER the delete and put the old row back, leaving
+            // the old and the replacement rows in the store.
+            const inFlight = processingPromisesRef.current.get(supersededDoc.id);
+            if (inFlight) {
+              await inFlight;
+            }
             // #402: the tombstone is filled BEFORE the purge, so a save
             // re-armed during the purge cannot re-create the row this purge
             // removes (saveDocuments is an addition-only upsert).
@@ -1327,19 +1355,9 @@ export function DocumentsPage() {
         if (focusTarget !== undefined) {
           setFocusAfterReplaceId(focusTarget);
         }
-        if (replacedFiles.length > 0) {
-          // #402 (CS-001): announce ONLY what actually happened - a completed
-          // replacement whose re-add was ingested. A partial purge is reported
-          // by the error message alone.
-          const totalRemoved = replacedFiles.reduce((sum, entry) => sum + entry.removed, 0);
-          setReplacementNotice(
-            replacedFiles.length === 1
-              ? `Replaced ${replacedFiles[0]!.removed} previous cop${replacedFiles[0]!.removed === 1 ? 'y' : 'ies'} of "${replacedFiles[0]!.fileName}" with the re-added file.`
-              : `Replaced ${totalRemoved} previous copies with ${replacedFiles.length} re-added files.`
-          );
-        }
 
         // Process each accepted file
+        const announcements: string[] = [];
         for (const { file, entry } of ingestable) {
           // U3 (#275): the loop iterates the LOCAL `accepted` array — deleting
           // a row from state does not stop the loop, so a row deleted while
@@ -1348,7 +1366,20 @@ export function DocumentsPage() {
           if (!ownedIdsRef.current.has(entry.id)) {
             continue;
           }
-          await processFile(file, entry.id);
+          const indexed = await processFile(file, entry.id);
+          // #402 (CS-001/UUI-001): announce ONLY what actually happened - the
+          // replacement completed AND the re-added file became searchable. A
+          // partial purge, or a re-add that failed to index, is reported by
+          // its own message and is never announced as a replacement.
+          const replaced = replacedFiles.find((r) => r.fileName === file.name);
+          if (indexed && replaced) {
+            announcements.push(
+              `Replaced ${replaced.removed} previous cop${replaced.removed === 1 ? 'y' : 'ies'} of "${replaced.fileName}" with the re-added file.`
+            );
+          }
+        }
+        if (announcements.length > 0) {
+          setReplacementNotice(announcements.join(' '));
         }
       } finally {
         for (const item of accepted) {

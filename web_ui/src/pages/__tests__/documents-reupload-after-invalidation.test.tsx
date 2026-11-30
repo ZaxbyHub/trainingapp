@@ -86,7 +86,13 @@ const h = vi.hoisted(() => {
     mockDeleteDocumentFromStore: vi.fn(async (docId: string) => {
       eventLog.push(`delete:${docId}`);
     }),
-    mockUpsertDocument: vi.fn(async (_doc: { id: string }) => {}),
+    mockUpsertDocument: vi.fn(async (doc: { id: string }) => {
+      // The write lands asynchronously: the log records the COMPLETED write,
+      // so the order of a write and a delete is the order they really
+      // happened in.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      eventLog.push(`upsert:${doc.id}`);
+    }),
     mockOnDocumentsRemoteChange: vi.fn((_cb: () => void) => () => {}),
     mockEmbeddingService: {
       isReady: vi.fn(() => true),
@@ -978,6 +984,132 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     expect(chunkSets).toBe(1);
     // The second drop was reported as a duplicate, not silently dropped.
     expect(container.textContent ?? '').toMatch(/Skipped duplicate file: dup\.txt/);
+
+    unmount();
+  });
+
+  // The closeout reviewer's finding: a retry can race the failed upload's
+  // OWN terminal cleanup. The failed upload persists its error row at
+  // terminal state; if that write lands AFTER the retry deleted the row, the
+  // old and the replacement rows both survive in the store.
+  test('the retry waits for the failed upload’s terminal cleanup', async () => {
+    // The failed upload's OWN terminal purge is slow (the FIRST removal call)
+    // and its terminal WRITE is slow too, so a retry that starts while that
+    // cleanup is pending would otherwise delete the row and then have the
+    // late write put it back.
+    let removalCalls = 0;
+    mockVectorIndex.removeByDocId.mockImplementation(async () => {
+      removalCalls += 1;
+      if (removalCalls === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+    });
+    mockUpsertDocument.mockImplementationOnce(async (doc: { id: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      eventLog.push(`upsert:${doc.id}`);
+    });
+    // The first upload fails (the embedding rejects); the retry succeeds.
+    mockEmbeddingService.encodeBatch.mockImplementationOnce(async () => {
+      throw new Error('embedding failed');
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // The failing upload. Its terminal cleanup starts (the removal is called)
+    // while its row is already visible as an error row.
+    await act(async () => {
+      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+      Object.defineProperty(input, 'files', {
+        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(mockVectorIndex.removeByDocId).toHaveBeenCalled();
+    });
+
+    // The retry, WHILE the failed upload's terminal cleanup is still pending
+    // (the user can see the error row and re-drop the file immediately).
+    await act(async () => {
+      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+      Object.defineProperty(input, 'files', {
+        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // The error row's terminal write must land BEFORE its deletion: a write
+    // after the delete would put the old row back.
+    await waitFor(
+      () => {
+        expect(eventLog.some((entry) => entry.startsWith('delete:'))).toBe(true);
+      },
+      { timeout: 15000 }
+    );
+    const deletedId = eventLog.find((entry) => entry.startsWith('delete:'))!.replace('delete:', '');
+    const upsertIndex = eventLog.indexOf(`upsert:${deletedId}`);
+    const deleteIndex = eventLog.indexOf(`delete:${deletedId}`);
+    expect(upsertIndex, 'the failed row was persisted at terminal state').toBeGreaterThanOrEqual(0);
+    expect(deleteIndex).toBeGreaterThan(upsertIndex);
+
+    unmount();
+  });
+
+  // The closeout reviewer's finding: the replacement was announced BEFORE the
+  // re-added file was indexed, so a re-add that failed to index was announced
+  // as a completed replacement.
+  test('does not announce a replacement whose re-add failed to index', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    // The re-add's embedding fails, so the replacement never becomes
+    // searchable.
+    mockEmbeddingService.encodeBatch.mockRejectedValue(new Error('embedding failed'));
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // The failure is surfaced...
+    await waitFor(() => {
+      expect(showToastSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to process "dup.txt"'),
+        'error'
+      );
+    });
+    // ...and NO replacement was announced, because nothing was re-added.
+    expect(container.textContent ?? '').not.toMatch(/Replaced \d+ previous cop/);
 
     unmount();
   });

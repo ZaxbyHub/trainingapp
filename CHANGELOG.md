@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- **A document can be re-added after the search index was invalidated (issue #402)**:
+  - The embedding-space upgrade that moved `VECTOR_INDEX_VERSION` 3 -> 4 discards the stored vector corpus, so the documents' rows survive while their vectors do not. The app tells the user to re-add their documents, but the upload path skipped every re-add as a duplicate - the documented recovery did not work.
+  - A re-add now REPLACES the surviving row instead of being skipped: the old row's index footprint (vector index, keyword index) and its persisted row are purged before the new chunk set is written, so the corpus cannot end up holding the old and the new chunk sets side by side for one file. The keyword index carries no version gate, so permitting the upload without replacing it would have done exactly that.
+  - The replacement is keyed on the vector index's own view - it holds no mapping for that document id - and never on the document's chunk count, which cannot express "the vectors were wiped" (the surviving rows keep their original positive chunk count). A failed upload's row is replaceable too, so the "please try again" message the user is shown is no longer blocked by the duplicate check.
+  - The replacement fails CLOSED. It only happens when the vector index's mapping was loaded authoritatively; an index whose mapping read failed reports "ready" with an empty mapping, and treating that emptiness as "the vectors were wiped" would have destroyed a healthy document.
+  - The Electron path is unchanged: the desktop backend owns that corpus, so a desktop re-add is still deduped by name and size and never replaces.
+  - A same-name upload is only a duplicate when the file's byte length matches too, which the surviving rows record. Two different files that share a name AND a byte length are still treated as the same document; that gap is out of scope for this change.
+
 - **Full offline testers-bundle contract, with a fail-closed completeness gate (PR #398)**:
   A testers release must carry the whole offline application. The normative
   contract is `docs/releases/offline-bundle-contract.md`; the canonical recipe

@@ -188,4 +188,34 @@ describe('vector index mapping authority (#402)', () => {
     expect(instance.isMappingAuthoritative()).toBe(true);
     expect(instance.getLoadOutcome()).toBe('version-discarded');
   });
+
+  it('preserves the live mapping when a local operation is pending during a version-mismatched refresh', async () => {
+    // The refresh path (scheduleRefresh) re-runs load(). A local operation
+    // that arrives during the version read owns metadata that lives ONLY in
+    // the live mapping: clearing it would wipe that metadata AND leave an
+    // empty mapping that claims authority while the live index still holds
+    // vectors - a "no vector entries" answer would be a failed read, not a
+    // wiped corpus.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.getLoadOutcome()).toBe('version-discarded');
+
+    // A local vector lands (an unsaved local op).
+    await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
+
+    // The refresh hits the same mismatched version with that op pending.
+    await instance.load();
+
+    expect(
+      instance.hasDocEntries('doc-local'),
+      'the pending local operation’s mapping survived the refresh'
+    ).toBe(true);
+    expect(instance.getLoadOutcome()).not.toBe('version-discarded');
+    expect(instance.isMappingAuthoritative()).toBe(true);
+  });
 });
