@@ -1361,6 +1361,10 @@ export function DocumentsPage() {
               // The row stays in state, so it must stay savable: drop the
               // tombstone for it again.
               supersededIdsRef.current.delete(supersededDoc.id);
+              // #402: the message says "please try again", so this upload's
+              // reservation is released NOW - the user must not be told to
+              // retry while the rest of the batch still holds its name+size.
+              releaseUploadDoc(reservedUploadsRef.current, item.entry.id);
               // #402 (CS-001): report what ACTUALLY happened. A purge can
               // fail after an earlier stage already removed part of the
               // copy's searchable footprint, so "the previous copy was kept"

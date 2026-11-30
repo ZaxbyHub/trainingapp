@@ -273,11 +273,15 @@ export class VectorIndex {
       // their metadata lives in; the next save merges them anyway).
       this.channelUnsub = changeChannel.onRemoteChange(() => {
         if (this.disposed) return;
+        // #402: a remote change means this tab's mapping is STALE - a document
+        // another tab has just added is not in it yet, and until the refresh
+        // completes an absent mapping would authorise replacing THAT healthy
+        // document. The authority is revoked here (not only when the refresh
+        // is skipped); the refresh that follows restores it.
+        this.markMappingStale();
         if (this.pendingOps.size > 0) {
-          // #402: the refresh is skipped (unsaved local work), so this tab's
-          // mapping is stale - another tab changed the corpus. The authority
-          // is revoked until the next merge-save or load.
-          this.markMappingStale();
+          // The refresh is skipped (unsaved local work); the merge-save that
+          // follows restores the authority.
           return;
         }
         this.scheduleRefresh();

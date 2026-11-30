@@ -22,6 +22,31 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 
+// The cross-tab channel is captured so a test can deliver a REMOTE change -
+// the signal that another tab changed the corpus.
+const h = vi.hoisted(() => ({ remoteChange: null as null | (() => void) }));
+
+vi.mock('../storage/cross-tab-channel', () => ({
+  changeChannel: {
+    postChange: vi.fn(),
+    onRemoteChange: (callback: () => void) => {
+      h.remoteChange = callback;
+      return () => {
+        h.remoteChange = null;
+      };
+    },
+  },
+  createStoreChannel: (name: string) => ({
+    postChange: vi.fn(),
+    onRemoteChange: (callback: () => void) => {
+      h.remoteChange = callback;
+      return () => {
+        h.remoteChange = null;
+      };
+    },
+  }),
+}));
+
 const mockEdgeVecInstance = {
   insert: vi.fn<(_vector: Float32Array) => number>(),
   insertBatchWithProgress: vi.fn(),
@@ -138,6 +163,7 @@ function makeIdb(options: FakeIdbOptions) {
 describe('vector index mapping authority (#402)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    h.remoteChange = null;
   });
 
   afterEach(() => {
@@ -425,6 +451,30 @@ describe('vector index mapping authority (#402)', () => {
       'an aborted mapping application leaves the corpus unknown'
     ).toBe(false);
     expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('revokes the authority as soon as a remote change is noticed', async () => {
+    // Another tab changed the corpus: this tab's mapping is about to be
+    // STALE - a document that tab just added is not in it yet. Until the
+    // refresh completes, an absent mapping must not authorise replacing that
+    // healthy document.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.isMappingAuthoritative()).toBe(true);
+
+    // A remote change arrives.
+    expect(typeof h.remoteChange).toBe('function');
+    h.remoteChange?.();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'a stale mapping must not authorise a replacement'
+    ).toBe(false);
   });
 
   it('does NOT promote an incomplete live mapping when the stored snapshot is missing', async () => {

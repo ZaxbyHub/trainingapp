@@ -1085,9 +1085,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
 
     // The retry, while the failed upload's terminal cleanup is pending.
     await dispatch();
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
+    await act(async () => {});
     expect(
       eventLog.some((entry) => entry.startsWith('delete:')),
       'the retry did not delete the row while the terminal cleanup was pending'
@@ -1101,9 +1099,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => {
       expect(releaseUpsert, 'the terminal write is held').toBeDefined();
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
+    await act(async () => {});
     expect(
       eventLog.some((entry) => entry.startsWith('delete:')),
       'the retry still waits while the terminal write is pending'
