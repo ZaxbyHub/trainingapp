@@ -1,0 +1,191 @@
+/**
+ * #402 (ST-002): the vector index must say whether its MAPPING is
+ * AUTHORITATIVE before a consumer may read "no vector entries" as "the
+ * vectors were wiped".
+ *
+ * The page-level spec (pages/__tests__/documents-reupload-after-invalidation)
+ * proves the PAGE refuses to replace a document when the mapping is not
+ * authoritative, but it stubs the index out - so it cannot catch an index that
+ * wrongly vouches for a mapping it never read. This spec drives the REAL
+ * VectorIndex:
+ *
+ *  - a mapping read that FAILS leaves the index ready with an empty mapping.
+ *    That emptiness is UNKNOWN (the snapshot may still hold vectors), so the
+ *    index must report NOT authoritative.
+ *  - a clean load, an intentional version discard and a corpus that does not
+ *    exist at all ARE authoritative: in each of those the index really knows
+ *    that no document has vector entries.
+ *
+ * @vitest-environment jsdom
+ */
+
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
+
+const mockEdgeVecInstance = {
+  insert: vi.fn<(_vector: Float32Array) => number>(),
+  insertBatchWithProgress: vi.fn(),
+  search: vi.fn(),
+  softDelete: vi.fn(),
+  save: vi.fn(),
+  liveCount: vi.fn(() => 0),
+  canInsert: vi.fn(() => true),
+  free: vi.fn(),
+};
+
+vi.mock('edgevec', () => {
+  const mockInitFn = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  // A corpus EXISTS in every case here: the point is what the MAPPING read
+  // did, not whether a snapshot is there. The implementation is lazy so the
+  // hoisted factory does not touch the module-scope instance before it exists.
+  const mockLoadStaticFn = vi.fn().mockImplementation(async () => mockEdgeVecInstance);
+
+  const MockEdgeVecConstructor = vi.fn().mockImplementation(function (this: typeof mockEdgeVecInstance) {
+    return mockEdgeVecInstance;
+  });
+  (MockEdgeVecConstructor as unknown as { load: typeof mockLoadStaticFn }).load = mockLoadStaticFn;
+
+  const MockEdgeVecConfig = vi.fn().mockImplementation(function (
+    this: { dimensions: number; metric: string; ef_search: number; ef_construction: number; m: number; m0: number; free: ReturnType<typeof vi.fn> },
+    dimensions: number
+  ) {
+    this.dimensions = dimensions;
+    this.metric = '';
+    this.ef_search = 50;
+    this.ef_construction = 200;
+    this.m = 16;
+    this.m0 = 32;
+    this.free = vi.fn();
+  });
+
+  return {
+    default: mockInitFn,
+    EdgeVec: MockEdgeVecConstructor,
+    EdgeVecConfig: MockEdgeVecConfig,
+    load: mockLoadStaticFn,
+    __esModule: true,
+  };
+});
+
+interface FakeIdbOptions {
+  /** The persisted content version row, or undefined for "no version stored". */
+  version?: number;
+  /** The idMapping row's data (the mapping the corpus was saved with). */
+  idMappingData?: unknown[];
+  /** Make the idMapping READ fail (the transient IndexedDB error). */
+  failMappingRead?: boolean;
+}
+
+/**
+ * A fake IndexedDB whose 'mappings' store holds the version row and the
+ * idMapping row, with the idMapping read configurable to FAIL.
+ */
+function makeIdb(options: FakeIdbOptions) {
+  const rows: Record<string, unknown> = {};
+  if (options.version !== undefined) rows['version'] = { key: 'version', version: options.version };
+  if (!options.failMappingRead) {
+    rows['idMapping'] = { key: 'idMapping', data: options.idMappingData ?? [] };
+  }
+  return {
+    open: vi.fn().mockImplementation(() => {
+      const req = {
+        onsuccess: null as null | (() => void),
+        onerror: null as null | (() => void),
+        onupgradeneeded: null as null | (() => void),
+        result: {
+          objectStoreNames: { contains: () => true },
+          close: vi.fn(),
+          transaction: () => ({
+            objectStore: () => ({
+              get: (key: string) => {
+                const r = {
+                  onsuccess: null as null | (() => void),
+                  onerror: null as null | (() => void),
+                  result: rows[key] ?? null,
+                };
+                Promise.resolve().then(() => {
+                  if (options.failMappingRead && key === 'idMapping') {
+                    r.onerror?.();
+                    return;
+                  }
+                  r.onsuccess?.();
+                });
+                return r;
+              },
+            }),
+            oncomplete: null,
+            onerror: null,
+          }),
+        },
+      };
+      Promise.resolve().then(() => req.onsuccess?.());
+      return req;
+    }),
+  } as unknown as typeof indexedDB;
+}
+
+describe('vector index mapping authority (#402)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    VectorIndex.getInstance().dispose();
+    delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  });
+
+  it('is NOT authoritative when the mapping read failed, even though the index is ready', async () => {
+    // The transient IndexedDB error: the snapshot may still hold vectors, but
+    // the mapping is empty because the READ failed.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      failMappingRead: true,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(instance.isReady(), 'the index still initializes').toBe(true);
+    expect(
+      instance.isMappingAuthoritative(),
+      'an unreadable mapping says NOTHING about which documents have vectors'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+    // The failed read must NOT look like "this document has no vectors" to a
+    // destructive consumer.
+    expect(instance.hasDocEntries('doc-1')).toBe(false);
+  });
+
+  it('IS authoritative after a clean load', async () => {
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(instance.isReady()).toBe(true);
+    expect(instance.isMappingAuthoritative()).toBe(true);
+    expect(instance.getLoadOutcome()).toBe('loaded');
+    // The mapping was really applied: the document's vector entries resolve.
+    expect(instance.hasDocEntries('doc-1')).toBe(true);
+  });
+
+  it('IS authoritative after an intentional version discard', async () => {
+    // The corpus was discarded ON PURPOSE (the embedding space moved), so the
+    // empty mapping is the truthful answer: those vectors really are gone.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(instance.isReady()).toBe(true);
+    expect(instance.isMappingAuthoritative()).toBe(true);
+    expect(instance.getLoadOutcome()).toBe('version-discarded');
+  });
+});

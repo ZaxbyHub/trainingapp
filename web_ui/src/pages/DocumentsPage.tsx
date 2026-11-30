@@ -205,30 +205,57 @@ function uploadReservationKey(fileName: string, fileSize: number): string {
   return JSON.stringify([fileName, fileSize]);
 }
 
-function reserveUpload(
-  reservations: Map<string, { fileName: string; fileSize: number; count: number }>,
-  fileName: string,
-  fileSize: number
-): void {
-  const key = uploadReservationKey(fileName, fileSize);
-  const current = reservations.get(key);
-  if (current) {
-    current.count += 1;
-    return;
-  }
-  reservations.set(key, { fileName, fileSize, count: 1 });
+interface UploadReservation {
+  fileName: string;
+  fileSize: number;
+  /** Accepted rows still waiting to land in state. */
+  pending: number;
+  /** The accepted rows' document ids. */
+  docIds: Set<string>;
 }
 
-function releaseUpload(
-  reservations: Map<string, { fileName: string; fileSize: number; count: number }>,
-  fileName: string,
-  fileSize: number
+/**
+ * #402: claim a name+size for an accepted upload. The reservation covers the
+ * window in which the accepted row is NOT in state yet (the purge), so a
+ * concurrent drop of the same file is skipped instead of ingesting a second
+ * copy.
+ */
+function reserveUpload(
+  reservations: Map<string, UploadReservation>,
+  entry: DocumentEntry
 ): void {
-  const key = uploadReservationKey(fileName, fileSize);
+  const key = uploadReservationKey(entry.fileName, entry.fileSize);
   const current = reservations.get(key);
-  if (!current) return;
-  current.count -= 1;
-  if (current.count <= 0) reservations.delete(key);
+  if (current) {
+    current.pending += 1;
+    current.docIds.add(entry.id);
+    return;
+  }
+  reservations.set(key, {
+    fileName: entry.fileName,
+    fileSize: entry.fileSize,
+    pending: 1,
+    docIds: new Set([entry.id]),
+  });
+}
+
+/**
+ * #402: release the reservation of ONE accepted row (it landed in state, or
+ * it will never land). Idempotent: a row that is already released is a no-op.
+ */
+function releaseUploadDoc(
+  reservations: Map<string, UploadReservation>,
+  docId: string
+): void {
+  for (const [key, reservation] of reservations) {
+    if (!reservation.docIds.has(docId)) continue;
+    reservation.docIds.delete(docId);
+    reservation.pending -= 1;
+    if (reservation.pending <= 0) {
+      reservations.delete(key);
+    }
+    return;
+  }
 }
 
 export function DocumentsPage() {
@@ -321,9 +348,7 @@ export function DocumentsPage() {
   // consults them like the rows accepted in the current batch, so a second
   // drop of the same file during the multi-second purge is skipped instead of
   // ingesting a second copy.
-  const reservedUploadsRef = useRef<Map<string, { fileName: string; fileSize: number; count: number }>>(
-    new Map()
-  );
+  const reservedUploadsRef = useRef<Map<string, UploadReservation>>(new Map());
   // #402 (UUI-001): the id of the replacement row that should receive focus
   // when the replacement removed the row that had it, plus the announcement
   // shown to assistive tech.
@@ -334,7 +359,7 @@ export function DocumentsPage() {
   const reservedUploadEntries = useCallback((): DuplicateGuardEntry[] => {
     const entries: DuplicateGuardEntry[] = [];
     reservedUploadsRef.current.forEach((entry) => {
-      if (entry.count > 0) {
+      if (entry.pending > 0) {
         entries.push({ fileName: entry.fileName, fileSize: entry.fileSize });
       }
     });
@@ -586,6 +611,16 @@ export function DocumentsPage() {
   // flush always read CURRENT state (F4/F13).
   useEffect(() => {
     latestDocumentsRef.current = documents;
+    // #402: a reservation covers the window in which the accepted row is not
+    // in state yet (the purge). Once the row has LANDED in state it protects
+    // itself - an in-flight row is skipped by the status guard, a ready row as
+    // a healthy duplicate - so the reservation is released per upload.
+    if (reservedUploadsRef.current.size > 0) {
+      const landed = new Set(documents.map((doc) => doc.id));
+      for (const docId of Array.from(landed)) {
+        releaseUploadDoc(reservedUploadsRef.current, docId);
+      }
+    }
     // #402: a superseded id has done its job once its row is gone from state
     // (the save can no longer resurrect it). Prune it then, so the tombstone
     // does not grow without bound.
@@ -625,11 +660,32 @@ export function DocumentsPage() {
   useEffect(() => {
     const docId = focusAfterReplaceId;
     if (docId === null) return;
+    // The request is honoured only while the focus is LOST. If the user has
+    // since focused something else, the request is stale: a pending request
+    // must never STEAL a user-directed focus (and the list is virtualized, so
+    // the replacement row may mount long after the removal).
+    const active = document.activeElement as HTMLElement | null;
+    const focusLost = active === null || active === document.body || !active.isConnected;
+    if (!focusLost) {
+      setFocusAfterReplaceId(null);
+      return;
+    }
     const row = Array.from(document.querySelectorAll<HTMLElement>('[data-doc-id]')).find(
       (el) => el.dataset.docId === docId
     );
     const target = row?.querySelector<HTMLElement>('[data-doc-action="delete"]');
-    if (!target) return;
+    if (!target) {
+      // The replacement row is not mounted (the list is virtualized and the
+      // replacement is at the top). Fall back to the list itself, the same
+      // hand-off the delete path uses, so the focus never lands on <body>.
+      const list = document.querySelector<HTMLElement>('.app-doc-list');
+      if (list) {
+        list.setAttribute('tabindex', '-1');
+        list.focus();
+        setFocusAfterReplaceId(null);
+      }
+      return;
+    }
     target.focus();
     setFocusAfterReplaceId(null);
   }, [focusAfterReplaceId, documents]);
@@ -1183,21 +1239,23 @@ export function DocumentsPage() {
       // KEPT and the replacing upload is SKIPPED, because ingesting it
       // alongside the surviving chunk set would double the corpus.
       //
-      // #402: each accepted name+size is RESERVED synchronously, BEFORE the
-      // first purge await, so a concurrent drop of the same file is skipped
-      // instead of ingesting a second copy while this purge is still running.
-      // Only REPLACEMENTS need the reservation: a plain upload puts its row
-      // into state right away, so a concurrent drop of it sees the row (and
-      // skips it as an in-flight duplicate). The reservation is released in
-      // the finally below.
-      const reserved = accepted.filter((item) => item.supersedes.length > 0);
-      for (const item of reserved) {
-        reserveUpload(reservedUploadsRef.current, item.file.name, item.file.size);
+      // #402: EVERY accepted name+size is RESERVED synchronously, BEFORE the
+      // first purge await. Until the accepted rows land in state they are
+      // invisible to a concurrent drop, so a second drop of the same file
+      // would be accepted and ingested as a second copy. The reservation is
+      // released per upload as soon as its row lands in state (see the
+      // latest-documents effect) and, as a safety net, in the finally below.
+      for (const item of accepted) {
+        reserveUpload(reservedUploadsRef.current, item.entry);
       }
       try {
         const ingestable: typeof accepted = [];
         const supersededIds = new Set<string>();
-        let replacedCount = 0;
+        // #402 (CS-001): a replacement is only announced when its purge
+        // COMPLETED and the re-add was ingested. A partial purge removed some
+        // old copies but ingested nothing, so it is reported by the error
+        // message alone - never as a replacement.
+        const replacedFiles: { fileName: string; removed: number }[] = [];
         for (const item of accepted) {
           let purgeOk = true;
           let purged = 0;
@@ -1225,11 +1283,13 @@ export function DocumentsPage() {
               break;
             }
             purged += 1;
-            replacedCount += 1;
             supersededIds.add(supersededDoc.id);
           }
           if (purgeOk) {
             ingestable.push(item);
+            if (item.supersedes.length > 0) {
+              replacedFiles.push({ fileName: item.file.name, removed: purged });
+            }
           }
         }
 
@@ -1267,11 +1327,15 @@ export function DocumentsPage() {
         if (focusTarget !== undefined) {
           setFocusAfterReplaceId(focusTarget);
         }
-        if (replacedCount > 0) {
+        if (replacedFiles.length > 0) {
+          // #402 (CS-001): announce ONLY what actually happened - a completed
+          // replacement whose re-add was ingested. A partial purge is reported
+          // by the error message alone.
+          const totalRemoved = replacedFiles.reduce((sum, entry) => sum + entry.removed, 0);
           setReplacementNotice(
-            replacedCount === 1
-              ? 'Replaced 1 previous copy with the re-added file.'
-              : `Replaced ${replacedCount} previous copies with the re-added files.`
+            replacedFiles.length === 1
+              ? `Replaced ${replacedFiles[0]!.removed} previous cop${replacedFiles[0]!.removed === 1 ? 'y' : 'ies'} of "${replacedFiles[0]!.fileName}" with the re-added file.`
+              : `Replaced ${totalRemoved} previous copies with ${replacedFiles.length} re-added files.`
           );
         }
 
@@ -1287,8 +1351,8 @@ export function DocumentsPage() {
           await processFile(file, entry.id);
         }
       } finally {
-        for (const item of reserved) {
-          releaseUpload(reservedUploadsRef.current, item.file.name, item.file.size);
+        for (const item of accepted) {
+          releaseUploadDoc(reservedUploadsRef.current, item.entry.id);
         }
       }
     },

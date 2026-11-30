@@ -488,7 +488,95 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
       expect(laterMentions).toEqual([]);
     }
 
+    // TI-001 (the hazardous interleaving): a save fired WHILE the purge was
+    // still running — between the first document's delete and the second
+    // document's delete. That save read the state that still carried the
+    // superseded rows, so it is the save that had to be filtered. A save that
+    // only fires after the state update proves nothing here.
+    const firstDelete = eventLog.findIndex((entry) => entry === 'delete:survivor-1');
+    const secondDelete = eventLog.findIndex((entry) => entry === 'delete:survivor-2');
+    expect(secondDelete).toBeGreaterThan(firstDelete);
+    const inWindow = eventLog.slice(firstDelete + 1, secondDelete).filter((e) => e.startsWith('save:'));
+    expect(inWindow.length, 'a save fired while the purge was still running').toBeGreaterThan(0);
+    expect(
+      inWindow.filter((entry) => entry.includes('survivor-1')),
+      'the in-purge save did not carry the superseded row'
+    ).toEqual([]);
+
+    // Let the slow second purge finish before the test ends, so its delete
+    // cannot land in the NEXT test's event log.
+    await waitFor(() => {
+      expect(eventLog.some((entry) => entry === 'delete:survivor-2')).toBe(true);
+    });
+
     unmount();
+  });
+
+  // RP-001: the UNMOUNT flush carries the same filter as the debounced save.
+  // Unmounting while the purge is still running flushes a save that reads the
+  // state which still holds the superseded rows.
+  test('the unmount flush does not resurrect the superseded row', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+      {
+        id: 'survivor-2',
+        fileName: 'other.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const fileA = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
+    const fileB = new File(['y'.repeat(100)], 'other.txt', { type: 'text/plain' });
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', {
+        value: [fileA, fileB],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // Unmount while the purge is still running (the second removal waits), so
+    // the flush happens against the pre-purge state.
+    await waitFor(() => {
+      expect(eventLog.some((entry) => entry === 'delete:survivor-1')).toBe(true);
+    });
+    unmount();
+
+    // The flush wrote a save — and it carried neither superseded row.
+    const flushSaves = eventLog.filter((entry) => entry.startsWith('save:'));
+    expect(flushSaves.length, 'the unmount flushed a save').toBeGreaterThan(0);
+    expect(flushSaves.filter((entry) => entry.includes('survivor-'))).toEqual([]);
+
+    // Let the slow purge finish so its delete cannot land in the NEXT test's
+    // event log.
+    await waitFor(() => {
+      expect(eventLog.some((entry) => entry === 'delete:survivor-2')).toBe(true);
+    });
   });
 
   // #402 (ST-002): the replacement signal is "the vector index holds no
@@ -570,8 +658,18 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
   // TF-003: an in-flight row is not a leftover shell — superseding it would
   // pull the ground out from under the running ingest. The in-flight row is
   // created by this tab's own upload (a row restored from the store is always
-  // terminal), so the second drop lands while the first is still indexing.
+  // terminal), so the ingest is HELD OPEN and the duplicate is dropped only
+  // after the first row is committed and visibly in flight.
   test('skips the duplicate of an in-flight row', async () => {
+    // Hold the ingest open: the row stays 'uploading' for the whole test.
+    let releaseIngest: (() => void) | undefined;
+    mockEnsureEmbeddingServiceReady.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseIngest = () => resolve(true);
+        })
+    );
+
     const { DocumentsPage } = await import('../DocumentsPage');
     const { container, unmount } = render(
       <ToastProvider>
@@ -585,19 +683,35 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
     };
+
+    // The first upload: its row commits and stays in flight.
     await act(async () => {
       dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
-      // The second drop lands while the first row is still 'uploading'.
+    });
+    await waitFor(() => {
+      expect(renderedFileNames(container).filter((n) => n.includes('dup.txt'))).toHaveLength(1);
+    });
+
+    // The duplicate, dropped while the first row is still in flight.
+    await act(async () => {
       dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
     });
 
     await waitFor(() => {
       expect(container.textContent ?? '').toMatch(/Skipped duplicate file: dup\.txt/);
     });
-    // ONE chunk set, and nothing was purged: the in-flight row stands.
-    expect(mockEmbeddingService.encodeBatch).toHaveBeenCalledTimes(1);
+    // ONE row for the file, and the in-flight row was NOT purged.
+    expect(renderedFileNames(container).filter((n) => n.includes('dup.txt'))).toHaveLength(1);
     expect(mockVectorIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockKeywordIndex.removeByDocId).not.toHaveBeenCalled();
     expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+
+    // Let the held ingest finish so no work of THIS test bleeds into the next
+    // one (a pending upload would call the embedding mock there).
+    releaseIngest?.();
+    await waitFor(() => {
+      expect(mockEmbeddingService.encodeBatch).toHaveBeenCalled();
+    });
 
     unmount();
   });
@@ -721,6 +835,94 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     );
     // And no replacement was ingested beside the surviving copy.
     expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+    // The store: the copy that WAS removed is gone, the copy whose purge
+    // failed is still there.
+    expect(mockDeleteDocumentFromStore).toHaveBeenCalledWith('survivor-1');
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalledWith('survivor-2');
+    // The state: the surviving copy is still listed.
+    expect(renderedFileNames(container).filter((n) => n.includes('dup.txt'))).toHaveLength(1);
+    // And no success announcement: nothing was replaced.
+    expect(container.textContent ?? '').not.toMatch(/Replaced \d+ previous cop/);
+
+    unmount();
+  });
+
+  // RP-002: EVERY accepted file is reserved before the first purge await, not
+  // only the replacements. In a mixed batch the new file is not in state while
+  // the replacement's purge runs, so a concurrent drop of it would be accepted
+  // and ingested as a second copy.
+  test('a concurrent drop of a plain file in the same batch is skipped', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    // Make the purge slow so the concurrent drop lands inside its window.
+    mockVectorIndex.removeByDocId.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const dispatch = (file: File) => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    // The BATCH: a replacement and a brand-new file in ONE drop, so the new
+    // file is accepted but not yet in state while the replacement's purge
+    // runs.
+    await act(async () => {
+      Object.defineProperty(input, 'files', {
+        value: [
+          new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }),
+          new File(['y'.repeat(100)], 'plain.txt', { type: 'text/plain' }),
+        ],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    // The purge is under way.
+    await waitFor(() => {
+      expect(mockVectorIndex.removeByDocId).toHaveBeenCalled();
+    });
+
+    // The concurrent drop of the plain file, while the purge still runs.
+    await act(async () => {
+      dispatch(new File(['y'.repeat(100)], 'plain.txt', { type: 'text/plain' }));
+    });
+
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Skipped duplicate file: plain\.txt/);
+    });
+    // ONE row for the plain file: the concurrent drop was not ingested.
+    await waitFor(() => {
+      expect(renderedFileNames(container).filter((n) => n.includes('plain.txt'))).toHaveLength(1);
+    });
+
+    // Let the slow purge finish so its delete cannot land in the NEXT test's
+    // event log.
+    await waitFor(() => {
+      expect(mockVectorIndex.removeByDocId).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    });
 
     unmount();
   });
@@ -794,6 +996,16 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
         uploadedAt: 1000,
         chunkCount: 12,
       },
+      {
+        id: 'other-1',
+        fileName: 'other.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
     ]);
     docIdsWithVectors.clear();
 
@@ -816,11 +1028,14 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
 
     await dropFile(container, 'dup.txt', 100);
 
-    // The focus moved to the REPLACEMENT row, not to <body>.
+    // The focus moved to the REPLACEMENT row — the NEW dup.txt row, not the
+    // unrelated other.txt row and not <body>.
     await waitFor(() => {
       const active = document.activeElement as HTMLElement | null;
       expect(active?.getAttribute('data-doc-action')).toBe('delete');
-      expect(active?.closest('[data-doc-id]')?.getAttribute('data-doc-id')).not.toBe('survivor-1');
+      const activeRow = active?.closest('[data-doc-id]') as HTMLElement | null;
+      expect(activeRow?.dataset.docId).not.toBe('survivor-1');
+      expect(activeRow?.querySelector('.app-doc__name')?.textContent ?? '').toContain('dup.txt');
     });
     // And the replacement is announced in a live region.
     await waitFor(() => {
