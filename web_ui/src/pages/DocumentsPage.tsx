@@ -30,7 +30,21 @@ import './documents.css';
  * original error), document deletion fails closed (keep the row + error
  * toast) so a failed removal never strands orphan chunks under a deleted row.
  */
-async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason?: string }> {
+/**
+ * The outcome of a purge. `removedVector` / `removedKeyword` / `removedRow`
+ * say which stages COMPLETED: a later stage can fail after an earlier one
+ * already removed part of the document's searchable footprint, and the user
+ * must not be told the previous copy was simply "kept".
+ */
+interface PurgeResult {
+  ok: boolean;
+  reason?: string;
+  removedVector?: boolean;
+  removedKeyword?: boolean;
+  removedRow?: boolean;
+}
+
+async function purgeDocFromIndexes(docId: string): Promise<PurgeResult> {
   const vectorIndex = getVectorIndex();
   if (!vectorIndex.isReady()) {
     // IR-6: attempt idempotent initialization once — a delete arriving before
@@ -51,6 +65,7 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
     console.error(`Failed to remove doc ${docId} from vector index:`, error);
     return { ok: false, reason: 'vector index removal failed' };
   }
+  const removedVector = true;
   const keywordIndex = getKeywordIndex();
   if (!keywordIndex.isReady()) {
     try {
@@ -67,9 +82,14 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
     await keywordIndex.save();
   } catch (error) {
     console.error(`Failed to remove doc ${docId} from keyword index:`, error);
-    return { ok: false, reason: 'keyword index removal failed' };
+    return {
+      ok: false,
+      reason: 'keyword index removal failed',
+      removedVector,
+      removedKeyword: false,
+    };
   }
-  return { ok: true };
+  return { ok: true, removedVector, removedKeyword: true };
 }
 
 /**
@@ -86,9 +106,7 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
  * and the caller reports the failure, because a half-removed document would
  * leave orphan chunks under a row the user believes is gone.
  */
-async function purgeSupersededDocument(
-  docId: string
-): Promise<{ ok: boolean; reason?: string }> {
+async function purgeSupersededDocument(docId: string): Promise<PurgeResult> {
   const purge = await purgeDocFromIndexes(docId);
   if (!purge.ok) {
     return purge;
@@ -97,9 +115,15 @@ async function purgeSupersededDocument(
     await deleteDocumentFromStore(docId);
   } catch (error) {
     console.error(`Failed to delete superseded document ${docId}:`, error);
-    return { ok: false, reason: 'document store removal failed' };
+    return {
+      ok: false,
+      reason: 'document store removal failed',
+      removedVector: purge.removedVector,
+      removedKeyword: purge.removedKeyword,
+      removedRow: false,
+    };
   }
-  return { ok: true };
+  return { ...purge, removedRow: true };
 }
 
 /**
@@ -415,6 +439,14 @@ export function DocumentsPage() {
   // which is 0 for content the backend already holds), so reusing it would
   // have let a same-session desktop re-drop through.
   const isReplaceableDoc = useCallback((entry: DuplicateGuardEntry | DocumentEntry): boolean => {
+    // #402: a row this tab recovered as "interrupted" is ANOTHER TAB's live
+    // upload - that tab may still be indexing it. Superseding it would delete
+    // the other tab's vectors, its keyword chunks and its row, and that tab
+    // would write its own row back: two rows and two chunk sets for one file.
+    // It stays a duplicate, exactly as before this PR.
+    if (entry.id !== undefined && recoveredForeignIdsRef.current.has(entry.id)) {
+      return false;
+    }
     // Only TERMINAL rows are candidates. An 'uploading'/'processing' row is
     // still being indexed — it has no vector entries YET, but it is not a
     // leftover shell, and superseding it would pull the ground out from
@@ -500,6 +532,14 @@ export function DocumentsPage() {
         // silently folded in here.
         const docs = await loadDocuments();
         if (cancelled) return;
+        // #402: the rows this tab renders as "interrupted" are another tab's
+        // LIVE uploads (it may still be indexing them) - they are tracked so
+        // the replacement path never supersedes one.
+        recoveredForeignIdsRef.current = new Set(
+          docs
+            .filter((doc) => doc.status === 'processing' || doc.status === 'uploading')
+            .map((doc) => doc.id)
+        );
         setDocuments(recoverInterrupted(docs));
       } catch (error) {
         console.error('Failed to load documents:', error);
@@ -1318,14 +1358,24 @@ export function DocumentsPage() {
               // The row stays in state, so it must stay savable: drop the
               // tombstone for it again.
               supersededIdsRef.current.delete(supersededDoc.id);
-              // #402 (CS-001): report what actually happened. After a partial
-              // purge the old copies that WERE removed are gone, so "the
-              // previous copy was kept" would be false.
+              // #402 (CS-001): report what ACTUALLY happened. A purge can
+              // fail after an earlier stage already removed part of the
+              // copy's searchable footprint, so "the previous copy was kept"
+              // would be false - the removed stages are named.
               const total = item.supersedes.length;
-              showToast(
+              const removedStages: string[] = [];
+              if (purge.removedVector) removedStages.push('vector');
+              if (purge.removedKeyword) removedStages.push('keyword');
+              const copiesNote =
                 purged === 0
-                  ? `Could not replace "${item.file.name}": ${purge.reason ?? 'the search index could not be updated'}. The previous copy was kept — please try again.`
-                  : `Could not replace "${item.file.name}": ${purge.reason ?? 'the search index could not be updated'}. Removed ${purged} of ${total} old copies — please try again.`,
+                  ? 'No old copy was fully removed'
+                  : `Removed ${purged} of ${total} old copies`;
+              const stagesNote =
+                removedStages.length > 0
+                  ? `, and the failed copy's ${removedStages.join(' and ')} entries were removed from the search index`
+                  : '';
+              showToast(
+                `Could not replace "${item.file.name}": ${purge.reason ?? 'the search index could not be updated'}. ${copiesNote}${stagesNote}; its row was kept — please try again.`,
                 'error'
               );
               break;

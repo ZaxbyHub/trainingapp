@@ -288,6 +288,61 @@ describe('vector index mapping authority (#402)', () => {
     expect(instance.hasDocEntries('doc-local')).toBe(true);
   });
 
+  it('revokes the authority when a refresh is skipped because local work is pending', async () => {
+    // Another tab changed the corpus while this tab had unsaved local work, so
+    // the refresh is skipped and this tab's mapping is STALE: "no vector
+    // entries" could then mean "this tab has not seen the document yet" -
+    // and a replacement on that signal would delete the other tab's healthy
+    // document.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.isMappingAuthoritative()).toBe(true);
+
+    instance.markMappingStale();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'a stale mapping must not authorise a replacement'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('does NOT promote an incomplete live mapping when the stored snapshot is missing', async () => {
+    // The mapping read failed, so the live mapping is incomplete. A refresh
+    // that finds NO stored snapshot says nothing about the RETAINED live
+    // mapping - promoting it to 'fresh-empty' (authoritative) would make every
+    // document look vector-less, and a replacement could destroy one.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      failMappingRead: true,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.getLoadOutcome()).toBe('failed');
+
+    // The stored snapshot is gone (another tab cleared it).
+    const edgevec = await import('edgevec');
+    (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load.mockResolvedValueOnce(null);
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [],
+    });
+    await instance.load();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'the incomplete live mapping is not promoted'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
   it('keeps the live mapping and its index in sync when a refresh finds an incompatible stored version', async () => {
     // Another tab replaced the stored corpus with an incompatible one. This
     // tab's LIVE corpus (index + mapping) is intact, so the mapping must not

@@ -988,6 +988,44 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     unmount();
   });
 
+  // The closeout critic's finding: a row another tab is STILL INDEXING is
+  // rendered by this tab as an "interrupted" error row. Superseding it would
+  // delete the other tab's vectors, its keyword chunks and its row while that
+  // tab is still ingesting - and that tab then writes its row back: two rows
+  // and two chunk sets for one file.
+  test('does not replace a row another tab is still indexing', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'foreign-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'uploading',
+        progress: 40,
+        uploadedAt: 1000,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    await dropFileExpectingSkip(container, 'dup.txt', 100);
+
+    // The other tab's upload was not purged.
+    expect(mockVectorIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockKeywordIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+    expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
   // The closeout reviewer's finding: a retry can race the failed upload's
   // OWN terminal cleanup. The failed upload persists its error row at
   // terminal state; if that write lands AFTER the retry deleted the row, the

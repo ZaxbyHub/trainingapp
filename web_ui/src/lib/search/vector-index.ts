@@ -272,7 +272,14 @@ export class VectorIndex {
       // this tab has no unsaved local ops (a refresh replaces the mapping
       // their metadata lives in; the next save merges them anyway).
       this.channelUnsub = changeChannel.onRemoteChange(() => {
-        if (this.disposed || this.pendingOps.size > 0) return;
+        if (this.disposed) return;
+        if (this.pendingOps.size > 0) {
+          // #402: the refresh is skipped (unsaved local work), so this tab's
+          // mapping is stale - another tab changed the corpus. The authority
+          // is revoked until the next merge-save or load.
+          this.markMappingStale();
+          return;
+        }
         this.scheduleRefresh();
       });
     } catch (error) {
@@ -834,6 +841,12 @@ export class VectorIndex {
           }
         }
         this.index = temp;
+        // #402: both writes succeeded, so the merged mapping (which carries
+        // the other tab's rows) is complete - the authority a skipped
+        // refresh revoked is restored here. It is restored only AFTER the
+        // writes: a rolled-back merge left the previous, possibly incomplete,
+        // mapping in place and must keep its non-authoritative outcome.
+        this.loadOutcome = 'loaded';
 
         // Clear only the snapshotted ops/vectors; mutations made during the
         // async merge survive for the next save. U1: the clear is now
@@ -1296,8 +1309,17 @@ export class VectorIndex {
 
       if (!loadedIndex) {
         console.info('[VectorIndex] No saved index found in IndexedDB');
-        // #402: there is genuinely no persisted corpus.
-        this.loadOutcome = 'fresh-empty';
+        // #402: a missing stored snapshot says NOTHING about the LIVE state
+        // on a refresh - the live index and its mapping are RETAINED. The
+        // prior outcome is preserved, and an incomplete live mapping is
+        // never promoted to "authoritative, nothing there" (that would let a
+        // healthy document look vector-less). At the FIRST load there is no
+        // live corpus at all, so the empty mapping is the truthful answer.
+        if (this.loadOutcome === 'unknown') {
+          this.loadOutcome = 'fresh-empty';
+        } else if (!this.isMappingAuthoritative()) {
+          this.loadOutcome = 'failed';
+        }
         return false;
       }
 
@@ -1343,8 +1365,14 @@ export class VectorIndex {
       // ("Not Found" / "NOT FOUND") still routes to the benign fresh-boot path.
       if (/not found/i.test(message)) {
         console.info('[VectorIndex] No saved index found (fresh boot).');
-        // #402: the snapshot genuinely does not exist.
-        this.loadOutcome = 'fresh-empty';
+        // #402: the stored snapshot genuinely does not exist - but on a
+        // refresh the LIVE corpus is retained, so the prior outcome stands
+        // (an incomplete live mapping is never promoted to authoritative).
+        if (this.loadOutcome === 'unknown') {
+          this.loadOutcome = 'fresh-empty';
+        } else if (!this.isMappingAuthoritative()) {
+          this.loadOutcome = 'failed';
+        }
       } else {
         console.error('[VectorIndex] Load failed:', error);
         // #402: the snapshot could not be READ. The mapping is empty, but
@@ -1363,6 +1391,20 @@ export class VectorIndex {
       // Return false on load failure - index remains empty but usable
       return false;
     }
+  }
+
+  /**
+   * #402: the live mapping is STALE - another tab changed the corpus while
+   * this tab had unsaved local work, so the refresh was skipped. The
+   * authority claim is revoked: "no vector entries" could now mean "this tab
+   * has not seen the document yet", and a replacement on that signal would
+   * destroy the other tab's healthy document.
+   *
+   * The authority is restored by the next successful merge-save (the merged
+   * mapping carries the other tab's rows) or by the next load.
+   */
+  markMappingStale(): void {
+    this.loadOutcome = 'failed';
   }
 
   /**
