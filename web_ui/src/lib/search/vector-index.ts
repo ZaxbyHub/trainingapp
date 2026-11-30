@@ -47,6 +47,19 @@ function disposeEdgeVec(instance: EdgeVec): void {
   }
 }
 
+/**
+ * #402: how the current mapping came to be populated.
+ *  - 'loaded'            the persisted snapshot AND its mapping read cleanly.
+ *  - 'fresh-empty'       there is no persisted corpus (first boot).
+ *  - 'version-discarded' the persisted corpus was intentionally discarded
+ *                        because its content version differs — the mapping is
+ *                        empty AND that is the authoritative answer.
+ *  - 'failed'            the snapshot or its mapping could not be read; the
+ *                        mapping is empty, but that is UNKNOWN, not a
+ *                        statement that the vectors are gone.
+ */
+export type VectorLoadOutcome = 'unknown' | 'loaded' | 'fresh-empty' | 'version-discarded' | 'failed';
+
 /** Mapping-row metadata shape shared by the merge helpers below. */
 interface VectorMappingMeta {
   docId: string;
@@ -108,6 +121,38 @@ export class VectorIndex {
   private initPromise: Promise<void> | null = null;
   private idMapping: Map<number, VectorMappingMeta> = new Map();
   private disposed: boolean = false;
+  /**
+   * #402: how the CURRENT mapping came to be populated. `unknown` is the
+   * default and means "this instance cannot vouch for its mapping" - the
+   * destructive consumers of `hasDocEntries` must refuse to act on it.
+   *
+   *   'loaded'           - the persisted snapshot AND its mapping read cleanly.
+   *   'fresh-empty'      - there is no persisted corpus at all (first boot).
+   *   'version-discarded'- the persisted corpus was intentionally discarded
+   *                        because its content version differs. The mapping is
+   *                        empty AND that is the authoritative answer: the
+   *                        vectors really are gone.
+   *   'failed'           - the snapshot or its mapping could not be read. The
+   *                        mapping is empty, but that is UNKNOWN, not a
+   *                        statement that the vectors are gone.
+   *
+   * The distinction matters: `hasDocEntries` answering false means "no
+   * mapping for this doc" - which under 'failed' is a failed READ, not a
+   * wiped corpus. loadMapping's error branches clear the mapping and resolve
+   * TRUE, so the mapping is empty while the snapshot may still hold vectors;
+   * doInitialize sets `ready` regardless of what load() returned. Treating
+   * that empty mapping as "the vectors were wiped" would let a transient
+   * IndexedDB error authorise DELETING a healthy document.
+   */
+  private loadOutcome: VectorLoadOutcome = 'unknown';
+  /**
+   * #402: what the LAST mapping read established, independently of the
+   * snapshot. 'authoritative' = the mapping row was read and its data applied;
+   * 'empty' = the read succeeded and there IS no mapping data (the corpus has
+   * no resolvable vectors); 'unknown' = the read did not complete, so the
+   * mapping's emptiness says NOTHING about the vectors.
+   */
+  private mappingOutcome: 'authoritative' | 'empty' | 'unknown' = 'unknown';
   /** Unsubscribe for the remote-change refresh (PRR-004); nulled on dispose. */
   private channelUnsub: (() => void) | null = null;
   /**
@@ -938,6 +983,9 @@ export class VectorIndex {
    * Load idMapping from IndexedDB.
    */
   private async loadMapping(): Promise<boolean> {
+    // #402: reset before the read — a stale outcome from an earlier call must
+    // never be mistaken for this call's result.
+    this.mappingOutcome = 'unknown';
     return new Promise((resolve) => {
       const request = indexedDB.open(DB_NAME, 1);
 
@@ -950,6 +998,9 @@ export class VectorIndex {
         }
         // IndexedDB might not exist yet, which is fine
         this.idMapping.clear();
+        // #402: the mapping could NOT be read, so its emptiness says nothing
+        // about the vectors — the read outcome is unknown.
+        this.mappingOutcome = 'unknown';
         resolve(true);
       };
 
@@ -969,6 +1020,7 @@ export class VectorIndex {
             return;
           }
           this.idMapping.clear();
+          this.mappingOutcome = 'unknown';
           resolve(true);
           return;
         }
@@ -1000,8 +1052,13 @@ export class VectorIndex {
                 ...(item.packVersion !== undefined ? { packVersion: item.packVersion } : {}),
               });
             }
+            // #402: the mapping row was read and applied, so it is authoritative.
+            this.mappingOutcome = 'authoritative';
           } else {
             this.idMapping.clear();
+            // #402: the read SUCCEEDED and there is no mapping data, so the
+            // corpus has no resolvable vectors — authoritative emptiness.
+            this.mappingOutcome = 'empty';
           }
           db.close();
           resolve(true);
@@ -1014,6 +1071,8 @@ export class VectorIndex {
             return;
           }
           this.idMapping.clear();
+          // #402: the mapping read FAILED — emptiness is unknown, not wiped.
+          this.mappingOutcome = 'unknown';
           resolve(true);
         };
       };
@@ -1181,7 +1240,11 @@ export class VectorIndex {
       // A transient read failure must never fabricate a version decision:
       // log and treat the load as "no saved index" (the same outcome the
       // previous resolve-on-error behavior produced), never as a mismatch.
+      // #402: the mapping is left EMPTY here while the snapshot may still
+      // hold vectors, so this is 'failed' (unknown), not 'fresh-empty' — a
+      // consumer that reads "no vectors for this doc" must not act on it.
       console.error('[VectorIndex] Failed to read the persisted version; not loading:', error);
+      this.loadOutcome = 'failed';
       return false;
     }
     if (persistedVersion !== null && persistedVersion !== VECTOR_INDEX_VERSION) {
@@ -1191,6 +1254,9 @@ export class VectorIndex {
         `Discarding stored index — re-add documents to rebuild the search index.`
       );
       this.idMapping.clear();
+      // #402: the corpus was discarded ON PURPOSE, so the empty mapping is
+      // the authoritative answer: those vectors really are gone.
+      this.loadOutcome = 'version-discarded';
       this.flagReindexRequired();
       return false;
     }
@@ -1203,6 +1269,8 @@ export class VectorIndex {
 
       if (!loadedIndex) {
         console.info('[VectorIndex] No saved index found in IndexedDB');
+        // #402: there is genuinely no persisted corpus.
+        this.loadOutcome = 'fresh-empty';
         return false;
       }
 
@@ -1212,6 +1280,9 @@ export class VectorIndex {
         // PRR-004: unsaved local ops arrived during the refresh read — abort
         // the swap so their metadata is not wiped; the next save merges.
         disposeEdgeVec(loadedIndex);
+        // #402: the mapping was not applied, so the mapping's emptiness is
+        // UNKNOWN, not a statement that the vectors were wiped.
+        this.loadOutcome = 'failed';
         return false;
       }
 
@@ -1224,6 +1295,13 @@ export class VectorIndex {
         }
       }
       this.index = loadedIndex;
+      // #402: the snapshot loaded, but the MAPPING read decides whether the
+      // mapping's emptiness is meaningful. 'authoritative' = the mapping row
+      // was read and applied, so hasDocEntries() reflects the snapshot.
+      // 'empty' = the read succeeded with no mapping row WHILE a snapshot
+      // exists, so vectors are present but unreachable and hasDocEntries()
+      // cannot be trusted -> 'failed' (unknown), never a wiped corpus.
+      this.loadOutcome = this.mappingOutcome === 'authoritative' ? 'loaded' : 'failed';
 
       console.info(`[VectorIndex] Loaded ${this.size()} vectors from IndexedDB`);
       return true;
@@ -1238,8 +1316,14 @@ export class VectorIndex {
       // ("Not Found" / "NOT FOUND") still routes to the benign fresh-boot path.
       if (/not found/i.test(message)) {
         console.info('[VectorIndex] No saved index found (fresh boot).');
+        // #402: the snapshot genuinely does not exist.
+        this.loadOutcome = 'fresh-empty';
       } else {
         console.error('[VectorIndex] Load failed:', error);
+        // #402: the snapshot could not be READ. The mapping is empty, but
+        // that is UNKNOWN — a consumer reading "no vectors for this doc"
+        // must not act on it.
+        this.loadOutcome = 'failed';
       }
       // Dispose loadedIndex to avoid WASM memory leak
       if (loadedIndex) {
@@ -1252,6 +1336,41 @@ export class VectorIndex {
       // Return false on load failure - index remains empty but usable
       return false;
     }
+  }
+
+  /**
+   * Whether the current mapping is AUTHORITATIVE about which documents hold
+   * vector entries (#402).
+   *
+   * `hasDocEntries()` answers false for every document when the mapping is
+   * empty. That is only meaningful when the mapping was really loaded: a read
+   * that FAILED leaves the mapping empty while the snapshot may still hold
+   * vectors, and a consumer that reads "no vectors for this document" from
+   * that state would destroy a healthy document.
+   *
+   * Authoritative states:
+   * - 'loaded': the snapshot loaded AND its mapping row was read and applied.
+   * - 'version-discarded': the stored corpus was discarded on purpose (the
+   *   vectors really are gone).
+   * - 'fresh-empty': there is no stored snapshot at all, so there are no
+   *   vectors to resolve.
+   *
+   * NOT authoritative: 'failed' (a read failed) and 'unknown' (no load has
+   * completed yet) — consumers must fail closed.
+   */
+  isMappingAuthoritative(): boolean {
+    return (
+      this.loadOutcome === 'loaded' ||
+      this.loadOutcome === 'version-discarded' ||
+      this.loadOutcome === 'fresh-empty'
+    );
+  }
+
+  /**
+   * The outcome of the last load attempt (#402), for diagnostics and tests.
+   */
+  getLoadOutcome(): VectorLoadOutcome {
+    return this.loadOutcome;
   }
 
   /**
@@ -1295,6 +1414,10 @@ export class VectorIndex {
     this.idMapping.clear();
     this.ready = false;
     this.initPromise = null;
+    // #402: the mapping is empty because the index was disposed, which says
+    // nothing about the stored corpus.
+    this.loadOutcome = 'unknown';
+    this.mappingOutcome = 'unknown';
 
     VectorIndex.instance = null;
   }

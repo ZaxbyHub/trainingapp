@@ -27,26 +27,32 @@ import { render, waitFor, act, cleanup } from '@testing-library/react';
 const h = vi.hoisted(() => {
   const docIdsWithVectors = new Set<string>();
   let removeCallCount = 0;
+  // The SECOND removal is deliberately slow: the resurrection hazard is a
+  // save firing BETWEEN one document's delete and the state update that
+  // follows the whole purge, and only a slow second purge widens that window
+  // enough for the 500ms debounced save to land in it.
+  const removeByDocIdImpl = async (_docId: string) => {
+    removeCallCount += 1;
+    if (removeCallCount >= 2) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+  };
   return {
     docIdsWithVectors,
+    removeByDocIdImpl,
     resetRemoveCallCount: () => {
       removeCallCount = 0;
     },
     mockVectorIndex: {
       isReady: vi.fn(() => true),
+      // #402 (ST-002): the mapping must be AUTHORITATIVE before "no vector
+      // entries" may be read as "the vectors were wiped". A test that makes
+      // this false must see the duplicate SKIPPED and nothing purged.
+      isMappingAuthoritative: vi.fn(() => true),
       initialize: vi.fn(async () => {}),
       addBatch: vi.fn(async () => {}),
       save: vi.fn(async () => {}),
-      // The SECOND removal is deliberately slow: the resurrection hazard is
-      // a save firing BETWEEN one document's delete and the state update
-      // that follows the whole purge, and only a slow second purge widens
-      // that window enough for the 500ms debounced save to land in it.
-      removeByDocId: vi.fn(async (_docId: string) => {
-        removeCallCount += 1;
-        if (removeCallCount >= 2) {
-          await new Promise((resolve) => setTimeout(resolve, 800));
-        }
-      }),
+      removeByDocId: vi.fn(removeByDocIdImpl),
       hasDocEntries: vi.fn((docId: string) => docIdsWithVectors.has(docId)),
     },
     mockKeywordIndex: {
@@ -197,6 +203,22 @@ async function dropFile(container: HTMLElement, name: string, size: number): Pro
   });
 }
 
+/**
+ * Drop a file that must be SKIPPED as a duplicate: the page never embeds it,
+ * so waiting for the embedding call would hang. Waits for the notice instead.
+ */
+async function dropFileExpectingSkip(container: HTMLElement, name: string, size: number): Promise<void> {
+  const file = new File(['x'.repeat(size)], name, { type: 'text/plain' });
+  const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+  await act(async () => {
+    Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await waitFor(() => {
+    expect(container.textContent ?? '').toMatch(/Skipped duplicate file/);
+  });
+}
+
 /** The document rows the page currently renders, by file name. */
 function renderedFileNames(container: HTMLElement): string[] {
   return Array.from(container.querySelectorAll('.app-doc__name')).map(
@@ -211,9 +233,13 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     mockEmbeddingService.isReady.mockClear();
     mockEmbeddingService.encodeBatch.mockClear();
     mockVectorIndex.isReady.mockClear();
+    mockVectorIndex.isReady.mockReturnValue(true);
+    mockVectorIndex.isMappingAuthoritative.mockClear();
+    mockVectorIndex.isMappingAuthoritative.mockReturnValue(true);
     mockVectorIndex.addBatch.mockClear();
     mockVectorIndex.save.mockClear();
-    mockVectorIndex.removeByDocId.mockClear();
+    mockVectorIndex.removeByDocId.mockReset();
+    mockVectorIndex.removeByDocId.mockImplementation(h.removeByDocIdImpl);
     mockVectorIndex.hasDocEntries.mockClear();
     mockKeywordIndex.addDocuments.mockClear();
     mockKeywordIndex.save.mockClear();
@@ -223,8 +249,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     mockSaveDocuments.mockClear();
     mockDeleteDocumentFromStore.mockClear();
     eventLog.length = 0;
-    h.resetRemoveCallCount();
-    mockUpsertDocument.mockClear();
+    h.resetRemoveCallCount();    mockUpsertDocument.mockClear();
     mockEnsureEmbeddingServiceReady.mockClear();
     mockEnsureEmbeddingServiceReady.mockResolvedValue(true);
     mockEmbeddingService.isReady.mockReturnValue(true);
@@ -453,11 +478,356 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     for (const id of ['survivor-1', 'survivor-2']) {
       const deleteIndex = eventLog.findIndex((entry) => entry === `delete:${id}`);
       expect(deleteIndex).toBeGreaterThanOrEqual(0);
+      // TI-001: a save MUST have fired after the delete — otherwise this
+      // assertion is vacuous (an empty tail proves nothing).
+      const laterSaves = eventLog.slice(deleteIndex + 1).filter((entry) => entry.startsWith('save:'));
+      expect(laterSaves.length).toBeGreaterThan(0);
       const laterMentions = eventLog
         .slice(deleteIndex + 1)
         .filter((entry) => entry.includes(id));
       expect(laterMentions).toEqual([]);
     }
+
+    unmount();
+  });
+
+  // #402 (ST-002): the replacement signal is "the vector index holds no
+  // mapping for this document". That signal is only meaningful when the
+  // mapping was AUTHORITATIVELY loaded — a failed read leaves the mapping
+  // empty while the snapshot may still hold the vectors, and trusting it
+  // would DESTROY a healthy document.
+  test('skips the duplicate when the vector mapping is not authoritative', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    // The index is READY, but its mapping read failed: empty mapping, unknown
+    // vectors.
+    mockVectorIndex.isMappingAuthoritative.mockReturnValue(false);
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    await dropFileExpectingSkip(container, 'dup.txt', 100);
+
+    // Nothing was ingested and NOTHING was purged.
+    expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+    expect(mockVectorIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockKeywordIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  // TF-002: the index-not-ready guard.
+  test('skips the duplicate when the vector index is not ready', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    mockVectorIndex.isReady.mockReturnValue(false);
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    await dropFileExpectingSkip(container, 'dup.txt', 100);
+
+    expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+    expect(mockVectorIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  // TF-003: an in-flight row is not a leftover shell — superseding it would
+  // pull the ground out from under the running ingest. The in-flight row is
+  // created by this tab's own upload (a row restored from the store is always
+  // terminal), so the second drop lands while the first is still indexing.
+  test('skips the duplicate of an in-flight row', async () => {
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const dispatch = (file: File) => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    await act(async () => {
+      dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
+      // The second drop lands while the first row is still 'uploading'.
+      dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
+    });
+
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Skipped duplicate file: dup\.txt/);
+    });
+    // ONE chunk set, and nothing was purged: the in-flight row stands.
+    expect(mockEmbeddingService.encodeBatch).toHaveBeenCalledTimes(1);
+    expect(mockVectorIndex.removeByDocId).not.toHaveBeenCalled();
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  // TF-001: the fail-closed branch — a failed purge must NOT ingest the
+  // replacement (that would double the corpus) and must surface the failure.
+  test('does not ingest the replacement when the purge fails', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    mockVectorIndex.removeByDocId.mockImplementation(async () => {
+      throw new Error('vector index removal failed');
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // The purge fails, so the replacement is NEVER ingested: dispatch and wait
+    // for the failure report instead of for an embedding call.
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', {
+        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // The failure is surfaced...
+    await waitFor(() => {
+      expect(showToastSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Could not replace "dup.txt"'),
+        'error'
+      );
+    });
+    // ...and the replacement was NOT ingested, and the old row survives.
+    expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+    expect(mockDeleteDocumentFromStore).not.toHaveBeenCalled();
+    expect(renderedFileNames(container).filter((n) => n.includes('dup.txt'))).toHaveLength(1);
+
+    unmount();
+  });
+
+  // CS-001: a partial purge must not claim "the previous copy was kept" —
+  // the copies that WERE removed are gone.
+  test('names the partial outcome when the second purge fails', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+      {
+        id: 'survivor-2',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    mockVectorIndex.removeByDocId.mockImplementation(async (docId: string) => {
+      if (docId === 'survivor-2') {
+        throw new Error('vector index removal failed');
+      }
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // The second purge fails, so the replacement is never ingested.
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', {
+        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(showToastSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Removed 1 of 2 old copies'),
+        'error'
+      );
+    });
+    // The false reassurance is gone.
+    expect(showToastSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining('The previous copy was kept'),
+      'error'
+    );
+    // And no replacement was ingested beside the surviving copy.
+    expect(mockEmbeddingService.encodeBatch).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  // RP-002: the new row is not in state until every purge finished, so a
+  // second drop of the same file during the purge must be SKIPPED — not
+  // ingested as a second copy.
+  test('two overlapping drops of the same file produce one row', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const dispatch = (file: File) => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    // The first drop starts its purge; the second lands while it is still
+    // running (the replacement row is not in state yet).
+    await act(async () => {
+      dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
+      dispatch(new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }));
+    });
+
+    await waitFor(() => {
+      expect(mockEmbeddingService.encodeBatch).toHaveBeenCalled();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    });
+
+    // ONE row and ONE chunk set for the file.
+    expect(renderedFileNames(container).filter((n) => n.includes('dup.txt'))).toHaveLength(1);
+    const chunkSets = mockEmbeddingService.encodeBatch.mock.calls.length;
+    expect(chunkSets).toBe(1);
+    // The second drop was reported as a duplicate, not silently dropped.
+    expect(container.textContent ?? '').toMatch(/Skipped duplicate file: dup\.txt/);
+
+    unmount();
+  });
+
+  // UUI-001: a replacement that removes the focused row must hand the focus
+  // to the replacement row, and announce what happened.
+  test('hands focus to the replacement row and announces the replacement', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // Focus the row that the replacement is about to remove.
+    const survivorRow = Array.from(container.querySelectorAll<HTMLElement>('[data-doc-id]')).find(
+      (el) => el.dataset.docId === 'survivor-1'
+    );
+    const survivorControl = survivorRow?.querySelector<HTMLElement>('[data-doc-action="delete"]');
+    expect(survivorControl).toBeDefined();
+    survivorControl?.focus();
+    expect(document.activeElement).toBe(survivorControl);
+
+    await dropFile(container, 'dup.txt', 100);
+
+    // The focus moved to the REPLACEMENT row, not to <body>.
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.getAttribute('data-doc-action')).toBe('delete');
+      expect(active?.closest('[data-doc-id]')?.getAttribute('data-doc-id')).not.toBe('survivor-1');
+    });
+    // And the replacement is announced in a live region.
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Replaced 1 previous copy/);
+    });
+    const status = container.querySelector('[role="status"]');
+    expect(status?.textContent ?? '').toMatch(/Replaced 1 previous copy/);
 
     unmount();
   });
