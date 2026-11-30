@@ -477,6 +477,44 @@ describe('vector index mapping authority (#402)', () => {
     ).toBe(false);
   });
 
+  it('does not restore the authority from a baseline that predates a remote change', async () => {
+    // A refresh is in flight (its mapping read is held) when a remote change
+    // arrives. The refresh's baseline PREDATES that change, so it must not
+    // restore the authority - otherwise a document the other tab has just
+    // added is missing from the mapping and could be classified as
+    // replaceable.
+    let releaseRead: (() => void) | undefined;
+    const holdMappingRead = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      holdMappingRead,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await Promise.resolve();
+    releaseRead?.();
+    await instance.initialize();
+    expect(instance.isMappingAuthoritative()).toBe(true);
+
+    // A refresh whose mapping read is held open...
+    const refreshed = instance.load();
+    await Promise.resolve();
+    // ...and a remote change arrives while it is in flight.
+    expect(typeof h.remoteChange).toBe('function');
+    h.remoteChange?.();
+    releaseRead?.();
+    await refreshed;
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'a refresh whose baseline predates a remote change must not restore the authority'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
   it('does NOT promote an incomplete live mapping when the stored snapshot is missing', async () => {
     // The mapping read failed, so the live mapping is incomplete. A refresh
     // that finds NO stored snapshot says nothing about the RETAINED live

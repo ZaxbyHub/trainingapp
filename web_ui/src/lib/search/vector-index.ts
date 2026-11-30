@@ -278,6 +278,11 @@ export class VectorIndex {
         // completes an absent mapping would authorise replacing THAT healthy
         // document. The authority is revoked here (not only when the refresh
         // is skipped); the refresh that follows restores it.
+        //
+        // The generation is bumped FIRST: a refresh or a merge that is
+        // already in flight must not restore the authority from its
+        // pre-notification baseline.
+        this.remoteGeneration += 1;
         this.markMappingStale();
         if (this.pendingOps.size > 0) {
           // The refresh is skipped (unsaved local work); the merge-save that
@@ -566,6 +571,8 @@ export class VectorIndex {
     }
 
     try {
+      // #402: the generation this merge starts from (see load()).
+      const generation = this.remoteGeneration;
       await withStoreLock(`${DB_NAME}-save`, async () => {
         // #270 snapshot-rebuild merge. EdgeVec exposes no vector export, so a
         // merge loads the FRESH persisted baseline as a second instance and
@@ -858,7 +865,10 @@ export class VectorIndex {
         // It is restored only when the BASELINE mapping was really read: a
         // loaded snapshot whose mapping row is missing keeps vectors that
         // the merged mapping cannot resolve.
-        this.loadOutcome = baselineMappingAuthoritative ? 'loaded' : 'failed';
+        // A remote change that arrived during this merge leaves the mapping
+        // stale, so the authority is NOT restored from the older baseline.
+        this.loadOutcome =
+          baselineMappingAuthoritative && this.remoteGeneration === generation ? 'loaded' : 'failed';
 
         // Clear only the snapshotted ops/vectors; mutations made during the
         // async merge survive for the next save. U1: the clear is now
@@ -1262,6 +1272,10 @@ export class VectorIndex {
     if (this.index === null) {
       throw new Error('VectorIndex not initialized');
     }
+    // #402: the generation this read starts from. If a remote change arrives
+    // while it is in flight, the baseline it read predates that change and
+    // must not restore the authority.
+    const generation = this.remoteGeneration;
 
     // F9: check the persisted content version BEFORE loading the native blob.
     // `null` means nothing is stored to check (no IndexedDB, or a fresh-empty
@@ -1378,7 +1392,12 @@ export class VectorIndex {
       // 'empty' = the read succeeded with no mapping row WHILE a snapshot
       // exists, so vectors are present but unreachable and hasDocEntries()
       // cannot be trusted -> 'failed' (unknown), never a wiped corpus.
-      this.loadOutcome = this.mappingOutcome === 'authoritative' ? 'loaded' : 'failed';
+      // A remote change that arrived during this read leaves the mapping
+      // stale, so the authority is NOT restored from the older baseline.
+      this.loadOutcome =
+        this.mappingOutcome === 'authoritative' && this.remoteGeneration === generation
+          ? 'loaded'
+          : 'failed';
 
       console.info(`[VectorIndex] Loaded ${this.size()} vectors from IndexedDB`);
       return true;
@@ -1420,6 +1439,14 @@ export class VectorIndex {
       return false;
     }
   }
+
+  /**
+   * #402: bumped by every remote change. A load or a merge captures it when
+   * it starts and only restores the authority if it is unchanged when it
+   * completes: a read whose baseline predates a remote change must not
+   * restore the authority from that stale baseline.
+   */
+  private remoteGeneration = 0;
 
   /**
    * #402: the live mapping is STALE - another tab changed the corpus while
