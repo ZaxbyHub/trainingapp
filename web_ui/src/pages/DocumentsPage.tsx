@@ -10,6 +10,7 @@ import type { DocumentEntry } from '../types/document';
 import { extractDocument, SUPPORTED_EXTENSIONS } from '../lib/processing/extractor-factory';
 import { TextChunker } from '../lib/processing/text-chunker';
 import { loadDocuments, saveDocuments, upsertDocument, deleteDocument as deleteDocumentFromStore, onDocumentsRemoteChange } from '../lib/storage/document-store';
+import { classifyDuplicateUpload, type DuplicateGuardEntry } from '../lib/documents/duplicate-guard';
 import { REINDEX_FLAG_KEY } from '../lib/storage/persisted-keys';
 import { getEmbeddingService } from '../lib/embeddings/embedding-service';
 import { ensureEmbeddingServiceReady } from '../hooks/useServiceInitialization';
@@ -67,6 +68,36 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
   } catch (error) {
     console.error(`Failed to remove doc ${docId} from keyword index:`, error);
     return { ok: false, reason: 'keyword index removal failed' };
+  }
+  return { ok: true };
+}
+
+/**
+ * #402: purge the index footprint AND the persisted row of a document that a
+ * fresh upload is about to supersede.
+ *
+ * A re-add after a vector-index invalidation must REPLACE the surviving
+ * document, not sit beside it: the keyword index carries no version gate, so
+ * the old chunk text survives the bump and a plain re-upload would leave the
+ * old and the new chunk sets side by side (the exact harm the F5 duplicate
+ * check exists to prevent).
+ *
+ * Fails closed like handleDelete: when the index purge fails the row is KEPT
+ * and the caller reports the failure, because a half-removed document would
+ * leave orphan chunks under a row the user believes is gone.
+ */
+async function purgeSupersededDocument(
+  docId: string
+): Promise<{ ok: boolean; reason?: string }> {
+  const purge = await purgeDocFromIndexes(docId);
+  if (!purge.ok) {
+    return purge;
+  }
+  try {
+    await deleteDocumentFromStore(docId);
+  } catch (error) {
+    console.error(`Failed to delete superseded document ${docId}:`, error);
+    return { ok: false, reason: 'document store removal failed' };
   }
   return { ok: true };
 }
@@ -244,6 +275,59 @@ export function DocumentsPage() {
   // tab deleted the underlying doc between the reload and the debounce
   // firing, re-putting would resurrect it on disk.
   const recoveredForeignIdsRef = useRef<Set<string>>(new Set());
+
+  // #402: may a fresh upload REPLACE this matching document instead of being
+  // skipped as a duplicate?
+  //
+  // Two cases, and BOTH are decided by state that is durable across the
+  // invalidation — never by the document's chunk count:
+  //
+  //  1. The vectors were wiped. After a VECTOR_INDEX_VERSION bump the
+  //     document row survives with its original chunk count while the vector
+  //     store is discarded, so the row's chunk count is NOT a signal. The
+  //     vector index's own view is: it holds no mapping for the document id
+  //     (hasDocEntries), the same test the pack index-health pass uses to
+  //     detect a wiped store (pack-index-health.ts). The index must be READY
+  //     for that answer to mean anything, so an unready index treats every
+  //     row as a duplicate (skip, never replace) — the pre-#402 behaviour.
+  //
+  //  2. The upload FAILED. Its index footprint was purged at terminal state,
+  //     so the row holds no index data either — and the user-facing messages
+  //     tell the user to try again, which the duplicate check used to block.
+  //     A row whose status is 'error' is therefore replaceable.
+  //
+  // The guard's old `chunkCount === 0` bypass could not express either case:
+  // no browser-local writer sets chunkCount to 0, and the desktop path DOES
+  // produce zero-chunk rows (chunkCount comes from `result.chunks_added`,
+  // which is 0 for content the backend already holds), so reusing it would
+  // have let a same-session desktop re-drop through.
+  const isReplaceableDoc = useCallback((entry: DuplicateGuardEntry | DocumentEntry): boolean => {
+    // Only TERMINAL rows are candidates. An 'uploading'/'processing' row is
+    // still being indexed — it has no vector entries YET, but it is not a
+    // leftover shell, and superseding it would pull the ground out from
+    // under the in-flight ingest.
+    if (entry.status === 'error') {
+      // A failed upload holds no index data (its footprint was purged at
+      // terminal state) — the retry must supersede the dead row.
+      return true;
+    }
+    if (entry.status !== 'ready') {
+      return false;
+    }
+    const vectorIndex = getVectorIndex();
+    if (!vectorIndex.isReady()) {
+      // Cannot tell whether the vectors survived — keep the pre-#402
+      // behaviour and skip rather than destroy a healthy document.
+      return false;
+    }
+    const docId = entry.id;
+    if (docId === undefined) {
+      return false;
+    }
+    // The vector index holds no mapping for this document: its vectors were
+    // wiped by the invalidation, so the row is a leftover shell.
+    return !vectorIndex.hasDocEntries(docId);
+  }, []);
 
   // F9: surface the re-index requirement once. The flag is set by VectorIndex
   // on version mismatch; cleared here on dismiss so the user sees it once.
@@ -821,15 +905,25 @@ export function DocumentsPage() {
           }
         }
         if (docFiles.length === 0) return;
-        // F5 parity: same fileName+fileSize dedupe as the browser-local branch.
+        // F5 parity: same fileName+fileSize dedupe as the browser-local branch,
+        // via the SAME shared guard so the two branches cannot drift apart.
+        // #402: replacement is deliberately DISABLED here — the desktop
+        // backend owns its corpus, the browser-local vector index never boots
+        // in Electron (App.tsx passes `skip: isElectron()`), and re-uploading
+        // the same bytes is a content-sha256 no-op in the ingest pipeline.
+        // So a desktop duplicate is always skipped, never superseded.
         const existing = latestDocumentsRef.current;
         const accepted: { file: File; entry: DocumentEntry }[] = [];
         const skipped: string[] = [];
         for (const file of docFiles) {
-          const isDuplicate =
-            existing.some((doc) => doc.fileName === file.name && doc.fileSize === file.size) ||
-            accepted.some((a) => a.entry.fileName === file.name && a.entry.fileSize === file.size);
-          if (isDuplicate) {
+          const outcome = classifyDuplicateUpload(
+            file.name,
+            file.size,
+            existing,
+            accepted.map((a) => a.entry),
+            () => false
+          );
+          if (outcome.kind !== 'accept') {
             skipped.push(file.name);
             continue;
           }
@@ -926,17 +1020,25 @@ export function DocumentsPage() {
       }
 
       const existing = latestDocumentsRef.current;
-      const accepted: { file: File; entry: DocumentEntry }[] = [];
+      const accepted: { file: File; entry: DocumentEntry; supersedes: DocumentEntry[] }[] = [];
       const skipped: string[] = [];
 
       for (const file of files) {
         // F5/PRR-010: dedup against both the existing documents AND any entries
         // already accepted in THIS batch, so two identical files dropped together
         // don't both create independent chunk sets.
-        const isDuplicate =
-          existing.some((doc) => doc.fileName === file.name && doc.fileSize === file.size) ||
-          accepted.some((a) => a.entry.fileName === file.name && a.entry.fileSize === file.size);
-        if (isDuplicate) {
+        // #402: the shared guard also decides whether a matching document may
+        // be REPLACED rather than skipped — see `isReplaceableDoc` for why the
+        // replacement test keys on the vector index rather than the document's
+        // chunk count.
+        const outcome = classifyDuplicateUpload(
+          file.name,
+          file.size,
+          existing,
+          accepted.map((a) => a.entry),
+          isReplaceableDoc
+        );
+        if (outcome.kind === 'skip') {
           skipped.push(file.name);
           continue;
         }
@@ -951,6 +1053,7 @@ export function DocumentsPage() {
             progress: 0,
             uploadedAt: Date.now(),
           },
+          supersedes: outcome.kind === 'replace' ? (outcome.superseded as DocumentEntry[]) : [],
         });
       }
 
@@ -966,15 +1069,61 @@ export function DocumentsPage() {
         return;
       }
 
-      // Add new entries to state
-      setDocuments((prev) => [...accepted.map((a) => a.entry), ...prev]);
+      // #402: purge the superseded documents' index footprint AND their rows
+      // BEFORE any new chunk is written. The keyword index carries no version
+      // gate, so the old chunk text survives the invalidation — without this
+      // purge the corpus would end up holding the old and the new chunk sets
+      // side by side for the same file, which is the exact harm the F5
+      // duplicate check exists to prevent.
+      //
+      // Fails closed, like handleDelete: when a purge fails the old row is
+      // KEPT and the replacing upload is SKIPPED, because ingesting it
+      // alongside the surviving chunk set would double the corpus.
+      //
+      // The armed debounced save is cancelled FIRST: saveDocuments is an
+      // addition-only upsert, so a save firing with the pre-purge snapshot
+      // would re-create the row this purge just deleted (the F13 resurrection
+      // hazard). The documents-state change below re-arms it.
+      if (accepted.some((item) => item.supersedes.length > 0) && saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      const ingestable: typeof accepted = [];
+      const supersededIds = new Set<string>();
+      for (const item of accepted) {
+        let purgeOk = true;
+        for (const supersededDoc of item.supersedes) {
+          const purge = await purgeSupersededDocument(supersededDoc.id);
+          if (!purge.ok) {
+            purgeOk = false;
+            showToast(
+              `Could not replace "${item.file.name}": ${purge.reason ?? 'the search index could not be updated'}. The previous copy was kept — please try again.`,
+              'error'
+            );
+            break;
+          }
+          supersededIds.add(supersededDoc.id);
+        }
+        if (purgeOk) {
+          ingestable.push(item);
+        }
+      }
+
+      // Add new entries to state, dropping the rows they supersede so the
+      // list shows ONE row per file (the re-added one). This runs even when
+      // every purge failed, so the documents change re-arms the debounced
+      // save that was cancelled above.
+      setDocuments((prev) => [
+        ...ingestable.map((a) => a.entry),
+        ...prev.filter((doc) => !supersededIds.has(doc.id)),
+      ]);
       // Ownership starts at accept time — before any controller exists.
-      for (const { entry } of accepted) {
+      for (const { entry } of ingestable) {
         ownedIdsRef.current.add(entry.id);
       }
 
       // Process each accepted file
-      for (const { file, entry } of accepted) {
+      for (const { file, entry } of ingestable) {
         // U3 (#275): the loop iterates the LOCAL `accepted` array — deleting
         // a row from state does not stop the loop, so a row deleted while
         // queued behind an earlier file would still be indexed. Skip rows
