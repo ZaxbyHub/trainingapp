@@ -1274,7 +1274,7 @@ export function DocumentsPage() {
         // COMPLETED and the re-add was ingested. A partial purge removed some
         // old copies but ingested nothing, so it is reported by the error
         // message alone - never as a replacement.
-        const replacedFiles: { fileName: string; removed: number }[] = [];
+        const replacedFiles: { entryId: string; fileName: string; removed: number }[] = [];
         for (const item of accepted) {
           let purgeOk = true;
           let purged = 0;
@@ -1316,7 +1316,11 @@ export function DocumentsPage() {
           if (purgeOk) {
             ingestable.push(item);
             if (item.supersedes.length > 0) {
-              replacedFiles.push({ fileName: item.file.name, removed: purged });
+              replacedFiles.push({
+                entryId: item.entry.id,
+                fileName: item.file.name,
+                removed: purged,
+              });
             }
           }
         }
@@ -1370,8 +1374,11 @@ export function DocumentsPage() {
           // #402 (CS-001/UUI-001): announce ONLY what actually happened - the
           // replacement completed AND the re-added file became searchable. A
           // partial purge, or a re-add that failed to index, is reported by
-          // its own message and is never announced as a replacement.
-          const replaced = replacedFiles.find((r) => r.fileName === file.name);
+          // its own message and is never announced as a replacement. The
+          // replacement is tied to the ACCEPTED ENTRY, not to the file name:
+          // a batch may hold two files with the same name and different
+          // sizes, and only one of them may have replaced a row.
+          const replaced = replacedFiles.find((r) => r.entryId === entry.id);
           if (indexed && replaced) {
             announcements.push(
               `Replaced ${replaced.removed} previous cop${replaced.removed === 1 ? 'y' : 'ies'} of "${replaced.fileName}" with the re-added file.`

@@ -194,8 +194,8 @@ describe('vector index mapping authority (#402)', () => {
     // that arrives during the version read owns metadata that lives ONLY in
     // the live mapping: clearing it would wipe that metadata AND leave an
     // empty mapping that claims authority while the live index still holds
-    // vectors - a "no vector entries" answer would be a failed read, not a
-    // wiped corpus.
+    // vectors - a "no vector entries" answer would then be a failed read, not
+    // a wiped corpus.
     (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
       version: VECTOR_INDEX_VERSION - 1,
       idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
@@ -213,9 +213,72 @@ describe('vector index mapping authority (#402)', () => {
 
     expect(
       instance.hasDocEntries('doc-local'),
-      'the pending local operation’s mapping survived the refresh'
+      'the pending local operation mapping survived the refresh'
     ).toBe(true);
     expect(instance.getLoadOutcome()).not.toBe('version-discarded');
     expect(instance.isMappingAuthoritative()).toBe(true);
+  });
+
+  it('does NOT promote an incomplete mapping to authoritative', async () => {
+    // A mapping read that FAILED leaves the mapping incomplete. A later
+    // version-mismatched refresh with a pending local operation must not
+    // promote that incomplete mapping to authoritative: the other documents
+    // would then look vector-less and a replacement could destroy one.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      failMappingRead: true,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.getLoadOutcome()).toBe('failed');
+    expect(instance.isMappingAuthoritative()).toBe(false);
+
+    // A local vector lands, and the stored version turns out to be
+    // incompatible.
+    await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [],
+    });
+    await instance.load();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'an incomplete mapping is never promoted to authoritative'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('keeps the live mapping and its index in sync when a refresh finds an incompatible stored version', async () => {
+    // Another tab replaced the stored corpus with an incompatible one. This
+    // tab's LIVE corpus (index + mapping) is intact, so the mapping must not
+    // be cleared: clearing it while the live index keeps its vectors would
+    // make every document look vector-less.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.getLoadOutcome()).toBe('loaded');
+    expect(instance.hasDocEntries('doc-1')).toBe(true);
+
+    // The live index holds vectors.
+    mockEdgeVecInstance.liveCount.mockReturnValue(3);
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [],
+    });
+    await instance.load();
+
+    expect(
+      instance.hasDocEntries('doc-1'),
+      'the live mapping still describes the live index'
+    ).toBe(true);
+    expect(instance.isMappingAuthoritative()).toBe(true);
+    mockEdgeVecInstance.liveCount.mockReturnValue(0);
   });
 });

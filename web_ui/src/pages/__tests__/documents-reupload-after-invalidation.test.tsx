@@ -1062,6 +1062,12 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     expect(upsertIndex, 'the failed row was persisted at terminal state').toBeGreaterThanOrEqual(0);
     expect(deleteIndex).toBeGreaterThan(upsertIndex);
 
+    // Let the replacement's own processing settle so no work of THIS test
+    // bleeds into the next one.
+    await waitFor(() => {
+      expect(eventLog.filter((entry) => entry.startsWith('upsert:')).length).toBeGreaterThanOrEqual(2);
+    });
+
     unmount();
   });
 
@@ -1110,6 +1116,58 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     });
     // ...and NO replacement was announced, because nothing was re-added.
     expect(container.textContent ?? '').not.toMatch(/Replaced \d+ previous cop/);
+
+    unmount();
+  });
+
+  // The closeout reviewer's finding: the replacement announcement was matched
+  // by FILE NAME, and the guard distinguishes files by name AND size - so a
+  // batch may hold two files with the same name and different sizes, and only
+  // one of them may have replaced a row.
+  test('announces only the file that replaced a row in a same-name batch', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // The batch: two files with the SAME name and different sizes. Only the
+    // 100-byte one matches the surviving row.
+    await act(async () => {
+      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+      Object.defineProperty(input, 'files', {
+        value: [
+          new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }),
+          new File(['y'.repeat(200)], 'dup.txt', { type: 'text/plain' }),
+        ],
+        writable: false,
+        configurable: true,
+      });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Replaced 1 previous copy/);
+    });
+    // Exactly ONE announcement: the 200-byte file replaced nothing.
+    const announcements = (container.textContent ?? '').match(/Replaced 1 previous copy/g) ?? [];
+    expect(announcements).toHaveLength(1);
 
     unmount();
   });

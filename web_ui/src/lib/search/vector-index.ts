@@ -1253,14 +1253,27 @@ export class VectorIndex {
         `is incompatible with current version ${VECTOR_INDEX_VERSION} (embedding space changed). ` +
         `Discarding stored index — re-add documents to rebuild the search index.`
       );
-      // #402: a local operation that arrived during the version read owns
-      // metadata that lives ONLY in the live mapping. Clearing it would wipe
-      // that metadata AND leave an empty mapping that claims authority while
-      // the live index still holds vectors - a "no vector entries" answer
-      // would then be a failed read, not a wiped corpus. The live mapping and
-      // its index are preserved instead: they ARE the truth for this tab.
-      if (this.pendingOps.size > 0) {
+      // #402: the live state (mapping + index) must never claim an
+      // authoritative EMPTY mapping while the live index still holds vectors:
+      // every document would then look vector-less, and a replacement would
+      // destroy a healthy one. Two live states are distinguished:
+      //
+      //  - the live corpus is INTACT (this is a refresh, and the stored
+      //    corpus was replaced by another tab with an incompatible one): the
+      //    live mapping still describes the live index, so it stays
+      //    authoritative. The stored corpus is gone; this tab's is not.
+      //  - the live corpus is EMPTY but a local operation is pending: that
+      //    operation's metadata lives ONLY in the live mapping, so the mapping
+      //    is preserved - and it stays authoritative only if it WAS (a failed
+      //    read leaves it incomplete, and promoting an incomplete mapping
+      //    would make a healthy document look vector-less).
+      const liveVectors = this.index !== null && this.index.liveCount() > 0;
+      if (liveVectors) {
         this.loadOutcome = 'loaded';
+        return false;
+      }
+      if (this.pendingOps.size > 0) {
+        this.loadOutcome = this.isMappingAuthoritative() ? 'loaded' : 'failed';
         this.flagReindexRequired();
         return false;
       }
