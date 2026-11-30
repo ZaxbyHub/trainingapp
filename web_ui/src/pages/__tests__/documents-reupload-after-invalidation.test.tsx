@@ -1283,6 +1283,54 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     unmount();
   });
 
+  // CS-001: the same for the keyword stage - a removal that succeeded in
+  // memory but whose SAVE failed has still removed the live keyword entries.
+  test('names the completed keyword removal when the keyword save fails', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    // The keyword removal succeeds; the save that persists it fails.
+    mockKeywordIndex.save.mockImplementationOnce(async () => {
+      throw new Error('keyword save failed');
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(showToastSpy).toHaveBeenCalledWith(expect.stringContaining('Could not replace'), 'error');
+    });
+    const message = showToastSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((text) => text.includes('Could not replace'))!;
+    // The live keyword removal happened, and the report says so.
+    expect(message).toMatch(/keyword entries were removed/);
+
+    unmount();
+  });
+
   // CS-001: a vector removal that succeeded in memory but whose SAVE failed
   // has still removed the document's live vector entries - the report must
   // not hide that.
