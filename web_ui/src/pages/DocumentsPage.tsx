@@ -74,7 +74,10 @@ async function purgeDocFromIndexes(docId: string): Promise<PurgeResult> {
       console.warn(`Keyword index init during purge failed:`, initError);
     }
     if (!keywordIndex.isReady()) {
-      return { ok: false, reason: 'keyword index not ready' };
+      // #402 (CS-001): the VECTOR stage already completed - the report must
+      // say so, or the user is told the previous copy was kept while its
+      // vector entries are gone.
+      return { ok: false, reason: 'keyword index not ready', removedVector };
     }
   }
   try {

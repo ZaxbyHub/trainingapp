@@ -591,6 +591,9 @@ export class VectorIndex {
         const persistedVersion = await this.readPersistedVersion();
         let temp: EdgeVec;
         let baselineMappingEntries: Array<[number, VectorMappingMeta]> = [];
+        // #402: whether the baseline mapping was really read (a loaded
+        // snapshot whose mapping row is missing leaves vectors unmapped).
+        let baselineMappingAuthoritative = true;
         if (persistedVersion === VECTOR_INDEX_VERSION) {
           let snapshotLoaded = false;
           try {
@@ -609,7 +612,9 @@ export class VectorIndex {
           }
           if (snapshotLoaded) {
             try {
-              baselineMappingEntries = await this.readMappingEntries();
+              const baseline = await this.readMappingEntries();
+              baselineMappingEntries = baseline.entries;
+              baselineMappingAuthoritative = baseline.authoritative;
             } catch (readError) {
               // PRR-012: the snapshot instance exists on this path — a
               // rejected mapping read must not leak it.
@@ -846,7 +851,10 @@ export class VectorIndex {
         // refresh revoked is restored here. It is restored only AFTER the
         // writes: a rolled-back merge left the previous, possibly incomplete,
         // mapping in place and must keep its non-authoritative outcome.
-        this.loadOutcome = 'loaded';
+        // It is restored only when the BASELINE mapping was really read: a
+        // loaded snapshot whose mapping row is missing keeps vectors that
+        // the merged mapping cannot resolve.
+        this.loadOutcome = baselineMappingAuthoritative ? 'loaded' : 'failed';
 
         // Clear only the snapshotted ops/vectors; mutations made during the
         // async merge survive for the next save. U1: the clear is now
@@ -883,7 +891,15 @@ export class VectorIndex {
    * Read the persisted mapping rows WITHOUT mutating the in-memory mapping
    * (the merge baseline read; load() keeps its own repopulating path).
    */
-  private async readMappingEntries(): Promise<Array<[number, VectorMappingMeta]>> {
+  private async readMappingEntries(): Promise<{
+    entries: Array<[number, VectorMappingMeta]>;
+    /**
+     * #402: whether the mapping row was really READ. A missing or malformed
+     * row is not an empty mapping - it means the baseline is UNKNOWN, and the
+     * vectors of a loaded snapshot would have no mapping entries.
+     */
+    authoritative: boolean;
+  }> {
     return new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, 1);
       // PRR-003: an I/O error is NOT "there is no mapping" — resolving []
@@ -901,7 +917,9 @@ export class VectorIndex {
         const db = request.result;
         if (!db.objectStoreNames.contains('mappings')) {
           db.close();
-          resolve([]);
+          // #402: no mappings store at all - the baseline is UNKNOWN, not
+          // empty.
+          resolve({ entries: [], authoritative: false });
           return;
         }
         const tx = db.transaction('mappings', 'readonly');
@@ -911,7 +929,9 @@ export class VectorIndex {
           const result = getRequest.result;
           db.close();
           if (!result || !Array.isArray(result.data)) {
-            resolve([]);
+            // #402: the mapping row is MISSING or malformed - the baseline is
+            // not known to be complete.
+            resolve({ entries: [], authoritative: false });
             return;
           }
           const entries: Array<[number, VectorMappingMeta]> = [];
@@ -929,7 +949,7 @@ export class VectorIndex {
               },
             ]);
           }
-          resolve(entries);
+          resolve({ entries, authoritative: true });
         };
         getRequest.onerror = () => {
           db.close();
@@ -1282,6 +1302,10 @@ export class VectorIndex {
       //    would make a healthy document look vector-less).
       const liveVectors = this.index !== null && this.index.liveCount() > 0;
       if (liveVectors) {
+        // #402: the STORED corpus is incompatible (it will be discarded on the
+        // next load), so the re-index notice still applies - the base
+        // implementation flagged every mismatch.
+        this.flagReindexRequired();
         // The live vectors do NOT prove the live mapping is complete: a
         // failed mapping read leaves the previous snapshot live with an
         // incomplete mapping. The prior authority state is preserved - an

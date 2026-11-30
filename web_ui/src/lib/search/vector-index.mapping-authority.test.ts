@@ -74,6 +74,10 @@ interface FakeIdbOptions {
   idMappingData?: unknown[];
   /** Make the idMapping READ fail (the transient IndexedDB error). */
   failMappingRead?: boolean;
+  /** The idMapping ROW is missing entirely (a snapshot with no mapping). */
+  mappingRow?: false;
+  /** Hold the mapping read open, so a local operation can arrive meanwhile. */
+  holdMappingRead?: Promise<void>;
 }
 
 /**
@@ -83,7 +87,7 @@ interface FakeIdbOptions {
 function makeIdb(options: FakeIdbOptions) {
   const rows: Record<string, unknown> = {};
   if (options.version !== undefined) rows['version'] = { key: 'version', version: options.version };
-  if (!options.failMappingRead) {
+  if (!options.failMappingRead && options.mappingRow !== false) {
     rows['idMapping'] = { key: 'idMapping', data: options.idMappingData ?? [] };
   }
   return {
@@ -103,13 +107,20 @@ function makeIdb(options: FakeIdbOptions) {
                   onerror: null as null | (() => void),
                   result: rows[key] ?? null,
                 };
-                Promise.resolve().then(() => {
+                const deliver = () => {
                   if (options.failMappingRead && key === 'idMapping') {
                     r.onerror?.();
                     return;
                   }
                   r.onsuccess?.();
-                });
+                };
+                // The read can be held open, so a local operation can arrive
+                // while it is in flight.
+                if (options.holdMappingRead) {
+                  options.holdMappingRead.then(deliver);
+                } else {
+                  Promise.resolve().then(deliver);
+                }
                 return r;
               },
             }),
@@ -308,6 +319,110 @@ describe('vector index mapping authority (#402)', () => {
     expect(
       instance.isMappingAuthoritative(),
       'a stale mapping must not authorise a replacement'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('is NOT authoritative when the version read throws', async () => {
+    // A transient error reading the stored version leaves the index ready,
+    // empty and - if it were authoritative - replaceable: every document
+    // would look vector-less.
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      open: vi.fn().mockImplementation(() => {
+        const req = {
+          onsuccess: null as null | (() => void),
+          onerror: null as null | (() => void),
+          onupgradeneeded: null as null | (() => void),
+          error: new Error('disk on fire'),
+        };
+        Promise.resolve().then(() => req.onerror && req.onerror());
+        return req;
+      }),
+    } as unknown as typeof indexedDB;
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(instance.isReady()).toBe(true);
+    expect(
+      instance.isMappingAuthoritative(),
+      'a failed version read must not authorise a replacement'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('is NOT authoritative when the snapshot loads without a mapping row', async () => {
+    // A snapshot whose mapping row is missing leaves vectors that no mapping
+    // entry resolves - the same state load() already refuses to trust.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      mappingRow: false,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'a snapshot without a mapping row is not an authoritative empty corpus'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('is NOT authoritative when the snapshot load fails with a real error', async () => {
+    // A corrupt snapshot (an error that is NOT "not found") leaves the live
+    // state unknown - it must not be read as an empty corpus.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+    });
+    const edgevec = await import('edgevec');
+    (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load.mockRejectedValueOnce(
+      new Error('ERR_CORRUPTION: corrupted data')
+    );
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'a corrupt snapshot leaves the corpus unknown'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('is NOT authoritative when the mapping is not applied during a refresh', async () => {
+    // A local operation arrives while the mapping is being read: the mapping
+    // application aborts (the unsaved metadata would be wiped), so the live
+    // mapping stays UNKNOWN - and unknown must not be authoritative.
+    let releaseRead: (() => void) | undefined;
+    const holdMappingRead = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      holdMappingRead,
+    });
+
+    const instance = VectorIndex.getInstance();
+    // The first load's mapping read is held too, so release it.
+    await Promise.resolve();
+    releaseRead?.();
+    await instance.initialize();
+    expect(instance.isMappingAuthoritative()).toBe(true);
+
+    // A refresh whose mapping read is held open...
+    const refreshed = instance.load();
+    await Promise.resolve();
+    // ...while a local operation arrives.
+    await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
+    releaseRead?.();
+    await refreshed;
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'an aborted mapping application leaves the corpus unknown'
     ).toBe(false);
     expect(instance.getLoadOutcome()).toBe('failed');
   });

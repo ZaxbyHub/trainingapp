@@ -57,6 +57,7 @@ const h = vi.hoisted(() => {
     },
     mockKeywordIndex: {
       isReady: vi.fn(() => true),
+      initialize: vi.fn(async () => {}),
       addDocuments: vi.fn((_chunks: Array<{ docId: string; chunkIndex: number; text: string }>) => {}),
       save: vi.fn(async () => {}),
       removeByDocId: vi.fn((_docId: string) => {}),
@@ -1282,6 +1283,56 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     // Exactly ONE announcement: the 200-byte file replaced nothing.
     const announcements = (container.textContent ?? '').match(/Replaced 1 previous copy/g) ?? [];
     expect(announcements).toHaveLength(1);
+
+    unmount();
+  });
+
+  // CS-001: a purge that fails at the KEYWORD stage has already removed the
+  // copy's VECTOR entries. The report must say so - "the previous copy was
+  // kept" would be false about half of it.
+  test('names the completed vector stage when the keyword stage fails', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+    // The keyword index cannot be made ready.
+    mockKeywordIndex.isReady.mockReturnValue(false);
+    mockKeywordIndex.initialize = vi.fn(async () => {
+      throw new Error('keyword index unavailable');
+    });
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
+    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    await act(async () => {
+      Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(showToastSpy).toHaveBeenCalledWith(expect.stringContaining('Could not replace'), 'error');
+    });
+    const message = showToastSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((text) => text.includes('Could not replace'))!;
+    // The vector stage completed, and the message says so.
+    expect(message).toMatch(/vector entries were removed/);
 
     unmount();
   });
