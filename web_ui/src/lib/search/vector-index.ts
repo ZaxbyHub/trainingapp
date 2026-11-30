@@ -1338,8 +1338,10 @@ export class VectorIndex {
       }
       this.idMapping.clear();
       // #402: the corpus was discarded ON PURPOSE, so the empty mapping is
-      // the authoritative answer: those vectors really are gone.
-      this.loadOutcome = 'version-discarded';
+      // the authoritative answer: those vectors really are gone - UNLESS a
+      // remote change arrived while the version was being read, in which case
+      // this result predates that change and must not restore the authority.
+      this.loadOutcome = this.remoteGeneration === generation ? 'version-discarded' : 'failed';
       this.flagReindexRequired();
       return false;
     }

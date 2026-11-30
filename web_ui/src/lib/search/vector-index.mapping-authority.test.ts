@@ -24,28 +24,28 @@ import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 
 // The cross-tab channel is captured so a test can deliver a REMOTE change -
 // the signal that another tab changed the corpus.
-const h = vi.hoisted(() => ({ remoteChange: null as null | (() => void) }));
+const h = vi.hoisted(() => ({ remoteChanges: [] as Array<() => void> }));
 
-vi.mock('../storage/cross-tab-channel', () => ({
-  changeChannel: {
-    postChange: vi.fn(),
-    onRemoteChange: (callback: () => void) => {
-      h.remoteChange = callback;
-      return () => {
-        h.remoteChange = null;
-      };
-    },
-  },
-  createStoreChannel: (name: string) => ({
-    postChange: vi.fn(),
-    onRemoteChange: (callback: () => void) => {
-      h.remoteChange = callback;
-      return () => {
-        h.remoteChange = null;
-      };
-    },
-  }),
-}));
+vi.mock('../storage/cross-tab-channel', () => {
+  const subscribe = (callback: () => void) => {
+    h.remoteChanges.push(callback);
+    return () => {
+      h.remoteChanges = h.remoteChanges.filter((entry) => entry !== callback);
+    };
+  };
+  return {
+    changeChannel: { postChange: vi.fn(), onRemoteChange: subscribe },
+    createStoreChannel: (_name: string) => ({
+      postChange: vi.fn(),
+      onRemoteChange: subscribe,
+    }),
+  };
+});
+
+/** Deliver a remote change to every subscriber. */
+function deliverRemoteChange(): void {
+  for (const callback of [...h.remoteChanges]) callback();
+}
 
 const mockEdgeVecInstance = {
   insert: vi.fn<(_vector: Float32Array) => number>(),
@@ -163,7 +163,7 @@ function makeIdb(options: FakeIdbOptions) {
 describe('vector index mapping authority (#402)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    h.remoteChange = null;
+    h.remoteChanges = [];
   });
 
   afterEach(() => {
@@ -468,8 +468,8 @@ describe('vector index mapping authority (#402)', () => {
     expect(instance.isMappingAuthoritative()).toBe(true);
 
     // A remote change arrives.
-    expect(typeof h.remoteChange).toBe('function');
-    h.remoteChange?.();
+    expect(h.remoteChanges.length).toBeGreaterThan(0);
+    deliverRemoteChange();
 
     expect(
       instance.isMappingAuthoritative(),
@@ -503,8 +503,8 @@ describe('vector index mapping authority (#402)', () => {
     const refreshed = instance.load();
     await Promise.resolve();
     // ...and a remote change arrives while it is in flight.
-    expect(typeof h.remoteChange).toBe('function');
-    h.remoteChange?.();
+    expect(h.remoteChanges.length).toBeGreaterThan(0);
+    deliverRemoteChange();
     releaseRead?.();
     await refreshed;
 
@@ -513,6 +513,44 @@ describe('vector index mapping authority (#402)', () => {
       'a refresh whose baseline predates a remote change must not restore the authority'
     ).toBe(false);
     expect(instance.getLoadOutcome()).toBe('failed');
+  });
+
+  it('does not discard the corpus from a version read that predates a remote change', async () => {
+    // The stored version is read while a remote change arrives. The read's
+    // result PREDATES that change, so it must not discard the live corpus
+    // and claim an authoritative absence on the strength of a stale result.
+    let releaseRead: (() => void) | undefined;
+    const holdMappingRead = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      holdMappingRead,
+    });
+
+    const instance = VectorIndex.getInstance();
+    // The first load's version read is held; release it so the instance is
+    // ready (and the channel is subscribed).
+    releaseRead?.();
+    await instance.initialize();
+    expect(h.remoteChanges.length).toBeGreaterThan(0);
+
+    // A local operation, so the remote change skips the queued refresh and
+    // the outcome under test is the one this read produces.
+    await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
+
+    // A refresh, and a remote change that arrives before its version read
+    // has resolved.
+    const loading = instance.load();
+    deliverRemoteChange();
+    await loading;
+
+    expect(
+      instance.getLoadOutcome(),
+      'a version read that predates a remote change must not discard the corpus'
+    ).not.toBe('version-discarded');
+    expect(instance.isMappingAuthoritative()).toBe(false);
   });
 
   it('does NOT promote an incomplete live mapping when the stored snapshot is missing', async () => {

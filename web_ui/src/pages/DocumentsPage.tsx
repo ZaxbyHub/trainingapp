@@ -58,14 +58,19 @@ async function purgeDocFromIndexes(docId: string): Promise<PurgeResult> {
       return { ok: false, reason: 'vector index not ready' };
     }
   }
+  let removedVector = false;
   try {
     await vectorIndex.removeByDocId(docId);
+    // #402 (CS-001): the LIVE removal has happened - the document's vector
+    // entries are gone from the running index even if the save below fails.
+    removedVector = true;
     await vectorIndex.save();
   } catch (error) {
     console.error(`Failed to remove doc ${docId} from vector index:`, error);
-    return { ok: false, reason: 'vector index removal failed' };
+    // The live removal is reported even when the save failed: the report must
+    // not hide a removal that already happened.
+    return { ok: false, reason: 'vector index removal failed', removedVector };
   }
-  const removedVector = true;
   const keywordIndex = getKeywordIndex();
   if (!keywordIndex.isReady()) {
     try {
