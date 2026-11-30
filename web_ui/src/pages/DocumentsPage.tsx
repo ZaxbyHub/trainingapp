@@ -2,7 +2,7 @@
  * Documents page with drag-and-drop upload, document list, and IndexedDB persistence.
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { DropZone } from '../components/DropZone';
 import { DocumentList } from '../components/DocumentList';
 import { useToast } from '../components/ToastProvider';
@@ -10,6 +10,7 @@ import type { DocumentEntry } from '../types/document';
 import { extractDocument, SUPPORTED_EXTENSIONS } from '../lib/processing/extractor-factory';
 import { TextChunker } from '../lib/processing/text-chunker';
 import { loadDocuments, saveDocuments, upsertDocument, deleteDocument as deleteDocumentFromStore, onDocumentsRemoteChange } from '../lib/storage/document-store';
+import { classifyDuplicateUpload, type DuplicateGuardEntry } from '../lib/documents/duplicate-guard';
 import { REINDEX_FLAG_KEY } from '../lib/storage/persisted-keys';
 import { getEmbeddingService } from '../lib/embeddings/embedding-service';
 import { ensureEmbeddingServiceReady } from '../hooks/useServiceInitialization';
@@ -29,7 +30,21 @@ import './documents.css';
  * original error), document deletion fails closed (keep the row + error
  * toast) so a failed removal never strands orphan chunks under a deleted row.
  */
-async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason?: string }> {
+/**
+ * The outcome of a purge. `removedVector` / `removedKeyword` / `removedRow`
+ * say which stages COMPLETED: a later stage can fail after an earlier one
+ * already removed part of the document's searchable footprint, and the user
+ * must not be told the previous copy was simply "kept".
+ */
+interface PurgeResult {
+  ok: boolean;
+  reason?: string;
+  removedVector?: boolean;
+  removedKeyword?: boolean;
+  removedRow?: boolean;
+}
+
+async function purgeDocFromIndexes(docId: string): Promise<PurgeResult> {
   const vectorIndex = getVectorIndex();
   if (!vectorIndex.isReady()) {
     // IR-6: attempt idempotent initialization once — a delete arriving before
@@ -43,12 +58,18 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
       return { ok: false, reason: 'vector index not ready' };
     }
   }
+  let removedVector = false;
   try {
     await vectorIndex.removeByDocId(docId);
+    // #402 (CS-001): the LIVE removal has happened - the document's vector
+    // entries are gone from the running index even if the save below fails.
+    removedVector = true;
     await vectorIndex.save();
   } catch (error) {
     console.error(`Failed to remove doc ${docId} from vector index:`, error);
-    return { ok: false, reason: 'vector index removal failed' };
+    // The live removal is reported even when the save failed: the report must
+    // not hide a removal that already happened.
+    return { ok: false, reason: 'vector index removal failed', removedVector };
   }
   const keywordIndex = getKeywordIndex();
   if (!keywordIndex.isReady()) {
@@ -58,17 +79,65 @@ async function purgeDocFromIndexes(docId: string): Promise<{ ok: boolean; reason
       console.warn(`Keyword index init during purge failed:`, initError);
     }
     if (!keywordIndex.isReady()) {
-      return { ok: false, reason: 'keyword index not ready' };
+      // #402 (CS-001): the VECTOR stage already completed - the report must
+      // say so, or the user is told the previous copy was kept while its
+      // vector entries are gone.
+      return { ok: false, reason: 'keyword index not ready', removedVector };
     }
   }
+  let removedKeyword = false;
   try {
     keywordIndex.removeByDocId(docId);
+    // #402 (CS-001): the LIVE removal has happened - the document's keyword
+    // entries are gone from the running index even if the save below fails.
+    removedKeyword = true;
     await keywordIndex.save();
   } catch (error) {
     console.error(`Failed to remove doc ${docId} from keyword index:`, error);
-    return { ok: false, reason: 'keyword index removal failed' };
+    // The live removal is reported even when the save failed: the report must
+    // not hide a removal that already happened.
+    return {
+      ok: false,
+      reason: 'keyword index removal failed',
+      removedVector,
+      removedKeyword,
+    };
   }
-  return { ok: true };
+  return { ok: true, removedVector, removedKeyword: true };
+}
+
+/**
+ * #402: purge the index footprint AND the persisted row of a document that a
+ * fresh upload is about to supersede.
+ *
+ * A re-add after a vector-index invalidation must REPLACE the surviving
+ * document, not sit beside it: the keyword index carries no version gate, so
+ * the old chunk text survives the bump and a plain re-upload would leave the
+ * old and the new chunk sets side by side (the exact harm the F5 duplicate
+ * check exists to prevent).
+ *
+ * Fails closed like handleDelete: when the index purge fails the row is KEPT
+ * and the caller reports the failure, because a half-removed document would
+ * leave orphan chunks under a row the user believes is gone.
+ */
+async function purgeSupersededDocument(docId: string): Promise<PurgeResult> {
+  const purge = await purgeDocFromIndexes(docId);
+  if (!purge.ok) {
+    return purge;
+  }
+  try {
+    await deleteDocumentFromStore(docId);
+  } catch (error) {
+    console.error(`Failed to delete superseded document ${docId}:`, error);
+    return {
+      ok: false,
+      reason: 'document store removal failed',
+      removedVector: purge.removedVector,
+      removedKeyword: purge.removedKeyword,
+      removedRow: false,
+    };
+  }
+  return { ...purge, removedRow: true };
 }
 
 /**
@@ -165,6 +234,82 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
   };
 }
 
+/**
+ * A polite role=status region that is mounted EMPTY and receives its content
+ * one commit later: a live region inserted together with its content is not
+ * reliably announced (PRR-151-041; the same pattern as App.tsx's
+ * LateFilledStatus).
+ */
+function LateFilledStatus({ children }: { children: ReactNode }) {
+  const [filled, setFilled] = useState(false);
+  useEffect(() => {
+    setFilled(true);
+  }, []);
+  return <div role="status">{filled ? children : null}</div>;
+}
+
+/**
+ * #402: the key under which an in-flight upload's name+size is reserved, so
+ * a concurrent drop of the same file is skipped instead of ingesting a
+ * second copy while the first replacement is still purging.
+ */
+function uploadReservationKey(fileName: string, fileSize: number): string {
+  return JSON.stringify([fileName, fileSize]);
+}
+
+interface UploadReservation {
+  fileName: string;
+  fileSize: number;
+  /** Accepted rows still waiting to land in state. */
+  pending: number;
+  /** The accepted rows' document ids. */
+  docIds: Set<string>;
+}
+
+/**
+ * #402: claim a name+size for an accepted upload. The reservation covers the
+ * window in which the accepted row is NOT in state yet (the purge), so a
+ * concurrent drop of the same file is skipped instead of ingesting a second
+ * copy.
+ */
+function reserveUpload(
+  reservations: Map<string, UploadReservation>,
+  entry: DocumentEntry
+): void {
+  const key = uploadReservationKey(entry.fileName, entry.fileSize);
+  const current = reservations.get(key);
+  if (current) {
+    current.pending += 1;
+    current.docIds.add(entry.id);
+    return;
+  }
+  reservations.set(key, {
+    fileName: entry.fileName,
+    fileSize: entry.fileSize,
+    pending: 1,
+    docIds: new Set([entry.id]),
+  });
+}
+
+/**
+ * #402: release the reservation of ONE accepted row (it landed in state, or
+ * it will never land). Idempotent: a row that is already released is a no-op.
+ */
+function releaseUploadDoc(
+  reservations: Map<string, UploadReservation>,
+  docId: string
+): void {
+  for (const [key, reservation] of reservations) {
+    if (!reservation.docIds.has(docId)) continue;
+    reservation.docIds.delete(docId);
+    reservation.pending -= 1;
+    if (reservation.pending <= 0) {
+      reservations.delete(key);
+    }
+    return;
+  }
+}
+
 export function DocumentsPage() {
   // U3b: surface user-facing failures (and delete success) as toasts.
   const { showToast } = useToast();
@@ -227,7 +372,10 @@ export function DocumentsPage() {
   const latestDocumentsRef = useRef<DocumentEntry[]>([]);
   // F3: in-flight processFile promises keyed by docId, so handleDelete can wait
   // for processing to settle before removing chunks (avoids orphan chunks).
-  const processingPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  // #402: the promise settles with whether the document became searchable, so
+  // a replacement can wait for the complete terminal cleanup of the row it
+  // supersedes before deleting it.
+  const processingPromisesRef = useRef<Map<string, Promise<boolean>>>(new Map());
   // U2: per-document AbortControllers keyed by docId. processFile arms one at
   // start and checks controller.signal between stages; the UI Cancel button
   // calls controller.abort() so the next check throws (caught -> terminal error).
@@ -244,6 +392,108 @@ export function DocumentsPage() {
   // tab deleted the underlying doc between the reload and the debounce
   // firing, re-putting would resurrect it on disk.
   const recoveredForeignIdsRef = useRef<Set<string>>(new Set());
+  // #402: ids whose document row was REMOVED from state by a replacement
+  // (the old copy was purged from the indexes and the store). The debounced
+  // save is an ADDITION-ONLY upsert, so a save firing before the removal has
+  // committed would re-create the deleted row. This tombstone is filled
+  // BEFORE the purge starts and filtered out of every save until the row is
+  // gone from state.
+  const supersededIdsRef = useRef<Set<string>>(new Set());
+  // #402: name+size pairs an in-flight replacement has claimed. The guard
+  // consults them like the rows accepted in the current batch, so a second
+  // drop of the same file during the multi-second purge is skipped instead of
+  // ingesting a second copy.
+  const reservedUploadsRef = useRef<Map<string, UploadReservation>>(new Map());
+  // #402 (UUI-001): the id of the replacement row that should receive focus
+  // when the replacement removed the row that had it, plus the announcement
+  // shown to assistive tech. The announcement carries a sequence number: two
+  // successive replacements can produce the SAME text, and a live region only
+  // announces a CHANGE - without the sequence, the second one would be
+  // silent.
+  const [focusAfterReplaceId, setFocusAfterReplaceId] = useState<string | null>(null);
+  const [replacementNotice, setReplacementNotice] = useState<{ seq: number; text: string } | null>(
+    null
+  );
+  const replacementNoticeSeqRef = useRef(0);
+  // #402: the name+size pairs an in-flight replacement has claimed, exposed to
+  // the duplicate guard exactly like the rows accepted in the current batch.
+  const reservedUploadEntries = useCallback((): DuplicateGuardEntry[] => {
+    const entries: DuplicateGuardEntry[] = [];
+    reservedUploadsRef.current.forEach((entry) => {
+      if (entry.pending > 0) {
+        entries.push({ fileName: entry.fileName, fileSize: entry.fileSize });
+      }
+    });
+    return entries;
+  }, []);
+
+  // #402: may a fresh upload REPLACE this matching document instead of being
+  // skipped as a duplicate?
+  //
+  // Two cases, and BOTH are decided by state that is durable across the
+  // invalidation — never by the document's chunk count:
+  //
+  //  1. The vectors were wiped. After a VECTOR_INDEX_VERSION bump the
+  //     document row survives with its original chunk count while the vector
+  //     store is discarded, so the row's chunk count is NOT a signal. The
+  //     vector index's own view is: it holds no mapping for the document id
+  //     (hasDocEntries), the same test the pack index-health pass uses to
+  //     detect a wiped store (pack-index-health.ts). The index must be READY
+  //     for that answer to mean anything, so an unready index treats every
+  //     row as a duplicate (skip, never replace) — the pre-#402 behaviour.
+  //
+  //  2. The upload FAILED. Its index footprint was purged at terminal state,
+  //     so the row holds no index data either — and the user-facing messages
+  //     tell the user to try again, which the duplicate check used to block.
+  //     A row whose status is 'error' is therefore replaceable.
+  //
+  // The guard's old `chunkCount === 0` bypass could not express either case:
+  // no browser-local writer sets chunkCount to 0, and the desktop path DOES
+  // produce zero-chunk rows (chunkCount comes from `result.chunks_added`,
+  // which is 0 for content the backend already holds), so reusing it would
+  // have let a same-session desktop re-drop through.
+  const isReplaceableDoc = useCallback((entry: DuplicateGuardEntry | DocumentEntry): boolean => {
+    // #402: a row this tab recovered as "interrupted" is ANOTHER TAB's live
+    // upload - that tab may still be indexing it. Superseding it would delete
+    // the other tab's vectors, its keyword chunks and its row, and that tab
+    // would write its own row back: two rows and two chunk sets for one file.
+    // It stays a duplicate, exactly as before this PR.
+    if (entry.id !== undefined && recoveredForeignIdsRef.current.has(entry.id)) {
+      return false;
+    }
+    // Only TERMINAL rows are candidates. An 'uploading'/'processing' row is
+    // still being indexed — it has no vector entries YET, but it is not a
+    // leftover shell, and superseding it would pull the ground out from
+    // under the in-flight ingest.
+    if (entry.status === 'error') {
+      // A failed upload holds no index data (its footprint was purged at
+      // terminal state) — the retry must supersede the dead row.
+      return true;
+    }
+    if (entry.status !== 'ready') {
+      return false;
+    }
+    const vectorIndex = getVectorIndex();
+    if (!vectorIndex.isReady()) {
+      // Cannot tell whether the vectors survived — keep the pre-#402
+      // behaviour and skip rather than destroy a healthy document.
+      return false;
+    }
+    if (!vectorIndex.isMappingAuthoritative()) {
+      // The index is ready, but its mapping did not load cleanly: an empty
+      // mapping here means the READ failed, not that the vectors were wiped
+      // (#402, ST-002). Replacing on that signal would destroy a healthy
+      // document, so fail closed and skip the upload.
+      return false;
+    }
+    const docId = entry.id;
+    if (docId === undefined) {
+      return false;
+    }
+    // The vector index holds no mapping for this document: its vectors were
+    // wiped by the invalidation, so the row is a leftover shell.
+    return !vectorIndex.hasDocEntries(docId);
+  }, []);
 
   // F9: surface the re-index requirement once. The flag is set by VectorIndex
   // on version mismatch; cleared here on dismiss so the user sees it once.
@@ -296,6 +546,14 @@ export function DocumentsPage() {
         // silently folded in here.
         const docs = await loadDocuments();
         if (cancelled) return;
+        // #402: the rows this tab renders as "interrupted" are another tab's
+        // LIVE uploads (it may still be indexing them) - they are tracked so
+        // the replacement path never supersedes one.
+        recoveredForeignIdsRef.current = new Set(
+          docs
+            .filter((doc) => doc.status === 'processing' || doc.status === 'uploading')
+            .map((doc) => doc.id)
+        );
         setDocuments(recoverInterrupted(docs));
       } catch (error) {
         console.error('Failed to load documents:', error);
@@ -430,6 +688,25 @@ export function DocumentsPage() {
   // flush always read CURRENT state (F4/F13).
   useEffect(() => {
     latestDocumentsRef.current = documents;
+    // #402: a reservation covers the window in which the accepted row is not
+    // in state yet (the purge). Once the row has LANDED in state it protects
+    // itself - an in-flight row is skipped by the status guard, a ready row as
+    // a healthy duplicate - so the reservation is released per upload.
+    if (reservedUploadsRef.current.size > 0) {
+      const landed = new Set(documents.map((doc) => doc.id));
+      for (const docId of Array.from(landed)) {
+        releaseUploadDoc(reservedUploadsRef.current, docId);
+      }
+    }
+    // #402: a superseded id has done its job once its row is gone from state
+    // (the save can no longer resurrect it). Prune it then, so the tombstone
+    // does not grow without bound.
+    if (supersededIdsRef.current.size > 0) {
+      const present = new Set(documents.map((doc) => doc.id));
+      supersededIdsRef.current.forEach((id) => {
+        if (!present.has(id)) supersededIdsRef.current.delete(id);
+      });
+    }
   }, [documents]);
 
   // PRR-017: land the fail-closed delete's focus hand-off on the retained
@@ -454,6 +731,42 @@ export function DocumentsPage() {
     setFocusAfterDeleteId(null);
   }, [focusAfterDeleteId, deletingId]);
 
+  // #402 (UUI-001): the replacement removed the row that had focus. Hand the
+  // focus to the REPLACEMENT row (the new copy of the same file) so the user
+  // is not dropped on <body>; retry until the row is mounted.
+  useEffect(() => {
+    const docId = focusAfterReplaceId;
+    if (docId === null) return;
+    // The request is honoured only while the focus is LOST. If the user has
+    // since focused something else, the request is stale: a pending request
+    // must never STEAL a user-directed focus (and the list is virtualized, so
+    // the replacement row may mount long after the removal).
+    const active = document.activeElement as HTMLElement | null;
+    const focusLost = active === null || active === document.body || !active.isConnected;
+    if (!focusLost) {
+      setFocusAfterReplaceId(null);
+      return;
+    }
+    const row = Array.from(document.querySelectorAll<HTMLElement>('[data-doc-id]')).find(
+      (el) => el.dataset.docId === docId
+    );
+    const target = row?.querySelector<HTMLElement>('[data-doc-action="delete"]');
+    if (!target) {
+      // The replacement row is not mounted (the list is virtualized and the
+      // replacement is at the top). Fall back to the list itself, the same
+      // hand-off the delete path uses, so the focus never lands on <body>.
+      const list = document.querySelector<HTMLElement>('.app-doc-list');
+      if (list) {
+        list.setAttribute('tabindex', '-1');
+        list.focus();
+        setFocusAfterReplaceId(null);
+      }
+      return;
+    }
+    target.focus();
+    setFocusAfterReplaceId(null);
+  }, [focusAfterReplaceId, documents]);
+
   // Save documents to IndexedDB when they change (debounced).
   // F13: the save callback reads latestDocumentsRef.current at FIRE TIME rather
   // than closing over the schedule-time `documents` snapshot, so a stale armed
@@ -467,8 +780,10 @@ export function DocumentsPage() {
 
     saveTimeoutRef.current = setTimeout(async () => {
       try {
+        // #402: superseded rows are filtered out — a save re-armed during a
+        // purge would otherwise re-create the row the purge just deleted.
         const toSave = latestDocumentsRef.current.filter(
-          (doc) => !recoveredForeignIdsRef.current.has(doc.id)
+          (doc) => !recoveredForeignIdsRef.current.has(doc.id) && !supersededIdsRef.current.has(doc.id)
         );
         await saveDocuments(toSave);
       } catch (error) {
@@ -495,7 +810,9 @@ export function DocumentsPage() {
         clearTimeout(saveTimeoutRef.current);
         saveTimeoutRef.current = null;
         void saveDocuments(
-          latestDocumentsRef.current.filter((doc) => !recoveredForeignIdsRef.current.has(doc.id))
+          latestDocumentsRef.current.filter(
+            (doc) => !recoveredForeignIdsRef.current.has(doc.id) && !supersededIdsRef.current.has(doc.id)
+          )
         ).catch((error) => {
           console.error('Failed to flush documents on unmount:', error);
         });
@@ -722,6 +1039,8 @@ export function DocumentsPage() {
           console.error('Failed to persist document row:', persistError)
         );
       }
+      // #402: the run reached a searchable document.
+      return true;
     } catch (error) {
       const errorMessage =
         error instanceof Error
@@ -756,9 +1075,19 @@ export function DocumentsPage() {
         console.error('[DocumentsPage] terminal purge failed:', purgeError);
       }
       // PC-13: persist the terminal error row through the production path.
-      const errorRow = latestDocumentsRef.current.find((doc) => doc.id === docId);
+      //
+      // #402: the row is NOT re-persisted when a replacement has superseded
+      // it (its tombstone says the row must not come back) - otherwise a
+      // retry's purge could delete the row and this late write could put it
+      // back, leaving the old and the replacement rows in the store.
+      const errorRow = supersededIdsRef.current.has(docId)
+        ? undefined
+        : latestDocumentsRef.current.find((doc) => doc.id === docId);
       if (errorRow) {
-        void upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
+        // Awaited (not fire-and-forget): the run's promise must cover this
+        // write, so a replacement that supersedes this row can wait for the
+        // complete terminal cleanup before it deletes the row.
+        await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
           (persistError: unknown) => console.error('Failed to persist document row:', persistError)
         );
       }
@@ -771,6 +1100,8 @@ export function DocumentsPage() {
       if (!wasCancelled) {
         showToast(`Failed to process "${file.name}": ${recordedMessage}`, 'error');
       }
+      // #402: the run ended in a terminal error, not in a searchable document.
+      return false;
     } finally {
       // U2: drop this run's AbortController unless a newer run replaced it.
       if (cancelControllersRef.current.get(docId) === controller) {
@@ -785,7 +1116,9 @@ export function DocumentsPage() {
     const p = run();
     processingPromisesRef.current.set(docId, p);
     try {
-      await p;
+      // #402: the caller learns whether the document became searchable, so a
+      // replacement can announce what ACTUALLY happened.
+      return await p;
     } finally {
       // Only delete our entry if it still points at this promise (a later call
       // for the same docId may have replaced it).
@@ -821,15 +1154,25 @@ export function DocumentsPage() {
           }
         }
         if (docFiles.length === 0) return;
-        // F5 parity: same fileName+fileSize dedupe as the browser-local branch.
+        // F5 parity: same fileName+fileSize dedupe as the browser-local branch,
+        // via the SAME shared guard so the two branches cannot drift apart.
+        // #402: replacement is deliberately DISABLED here — the desktop
+        // backend owns its corpus, the browser-local vector index never boots
+        // in Electron (App.tsx passes `skip: isElectron()`), and re-uploading
+        // the same bytes is a content-sha256 no-op in the ingest pipeline.
+        // So a desktop duplicate is always skipped, never superseded.
         const existing = latestDocumentsRef.current;
         const accepted: { file: File; entry: DocumentEntry }[] = [];
         const skipped: string[] = [];
         for (const file of docFiles) {
-          const isDuplicate =
-            existing.some((doc) => doc.fileName === file.name && doc.fileSize === file.size) ||
-            accepted.some((a) => a.entry.fileName === file.name && a.entry.fileSize === file.size);
-          if (isDuplicate) {
+          const outcome = classifyDuplicateUpload(
+            file.name,
+            file.size,
+            existing,
+            accepted.map((a) => a.entry),
+            () => false
+          );
+          if (outcome.kind !== 'accept') {
             skipped.push(file.name);
             continue;
           }
@@ -926,17 +1269,28 @@ export function DocumentsPage() {
       }
 
       const existing = latestDocumentsRef.current;
-      const accepted: { file: File; entry: DocumentEntry }[] = [];
+      const accepted: { file: File; entry: DocumentEntry; supersedes: DocumentEntry[] }[] = [];
       const skipped: string[] = [];
 
       for (const file of files) {
         // F5/PRR-010: dedup against both the existing documents AND any entries
         // already accepted in THIS batch, so two identical files dropped together
         // don't both create independent chunk sets.
-        const isDuplicate =
-          existing.some((doc) => doc.fileName === file.name && doc.fileSize === file.size) ||
-          accepted.some((a) => a.entry.fileName === file.name && a.entry.fileSize === file.size);
-        if (isDuplicate) {
+        // #402: the shared guard also decides whether a matching document may
+        // be REPLACED rather than skipped — see `isReplaceableDoc` for why the
+        // replacement test keys on the vector index rather than the document's
+        // chunk count.
+        // #402: the in-flight reservations of a CONCURRENT drop are treated
+        // like this batch's accepted entries, so a second drop of the same
+        // file during the purge is skipped instead of ingesting a second copy.
+        const outcome = classifyDuplicateUpload(
+          file.name,
+          file.size,
+          existing,
+          [...accepted.map((a) => a.entry), ...reservedUploadEntries()],
+          isReplaceableDoc
+        );
+        if (outcome.kind === 'skip') {
           skipped.push(file.name);
           continue;
         }
@@ -951,6 +1305,7 @@ export function DocumentsPage() {
             progress: 0,
             uploadedAt: Date.now(),
           },
+          supersedes: outcome.kind === 'replace' ? (outcome.superseded as DocumentEntry[]) : [],
         });
       }
 
@@ -966,26 +1321,173 @@ export function DocumentsPage() {
         return;
       }
 
-      // Add new entries to state
-      setDocuments((prev) => [...accepted.map((a) => a.entry), ...prev]);
-      // Ownership starts at accept time — before any controller exists.
-      for (const { entry } of accepted) {
-        ownedIdsRef.current.add(entry.id);
+      // #402: purge the superseded documents' index footprint AND their rows
+      // BEFORE any new chunk is written. The keyword index carries no version
+      // gate, so the old chunk text survives the invalidation — without this
+      // purge the corpus would end up holding the old and the new chunk sets
+      // side by side for the same file, which is the exact harm the F5
+      // duplicate check exists to prevent.
+      //
+      // Fails closed, like handleDelete: when a purge fails the old row is
+      // KEPT and the replacing upload is SKIPPED, because ingesting it
+      // alongside the surviving chunk set would double the corpus.
+      //
+      // #402: EVERY accepted name+size is RESERVED synchronously, BEFORE the
+      // first purge await. Until the accepted rows land in state they are
+      // invisible to a concurrent drop, so a second drop of the same file
+      // would be accepted and ingested as a second copy. The reservation is
+      // released per upload as soon as its row lands in state (see the
+      // latest-documents effect) and, as a safety net, in the finally below.
+      for (const item of accepted) {
+        reserveUpload(reservedUploadsRef.current, item.entry);
       }
-
-      // Process each accepted file
-      for (const { file, entry } of accepted) {
-        // U3 (#275): the loop iterates the LOCAL `accepted` array — deleting
-        // a row from state does not stop the loop, so a row deleted while
-        // queued behind an earlier file would still be indexed. Skip rows
-        // whose ownership was removed before their turn starts.
-        if (!ownedIdsRef.current.has(entry.id)) {
-          continue;
+      try {
+        const ingestable: typeof accepted = [];
+        const supersededIds = new Set<string>();
+        // #402 (CS-001): a replacement is only announced when its purge
+        // COMPLETED and the re-add was ingested. A partial purge removed some
+        // old copies but ingested nothing, so it is reported by the error
+        // message alone - never as a replacement.
+        const replacedFiles: { entryId: string; fileName: string; removed: number }[] = [];
+        for (const item of accepted) {
+          let purgeOk = true;
+          let purged = 0;
+          for (const supersededDoc of item.supersedes) {
+            // #402: wait for the superseded document's OWN terminal cleanup to
+            // finish before its row is deleted. A failed upload persists its
+            // error row at terminal state; without this wait that late write
+            // could land AFTER the delete and put the old row back, leaving
+            // the old and the replacement rows in the store.
+            const inFlight = processingPromisesRef.current.get(supersededDoc.id);
+            if (inFlight) {
+              await inFlight;
+            }
+            // #402: the tombstone is filled BEFORE the purge, so a save
+            // re-armed during the purge cannot re-create the row this purge
+            // removes (saveDocuments is an addition-only upsert).
+            supersededIdsRef.current.add(supersededDoc.id);
+            const purge = await purgeSupersededDocument(supersededDoc.id);
+            if (!purge.ok) {
+              purgeOk = false;
+              // The row stays in state, so it must stay savable: drop the
+              // tombstone for it again.
+              supersededIdsRef.current.delete(supersededDoc.id);
+              // #402: the message says "please try again", so this upload's
+              // reservation is released NOW - the user must not be told to
+              // retry while the rest of the batch still holds its name+size.
+              releaseUploadDoc(reservedUploadsRef.current, item.entry.id);
+              // #402 (CS-001): report what ACTUALLY happened. A purge can
+              // fail after an earlier stage already removed part of the
+              // copy's searchable footprint, so "the previous copy was kept"
+              // would be false - the removed stages are named.
+              const total = item.supersedes.length;
+              const removedStages: string[] = [];
+              if (purge.removedVector) removedStages.push('vector');
+              if (purge.removedKeyword) removedStages.push('keyword');
+              const copiesNote =
+                purged === 0
+                  ? 'No old copy was fully removed'
+                  : `Removed ${purged} of ${total} old copies`;
+              const stagesNote =
+                removedStages.length > 0
+                  ? `, and the failed copy's ${removedStages.join(' and ')} entries were removed from the search index`
+                  : '';
+              showToast(
+                `Could not replace "${item.file.name}": ${purge.reason ?? 'the search index could not be updated'}. ${copiesNote}${stagesNote}; its row was kept — please try again.`,
+                'error'
+              );
+              break;
+            }
+            purged += 1;
+            supersededIds.add(supersededDoc.id);
+          }
+          if (purgeOk) {
+            ingestable.push(item);
+            if (item.supersedes.length > 0) {
+              replacedFiles.push({
+                entryId: item.entry.id,
+                fileName: item.file.name,
+                removed: purged,
+              });
+            }
+          }
         }
-        await processFile(file, entry.id);
+
+        // #402 (UUI-001): if the row that had focus is one of the superseded
+        // rows, the focus would be dropped on <body> when it unmounts. Hand
+        // it to the replacement row instead.
+        const focusedRow = document.activeElement?.closest('[data-doc-id]');
+        const focusedDocId = focusedRow?.getAttribute('data-doc-id') ?? null;
+        const focusTarget =
+          focusedDocId !== null && supersededIds.has(focusedDocId)
+            ? ingestable.find((item) => item.supersedes.some((doc) => doc.id === focusedDocId))?.entry.id
+            : undefined;
+
+        // Cancel the armed debounced save HERE, just before the removal is
+        // committed: a save armed earlier and firing during the purge would
+        // carry the pre-purge snapshot — the tombstone above already keeps
+        // that save from resurrecting the superseded row.
+        if (accepted.some((item) => item.supersedes.length > 0) && saveTimeoutRef.current) {
+          clearTimeout(saveTimeoutRef.current);
+          saveTimeoutRef.current = null;
+        }
+
+        // Add new entries to state, dropping the rows they supersede so the
+        // list shows ONE row per file (the re-added one). This runs even when
+        // every purge failed, so the documents change re-arms the debounced
+        // save that was cancelled above.
+        setDocuments((prev) => [
+          ...ingestable.map((a) => a.entry),
+          ...prev.filter((doc) => !supersededIds.has(doc.id)),
+        ]);
+        // Ownership starts at accept time — before any controller exists.
+        for (const { entry } of ingestable) {
+          ownedIdsRef.current.add(entry.id);
+        }
+        if (focusTarget !== undefined) {
+          setFocusAfterReplaceId(focusTarget);
+        }
+
+        // Process each accepted file
+        const announcements: string[] = [];
+        for (const { file, entry } of ingestable) {
+          // U3 (#275): the loop iterates the LOCAL `accepted` array — deleting
+          // a row from state does not stop the loop, so a row deleted while
+          // queued behind an earlier file would still be indexed. Skip rows
+          // whose ownership was removed before their turn starts.
+          if (!ownedIdsRef.current.has(entry.id)) {
+            continue;
+          }
+          const indexed = await processFile(file, entry.id);
+          // #402 (CS-001/UUI-001): announce ONLY what actually happened - the
+          // replacement completed AND the re-added file became searchable. A
+          // partial purge, or a re-add that failed to index, is reported by
+          // its own message and is never announced as a replacement. The
+          // replacement is tied to the ACCEPTED ENTRY, not to the file name:
+          // a batch may hold two files with the same name and different
+          // sizes, and only one of them may have replaced a row.
+          const replaced = replacedFiles.find((r) => r.entryId === entry.id);
+          if (indexed && replaced) {
+            announcements.push(
+              `Replaced ${replaced.removed} previous cop${replaced.removed === 1 ? 'y' : 'ies'} of "${replaced.fileName}" with the re-added file.`
+            );
+          }
+        }
+        if (announcements.length > 0) {
+          // #402 (UUI-001): a distinct event per announcement — two
+          // replacements with the same text must both be announced.
+          setReplacementNotice({
+            seq: (replacementNoticeSeqRef.current += 1),
+            text: announcements.join(' '),
+          });
+        }
+      } finally {
+        for (const item of accepted) {
+          releaseUploadDoc(reservedUploadsRef.current, item.entry.id);
+        }
       }
     },
-    [processFile, electronMode, desktopSession, packClient, showToast]
+    [processFile, electronMode, desktopSession, packClient, showToast, reservedUploadEntries]
   );
 
   // Phase-6 review L5: a training pack that appears DURING a drop (a mixed
@@ -1039,6 +1541,14 @@ export function DocumentsPage() {
     const t = setTimeout(() => setDuplicateNotice(null), 4000);
     return () => clearTimeout(t);
   }, [duplicateNotice]);
+
+  // #402 (UUI-001): the replacement notice is transient too. The timer is
+  // keyed by the SEQUENCE, so a second replacement re-arms it.
+  useEffect(() => {
+    if (!replacementNotice) return;
+    const t = setTimeout(() => setReplacementNotice(null), 6000);
+    return () => clearTimeout(t);
+  }, [replacementNotice]);
 
   // F6 (issue #67 review): a hidden-then-reshown confirm button must never
   // stay armed — reset when there is nothing left to clear.
@@ -1103,6 +1613,12 @@ export function DocumentsPage() {
 
       // Remove from IndexedDB (announces the change to other tabs).
       await deleteDocumentFromStore(docId);
+
+      // #402: tombstone the id before the row leaves state, so a save that
+      // fires between here and the removal commits cannot re-create it
+      // (saveDocuments is an addition-only upsert — the same hazard the
+      // replacement path has, on the same save).
+      supersededIdsRef.current.add(docId);
 
       // F13: cancel any armed debounced save so it cannot fire with a stale
       // snapshot that still includes this document.
@@ -1274,6 +1790,22 @@ export function DocumentsPage() {
         {duplicateNotice && (
           <Banner tone="info" className="app-docs__fixed">
             {duplicateNotice}
+          </Banner>
+        )}
+
+        {/* #402 (UUI-001): the replacement announcement — a role="status" live
+            region, so assistive tech hears that the old copy was replaced. The
+            KEY is the sequence: two successive replacements can carry the
+            same text, and a live region only announces a CHANGE — remounting
+            the banner makes each announcement its own event. */}
+        {replacementNotice && (
+          <Banner
+            key={replacementNotice.seq}
+            tone="info"
+            live={false}
+            className="app-docs__fixed"
+          >
+            <LateFilledStatus>{replacementNotice.text}</LateFilledStatus>
           </Banner>
         )}
 

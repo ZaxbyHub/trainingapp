@@ -44,6 +44,14 @@ const mockVectorIndex = {
   addBatch: vi.fn(async (_entries: Array<{ docId: string; chunkIndex: number; vector: number[] }>) => {}),
   save: vi.fn(async () => {}),
   removeByDocId: vi.fn(async (_docId: string) => {}),
+  // #402: the duplicate-upload guard asks the vector index whether it still
+  // holds entries for a document — the signal that its vectors were wiped by
+  // a content-version bump. The documents seeded in this file are all healthy,
+  // so every doc id resolves as present: they stay duplicates and are skipped.
+  hasDocEntries: vi.fn((_docId: string) => true),
+  // #402 (ST-002): the mapping is loaded cleanly here, so "no vector entries"
+  // may be read as "the vectors were wiped".
+  isMappingAuthoritative: vi.fn(() => true),
 };
 
 // Mock the keyword index
