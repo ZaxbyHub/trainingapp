@@ -1269,7 +1269,11 @@ export class VectorIndex {
       //    would make a healthy document look vector-less).
       const liveVectors = this.index !== null && this.index.liveCount() > 0;
       if (liveVectors) {
-        this.loadOutcome = 'loaded';
+        // The live vectors do NOT prove the live mapping is complete: a
+        // failed mapping read leaves the previous snapshot live with an
+        // incomplete mapping. The prior authority state is preserved - an
+        // unknown mapping is never promoted because vectors exist.
+        this.loadOutcome = this.isMappingAuthoritative() ? 'loaded' : 'failed';
         return false;
       }
       if (this.pendingOps.size > 0) {

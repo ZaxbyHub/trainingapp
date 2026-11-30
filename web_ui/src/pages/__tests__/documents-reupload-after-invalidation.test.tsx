@@ -992,20 +992,24 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
   // OWN terminal cleanup. The failed upload persists its error row at
   // terminal state; if that write lands AFTER the retry deleted the row, the
   // old and the replacement rows both survive in the store.
-  test('the retry waits for the failed upload’s terminal cleanup', async () => {
-    // The failed upload's OWN terminal purge is slow (the FIRST removal call)
-    // and its terminal WRITE is slow too, so a retry that starts while that
-    // cleanup is pending would otherwise delete the row and then have the
-    // late write put it back.
-    let removalCalls = 0;
+  test('the retry waits for the failed upload\u2019s terminal cleanup', async () => {
+    // CONTROLLED race: the failed upload's terminal purge and its terminal
+    // write are HELD on deferred promises that this test resolves, so the
+    // interleaving is exact rather than a wall-clock window.
+    let releaseRemoval: (() => void) | undefined;
+    let releaseUpsert: (() => void) | undefined;
     mockVectorIndex.removeByDocId.mockImplementation(async () => {
-      removalCalls += 1;
-      if (removalCalls === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 800));
+      if (releaseRemoval === undefined) {
+        // The FIRST removal is the failed upload's terminal purge: hold it.
+        await new Promise<void>((resolve) => {
+          releaseRemoval = resolve;
+        });
       }
     });
     mockUpsertDocument.mockImplementationOnce(async (doc: { id: string }) => {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      await new Promise<void>((resolve) => {
+        releaseUpsert = resolve;
+      });
       eventLog.push(`upsert:${doc.id}`);
     });
     // The first upload fails (the embedding rejects); the retry succeeds.
@@ -1021,52 +1025,70 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     );
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
-    // The failing upload. Its terminal cleanup starts (the removal is called)
-    // while its row is already visible as an error row.
-    await act(async () => {
-      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
-      Object.defineProperty(input, 'files', {
-        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
-        writable: false,
-        configurable: true,
+    const dispatch = async () => {
+      await act(async () => {
+        const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+        Object.defineProperty(input, 'files', {
+          value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
+          writable: false,
+          configurable: true,
+        });
+        input.dispatchEvent(new Event('change', { bubbles: true }));
       });
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    };
+
+    // The failing upload. Its terminal purge starts and is HELD.
+    await dispatch();
     await waitFor(() => {
       expect(mockVectorIndex.removeByDocId).toHaveBeenCalled();
     });
+    expect(releaseRemoval, 'the terminal purge is held').toBeDefined();
 
-    // The retry, WHILE the failed upload's terminal cleanup is still pending
-    // (the user can see the error row and re-drop the file immediately).
+    // The retry, while the failed upload's terminal cleanup is pending.
+    await dispatch();
     await act(async () => {
-      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
-      Object.defineProperty(input, 'files', {
-        value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
-        writable: false,
-        configurable: true,
-      });
-      input.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
+    expect(
+      eventLog.some((entry) => entry.startsWith('delete:')),
+      'the retry did not delete the row while the terminal cleanup was pending'
+    ).toBe(false);
 
-    // The error row's terminal write must land BEFORE its deletion: a write
-    // after the delete would put the old row back.
+    // Let the terminal purge finish: the failed upload reaches its terminal
+    // write, which is HELD too.
+    await act(async () => {
+      releaseRemoval?.();
+    });
+    await waitFor(() => {
+      expect(releaseUpsert, 'the terminal write is held').toBeDefined();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(
+      eventLog.some((entry) => entry.startsWith('delete:')),
+      'the retry still waits while the terminal write is pending'
+    ).toBe(false);
+
+    // Let the terminal write finish: the failed upload's run settles and the
+    // retry may proceed.
+    await act(async () => {
+      releaseUpsert?.();
+    });
     await waitFor(
       () => {
         expect(eventLog.some((entry) => entry.startsWith('delete:'))).toBe(true);
       },
-      { timeout: 15000 }
+      { timeout: 10000 }
     );
+
+    // The error row's terminal write landed BEFORE its deletion: a write
+    // after the delete would put the old row back.
     const deletedId = eventLog.find((entry) => entry.startsWith('delete:'))!.replace('delete:', '');
     const upsertIndex = eventLog.indexOf(`upsert:${deletedId}`);
     const deleteIndex = eventLog.indexOf(`delete:${deletedId}`);
     expect(upsertIndex, 'the failed row was persisted at terminal state').toBeGreaterThanOrEqual(0);
     expect(deleteIndex).toBeGreaterThan(upsertIndex);
-
-    // Let the replacement's own processing settle so no work of THIS test
-    // bleeds into the next one.
-    await waitFor(() => {
-      expect(eventLog.filter((entry) => entry.startsWith('upsert:')).length).toBeGreaterThanOrEqual(2);
-    });
 
     unmount();
   });
@@ -1116,6 +1138,60 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     });
     // ...and NO replacement was announced, because nothing was re-added.
     expect(container.textContent ?? '').not.toMatch(/Replaced \d+ previous cop/);
+
+    unmount();
+  });
+
+  // The closeout reviewer's finding: a live region only announces a CHANGE,
+  // so two successive replacements carrying the SAME text would leave the
+  // second one silent. Each announcement must be its own event.
+  test('re-announces a second replacement with identical text', async () => {
+    mockLoadDocuments.mockResolvedValueOnce([
+      {
+        id: 'survivor-1',
+        fileName: 'dup.txt',
+        fileSize: 100,
+        fileType: '.txt',
+        status: 'ready',
+        progress: 100,
+        uploadedAt: 1000,
+        chunkCount: 12,
+      },
+    ]);
+    docIdsWithVectors.clear();
+
+    const { DocumentsPage } = await import('../DocumentsPage');
+    const { container, unmount } = render(
+      <ToastProvider>
+        <DocumentsPage />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
+
+    // The first replacement.
+    await dropFile(container, 'dup.txt', 100);
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Replaced 1 previous copy/);
+    });
+    const firstNotice = container.querySelector('[role="status"]');
+
+    // The second replacement of the same file produces the SAME text.
+    await dropFile(container, 'dup.txt', 100);
+    // Wait for the SECOND replacement to land (the first notice is still on
+    // screen, so the text alone cannot tell the two apart).
+    await waitFor(
+      () => {
+        expect(eventLog.filter((entry) => entry.startsWith('delete:')).length).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 15000 }
+    );
+    await waitFor(() => {
+      expect(container.textContent ?? '').toMatch(/Replaced 1 previous copy/);
+    });
+    const secondNotice = container.querySelector('[role="status"]');
+
+    // The announcement is a NEW event, not the same element left in place.
+    expect(secondNotice).not.toBe(firstNotice);
 
     unmount();
   });

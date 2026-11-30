@@ -236,6 +236,41 @@ describe('vector index mapping authority (#402)', () => {
     expect(instance.isMappingAuthoritative()).toBe(false);
 
     // A local vector lands, and the stored version turns out to be
+    // incompatible. The live index holds vectors - which must NOT promote
+    // the incomplete mapping to authoritative.
+    await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
+    mockEdgeVecInstance.liveCount.mockReturnValue(2);
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION - 1,
+      idMappingData: [],
+    });
+    await instance.load();
+
+    expect(
+      instance.isMappingAuthoritative(),
+      'an incomplete mapping is never promoted to authoritative'
+    ).toBe(false);
+    expect(instance.getLoadOutcome()).toBe('failed');
+    mockEdgeVecInstance.liveCount.mockReturnValue(0);
+  });
+
+  it('does NOT promote an incomplete mapping when the live index is empty', async () => {
+    // The other branch of the version-mismatch handling: the live index holds
+    // no vectors, a local operation is pending, and the stored version is
+    // incompatible. The pending operation's metadata lives in the live
+    // mapping, so the mapping is preserved - but it is INCOMPLETE (the
+    // mapping read failed), so it must not claim authority.
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
+      version: VECTOR_INDEX_VERSION,
+      idMappingData: [{ id: 1, docId: 'doc-1', chunkIndex: 0 }],
+      failMappingRead: true,
+    });
+
+    const instance = VectorIndex.getInstance();
+    await instance.initialize();
+    expect(instance.getLoadOutcome()).toBe('failed');
+
+    // A local vector lands, and the stored version turns out to be
     // incompatible.
     await instance.addVector(new Array(768).fill(0) as unknown as Float32Array, 'doc-local', 0);
     (globalThis as { indexedDB?: unknown }).indexedDB = makeIdb({
@@ -249,6 +284,8 @@ describe('vector index mapping authority (#402)', () => {
       'an incomplete mapping is never promoted to authoritative'
     ).toBe(false);
     expect(instance.getLoadOutcome()).toBe('failed');
+    // The pending operation's metadata survived.
+    expect(instance.hasDocEntries('doc-local')).toBe(true);
   });
 
   it('keeps the live mapping and its index in sync when a refresh finds an incompatible stored version', async () => {

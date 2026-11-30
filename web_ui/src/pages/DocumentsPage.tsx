@@ -2,7 +2,7 @@
  * Documents page with drag-and-drop upload, document list, and IndexedDB persistence.
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { DropZone } from '../components/DropZone';
 import { DocumentList } from '../components/DocumentList';
 import { useToast } from '../components/ToastProvider';
@@ -197,6 +197,20 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
 }
 
 /**
+ * A polite role=status region that is mounted EMPTY and receives its content
+ * one commit later: a live region inserted together with its content is not
+ * reliably announced (PRR-151-041; the same pattern as App.tsx's
+ * LateFilledStatus).
+ */
+function LateFilledStatus({ children }: { children: ReactNode }) {
+  const [filled, setFilled] = useState(false);
+  useEffect(() => {
+    setFilled(true);
+  }, []);
+  return <div role="status">{filled ? children : null}</div>;
+}
+
+/**
  * #402: the key under which an in-flight upload's name+size is reserved, so
  * a concurrent drop of the same file is skipped instead of ingesting a
  * second copy while the first replacement is still purging.
@@ -354,9 +368,15 @@ export function DocumentsPage() {
   const reservedUploadsRef = useRef<Map<string, UploadReservation>>(new Map());
   // #402 (UUI-001): the id of the replacement row that should receive focus
   // when the replacement removed the row that had it, plus the announcement
-  // shown to assistive tech.
+  // shown to assistive tech. The announcement carries a sequence number: two
+  // successive replacements can produce the SAME text, and a live region only
+  // announces a CHANGE - without the sequence, the second one would be
+  // silent.
   const [focusAfterReplaceId, setFocusAfterReplaceId] = useState<string | null>(null);
-  const [replacementNotice, setReplacementNotice] = useState<string | null>(null);
+  const [replacementNotice, setReplacementNotice] = useState<{ seq: number; text: string } | null>(
+    null
+  );
+  const replacementNoticeSeqRef = useRef(0);
   // #402: the name+size pairs an in-flight replacement has claimed, exposed to
   // the duplicate guard exactly like the rows accepted in the current batch.
   const reservedUploadEntries = useCallback((): DuplicateGuardEntry[] => {
@@ -1386,7 +1406,12 @@ export function DocumentsPage() {
           }
         }
         if (announcements.length > 0) {
-          setReplacementNotice(announcements.join(' '));
+          // #402 (UUI-001): a distinct event per announcement — two
+          // replacements with the same text must both be announced.
+          setReplacementNotice({
+            seq: (replacementNoticeSeqRef.current += 1),
+            text: announcements.join(' '),
+          });
         }
       } finally {
         for (const item of accepted) {
@@ -1449,7 +1474,8 @@ export function DocumentsPage() {
     return () => clearTimeout(t);
   }, [duplicateNotice]);
 
-  // #402 (UUI-001): the replacement notice is transient too.
+  // #402 (UUI-001): the replacement notice is transient too. The timer is
+  // keyed by the SEQUENCE, so a second replacement re-arms it.
   useEffect(() => {
     if (!replacementNotice) return;
     const t = setTimeout(() => setReplacementNotice(null), 6000);
@@ -1700,10 +1726,18 @@ export function DocumentsPage() {
         )}
 
         {/* #402 (UUI-001): the replacement announcement — a role="status" live
-            region, so assistive tech hears that the old copy was replaced. */}
+            region, so assistive tech hears that the old copy was replaced. The
+            KEY is the sequence: two successive replacements can carry the
+            same text, and a live region only announces a CHANGE — remounting
+            the banner makes each announcement its own event. */}
         {replacementNotice && (
-          <Banner tone="info" className="app-docs__fixed">
-            {replacementNotice}
+          <Banner
+            key={replacementNotice.seq}
+            tone="info"
+            live={false}
+            className="app-docs__fixed"
+          >
+            <LateFilledStatus>{replacementNotice.text}</LateFilledStatus>
           </Banner>
         )}
 
