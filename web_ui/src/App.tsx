@@ -30,6 +30,7 @@ import { TrainingPage } from './pages/TrainingPage';
 import type { PinnedSlide } from './components/PinnedSlideContext';
 import { resolveSlideDoc, type ResolvedSlideDoc } from './lib/training/slide-doc-resolver';
 import { useServiceInitialization } from './hooks/useServiceInitialization';
+import { getUserDocReembedState, retryUserDocReembed, subscribeUserDocReembed } from './lib/search/user-doc-reembed';
 import { useConversations } from './hooks/useConversations';
 import { useInactivityAutoClear } from './hooks/useInactivityAutoClear';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
@@ -240,6 +241,9 @@ export function resetAppStartGuardForTests(): void {
 
 function AppContent() {
   const [currentPage, setCurrentPage] = useState('chat');
+  const [userDocRepair, setUserDocRepair] = useState(() => getUserDocReembedState());
+  const [dismissedRepairFailure, setDismissedRepairFailure] = useState<string | null>(null);
+  useEffect(() => subscribeUserDocReembed(setUserDocRepair), []);
   // settings-wiring-honesty (AC10): the Settings section a navigation asked
   // for (null = top of the page), e.g. the model-blocked overlay's external
   // model action.
@@ -593,6 +597,26 @@ function AppContent() {
           is a content change inside an existing live region, not an inserted-with-content one. */}
       <div role="status">
         {showBrowserNotice && browserNotice('app-notice')}
+        {userDocRepair.status === 'running' && userDocRepair.work && (
+          <Banner tone="info" live={false} className="app-notice">
+            Restoring search for {userDocRepair.work.docId}: {userDocRepair.work.done}/{userDocRepair.work.total} chunks.
+          </Banner>
+        )}
+        {userDocRepair.status === 'failed' && userDocRepair.error !== dismissedRepairFailure && (
+          <Banner
+            tone="danger"
+            live={false}
+            className="app-notice"
+            action={
+              <>
+                <Button size="sm" onClick={() => void retryUserDocReembed()}>Retry</Button>
+                <IconButton icon="x" size="sm" aria-label="Dismiss document search repair failure" onClick={() => setDismissedRepairFailure(userDocRepair.error)} />
+              </>
+            }
+          >
+            User document search repair failed: {userDocRepair.error}
+          </Banner>
+        )}
         {initError && initError !== dismissedInitError && (
           <Banner
             tone="warning"

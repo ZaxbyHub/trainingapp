@@ -170,8 +170,8 @@ function awaitLookup(
 
 /**
  * Resolve and validate the target address for `hostname` (no brackets).
- * Returns the address to connect to; throws a refusal with zero bytes sent,
- * a 'timeout' ExternalProviderError when DNS exceeds the bound, or
+ * Returns every validated address to connect to; throws a refusal with zero
+ * bytes sent, a 'timeout' ExternalProviderError when DNS exceeds the bound, or
  * RequestCancelledError when cancelled during the lookup.
  */
 export async function resolveTarget(
@@ -180,14 +180,14 @@ export async function resolveTarget(
   ctx: FailureContext,
   airgap: boolean,
   opts: ResolveOptions = {},
-): Promise<{ address: string; family: 4 | 6 }> {
+): Promise<{ addresses: Array<{ address: string; family: 4 | 6 }> }> {
   const literalFamily = net.isIP(hostname);
   if (literalFamily !== 0) {
     const cls = classifyAddress(hostname);
     if (cls === null || !cls.ok) {
       throw refusedError(ctx, cls === null ? `${hostname} is not a usable address` : `${cls.reason} (${cls.rule})`);
     }
-    return { address: hostname, family: literalFamily === 6 ? 6 : 4 };
+    return { addresses: [{ address: hostname, family: literalFamily === 6 ? 6 : 4 }] };
   }
   const nameKind = hostKind(hostname);
   if (nameKind === null) throw refusedError(ctx, `${hostname} is not an allowed host name`);
@@ -227,8 +227,11 @@ export async function resolveTarget(
       throw refusedError(ctx, `${hostname} resolves to the public address ${address}, which this air-gapped build does not allow (airgap-public)`);
     }
   }
-  const firstAddress = String(answers[0]?.address ?? '');
-  return { address: firstAddress, family: net.isIP(firstAddress) === 6 ? 6 : 4 };
+  const addresses = answers.map((answer) => {
+    const address = String(answer?.address ?? '');
+    return { address, family: net.isIP(address) === 6 ? 6 as const : 4 as const };
+  });
+  return { addresses };
 }
 
 export interface GuardedRequestInit {
@@ -294,19 +297,20 @@ export async function guardedRequest(init: GuardedRequestInit): Promise<GuardedR
  * (autoSelectFamily, an address list), `(host, options, cb)` and `(host, cb)`
  * (one address + family).
  */
-export function pinnedLookupFor(target: { address: string; family: 4 | 6 }): net.LookupFunction {
+export function pinnedLookupFor(target: { addresses: Array<{ address: string; family: 4 | 6 }> }): net.LookupFunction {
   return ((_host: string, options: unknown, callback: (...args: unknown[]) => void): void => {
     const cb = typeof options === 'function' ? (options as (...args: unknown[]) => void) : callback;
     const all = typeof options === 'object' && options !== null && (options as { all?: boolean }).all === true;
-    if (all) cb(null, [{ address: target.address, family: target.family }]);
-    else cb(null, target.address, target.family);
+    const first = target.addresses[0] as { address: string; family: 4 | 6 };
+    if (all) cb(null, target.addresses);
+    else cb(null, first.address, first.family);
   }) as unknown as net.LookupFunction;
 }
 
 function send(
   url: URL,
   hostname: string,
-  target: { address: string; family: 4 | 6 },
+  target: { addresses: Array<{ address: string; family: 4 | 6 }> },
   init: GuardedRequestInit,
 ): Promise<GuardedResponse> {
   const firstByteMs = init.firstByteTimeoutMs ?? FIRST_BYTE_TIMEOUT_MS;
@@ -368,7 +372,7 @@ function send(
 
     const headers: Record<string, string> = { ...init.headers, host: url.host };
     if (init.body !== undefined) headers['content-length'] = String(Buffer.byteLength(init.body));
-    const options: https.RequestOptions = {
+    const options: https.RequestOptions & { autoSelectFamily: true } = {
       protocol: url.protocol,
       hostname,
       port: url.port !== '' ? Number(url.port) : isHttps ? 443 : 80,
@@ -376,6 +380,7 @@ function send(
       method: init.method,
       headers,
       lookup: pinnedLookup,
+      autoSelectFamily: true,
       agent: false,
     };
     if (isHttps) {

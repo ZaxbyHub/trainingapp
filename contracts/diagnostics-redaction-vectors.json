@@ -344,6 +344,168 @@
         "desktop": "raw",
         "renderer": "raw"
       }
+    },
+    {
+      "name": "mixed-ascii-and-homoglyph-secret",
+      "input": "auth bearer sk-test-AbCdAbCdAbCdAbCdAbCd passwоrd=synthetic-value-one",
+      "persisted": "auth [redacted] password=[redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-homoglyph-json-key",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd \"passwоrd\": \"synthetic-value-two\"",
+      "persisted": "[redacted] \"password\": \"[redacted]\"",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-homoglyph-bearer",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd bearеr sk-test-ZyXwVuTsZyXwVuTs",
+      "persisted": "[redacted] [redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-email",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd op01@exоmple.com",
+      "persisted": "[redacted] [redacted-email]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-home-path",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd /hоme/op01/private.txt",
+      "persisted": "[redacted] <user-dir>/private.txt",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-homoglyph-first-letter-key",
+      "input": "bearer abc123tok паssword=hunter2",
+      "persisted": "[redacted] password=[redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-hex-run",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd dеadbeefdeadbeef",
+      "persisted": "[redacted] [redacted-hex]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-namespace-key",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd {\"externаl.password\":\"synthetic-value-seven\"}",
+      "persisted": "[redacted] {\"external.password\":\"[redacted]\"}",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-json-object-key",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd {\"passwоrd\": \"synthetic-value-eight\"}",
+      "persisted": "[redacted] {\"password\": \"[redacted]\"}",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-jwt-payload",
+      "input": "bearer abc123tok eyJhbGciOiJIUzI1Nі9.e30.sig",
+      "persisted": "[redacted] [redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "mixed-ascii-and-confusable-provider-suffix",
+      "input": "bearer abc123tok sk-abcdefghа",
+      "persisted": "[redacted] [redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "shipped-json-with-prefix-is-redacted",
+      "input": "x\"password\":\"value\"",
+      "persisted": "x\"password\":\"[redacted]\"",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "shipped-lookalike-only-line",
+      "input": "bearеr abc123tok аааааааааааааааа",
+      "persisted": "[redacted] [redacted-hex]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "shipped-bare-key-span-preserves-prefix",
+      "input": "пpassword=value",
+      "persisted": "пpassword=[redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "ascii-secret-with-cyrillic-prose",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd аааааааааааааааа",
+      "persisted": "[redacted] аааааааааааааааа",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "confusable-key-with-unicode-prefix",
+      "input": "пbearer sk-test-AbCdAbCdAbCdAbCdAbCd passwоrd=synthetic-value-nine",
+      "persisted": "п[redacted] password=[redacted]",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
+      "name": "uppercase-jwt-prefix-stays-clean",
+      "input": "EYJhbGciOiJIUzI1NiJ9.e30.sig",
+      "persisted": "EYJhbGciOiJIUzI1NiJ9.e30.sig",
+      "console": {
+        "desktop": "raw",
+        "renderer": "raw"
+      }
+    },
+    {
+      "name": "uppercase-provider-prefix-stays-clean",
+      "input": "SK-abcdefgh",
+      "persisted": "SK-abcdefgh",
+      "console": {
+        "desktop": "raw",
+        "renderer": "raw"
+      }
     }
   ]
 }

@@ -16,6 +16,7 @@ import { getEmbeddingService } from '../lib/embeddings/embedding-service';
 import { ensureEmbeddingServiceReady } from '../hooks/useServiceInitialization';
 import { getVectorIndex } from '../lib/search/vector-index';
 import { getKeywordIndex } from '../lib/search/keyword-index';
+import { getUserDocReembedState, retryUserDocReembed, subscribeUserDocReembed, type UserDocReembedState } from '../lib/search/user-doc-reembed';
 import { isElectron, useDesktopSession } from '../lib/desktop-session';
 import { PacksPanel } from '../components/PacksPanel';
 import { usePackClient } from '../lib/packs/pack-client';
@@ -325,7 +326,9 @@ export function DocumentsPage() {
   // window are skipped so they cannot re-add documents after the clear lands.
   const clearInFlightRef = useRef(false);
   const [documents, setDocuments] = useState<DocumentEntry[]>([]);
+  const [repairState, setRepairState] = useState<UserDocReembedState>(() => getUserDocReembedState());
   const [isLoading, setIsLoading] = useState(true);
+  useEffect(() => subscribeUserDocReembed(setRepairState), []);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // PRR-017: docId of a fail-closed delete whose retained row should receive
   // focus. Carried as STATE (not a ref off deletingId) because act/React
@@ -1783,6 +1786,21 @@ export function DocumentsPage() {
             action={<IconButton icon="x" size="sm" aria-label="Dismiss notice" onClick={dismissReindexNotice} />}
           >
             The search index was upgraded. Re-add your documents to rebuild the index and restore full retrieval quality.
+          </Banner>
+        )}
+
+        {repairState.status === 'running' && repairState.work && (
+          <Banner tone="info" className="app-docs__fixed">
+            Restoring search for {repairState.work.docId}: {repairState.work.done}/{repairState.work.total} chunks ({repairState.progress}%).
+          </Banner>
+        )}
+        {repairState.status === 'failed' && repairState.error && (
+          <Banner
+            tone="danger"
+            className="app-docs__fixed"
+            action={<Button size="sm" onClick={() => void retryUserDocReembed()}>Retry</Button>}
+          >
+            User document search repair failed: {repairState.error}
           </Banner>
         )}
 

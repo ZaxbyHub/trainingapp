@@ -115,7 +115,7 @@ export interface BackendServerOptions {
   onSettingsSectionEntry?: (section: { patch: Record<string, unknown> }) => void;
 }
 
-// The 16 contract operations (contracts/api.openapi.yaml). Unknown paths get
+// The 20 contract operations (contracts/api.openapi.yaml). Unknown paths get
 // 404, known paths with a wrong method get 405 — the route TABLE is the
 // conformance surface. (/telemetry/memory arrives with B8, issue #66: it is
 // token-guarded like every route — it reveals process memory — and degrades
@@ -556,6 +556,7 @@ export async function runAskStream(
     'content-type': 'text/event-stream',
     'cache-control': 'no-cache',
     'connection': 'keep-alive',
+    'cross-origin-resource-policy': 'cross-origin',
     ...(cors?.origin && originAllowed(cors.origin, cors.allowedOrigins)
       ? { 'access-control-allow-origin': cors.origin, 'vary': 'Origin' }
       : {}),
@@ -1067,6 +1068,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               sendJson(res, 200, engine.responseSettings(), cors);
               return;
             });
+            return;
           }
           case 'POST /settings/inference/gpu-test': {
             // issue #155: no body is read and nothing is persisted here; the

@@ -39,7 +39,7 @@ const CORPUS_GENERATOR = path.join(REPO_ROOT, 'contracts', 'tests', 'gen-diagnos
 // vector must fail here, not silently shrink the gate's coverage.
 // 33: + token-budget-record-numeric + budget-parity-record-numeric (#364 E10
 // naming-mutant guardrail; regenerate with the pinned generator).
-const CORPUS_VECTOR_COUNT = 33;
+const CORPUS_VECTOR_COUNT = 51;
 
 interface Vector {
   name: string;

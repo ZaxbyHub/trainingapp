@@ -1,0 +1,327 @@
+/**
+ * #409 C6: boot-window authority, cleanup and transition contracts.
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
+
+const h = vi.hoisted(() => ({
+  subscribers: [] as Array<() => void>,
+  loadQueue: [] as Array<Promise<unknown>>,
+  loadCalls: 0,
+  failWasmInit: false,
+  failSnapshotLoad: false,
+  insertedBeforeFailure: false,
+  mapping: [] as Array<{ id: number; docId: string; chunkIndex: number }>,
+  setMappingRead: undefined as undefined | (() => void),
+  reset() {
+    this.subscribers = [];
+    this.loadQueue = [];
+    this.loadCalls = 0;
+    this.failWasmInit = false;
+    this.failSnapshotLoad = false;
+    this.insertedBeforeFailure = false;
+    this.mapping = [];
+    this.setMappingRead = undefined;
+  },
+}));
+
+vi.mock('../storage/cross-tab-channel', () => ({
+  createStoreChannel: () => ({
+    postChange: vi.fn(),
+    onRemoteChange: (callback: () => void) => {
+      h.subscribers.push(callback);
+      return () => { h.subscribers = h.subscribers.filter((entry) => entry !== callback); };
+    },
+  }),
+}));
+
+const edgeInstances: Array<{ free: ReturnType<typeof vi.fn>; liveCount: ReturnType<typeof vi.fn>; softDelete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; insertBatchWithProgress: ReturnType<typeof vi.fn>; nextId: number; insertedIds: number[] }> = [];
+vi.mock('edgevec', () => {
+  const init = vi.fn(async () => {
+    if (h.failWasmInit) throw new Error('wasm boot failed');
+  });
+  const load = vi.fn(async () => {
+    h.loadCalls += 1;
+    if (h.failSnapshotLoad) {
+      throw new Error('corrupt snapshot');
+    }
+    return h.loadQueue.shift() ?? null;
+  });
+  const EdgeVec = vi.fn(function () {
+    const instance = {
+      free: vi.fn(),
+      nextId: 0,
+      deletedIds: new Set<number>(),
+      liveCount: vi.fn(function (this: { nextId: number; deletedIds: Set<number> }) { return this.nextId - this.deletedIds.size; }),
+      softDelete: vi.fn(function (this: { deletedIds: Set<number> }, id: number) { this.deletedIds.add(id); return true; }),
+      canInsert: vi.fn(() => true),
+      insert: vi.fn(function (this: { nextId: number; insertedIds: number[] }) {
+        const id = this.nextId++;
+        this.insertedIds.push(id);
+        if (h.insertedBeforeFailure && id === 1) throw new Error('batch fault after mutation');
+        return id;
+      }),
+      insertBatchWithProgress: vi.fn((vectors: Float32Array[]) => {
+        const start = instance.insertedIds.length;
+        const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(start + i + 1)));
+        instance.insertedIds.push(...Array.from(ids, Number));
+        if (h.insertedBeforeFailure) throw new Error('batch fault after mutation');
+        return { inserted: vectors.length, ids, free: vi.fn() };
+      }),
+      insertedIds: [] as number[],
+      save: vi.fn(async () => undefined),
+    };
+    edgeInstances.push(instance);
+    return instance;
+  }) as unknown as { new (config: unknown): (typeof edgeInstances)[number]; load: typeof load };
+  EdgeVec.load = load;
+  const EdgeVecConfig = vi.fn(function (this: Record<string, unknown>) { this.free = vi.fn(); });
+  return { default: init, EdgeVec, EdgeVecConfig, load, __esModule: true };
+});
+
+function installIdb(version = VECTOR_INDEX_VERSION, mappingRead?: Promise<void>): void {
+  const fake = {
+    open: vi.fn(() => {
+      const request: Record<string, unknown> = {
+        result: {
+          objectStoreNames: { contains: () => true },
+          close: vi.fn(),
+          transaction: () => {
+            const tx: Record<string, unknown> = {};
+            tx.objectStore = () => ({
+              get: (key: string) => {
+                const result: Record<string, unknown> = {
+                  result: key === 'version'
+                    ? { version }
+                    : { data: h.mapping },
+                };
+                const deliver = () => (result.onsuccess as (() => void) | null)?.();
+                if (key === 'idMapping' && mappingRead) mappingRead.then(deliver);
+                else queueMicrotask(deliver);
+                return result;
+              },
+              put: vi.fn(() => queueMicrotask(() => (tx.oncomplete as (() => void) | null)?.())),
+            });
+            return tx;
+          },
+        },
+      };
+      queueMicrotask(() => (request.onsuccess as (() => void) | null)?.());
+      return request;
+    }),
+  };
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: fake });
+}
+
+beforeEach(() => {
+  h.reset();
+  edgeInstances.length = 0;
+  vi.clearAllMocks();
+  installIdb();
+});
+afterEach(() => {
+  VectorIndex.getInstance().dispose();
+  delete (globalThis as { indexedDB?: unknown }).indexedDB;
+});
+
+function defer<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('#409 C6: vector index boot authority', () => {
+  test('loaded, fresh-empty, version-discarded and failed loads preserve their authority meaning', async () => {
+    const fresh = VectorIndex.getInstance();
+    h.loadQueue = [Promise.resolve(null)];
+    await fresh.initialize();
+    expect(fresh.getLoadOutcome()).toBe('fresh-empty');
+    fresh.dispose();
+
+    installIdb(VECTOR_INDEX_VERSION - 1);
+    const discarded = VectorIndex.getInstance();
+    await discarded.initialize();
+    expect(discarded.getLoadOutcome()).toBe('version-discarded');
+    discarded.dispose();
+
+    installIdb();
+    h.mapping = [{ id: 81, docId: 'loaded-doc', chunkIndex: 0 }];
+    h.loadQueue = [Promise.resolve({ free: vi.fn(), liveCount: () => 1 })];
+    const loaded = VectorIndex.getInstance();
+    await loaded.initialize();
+    expect(loaded.getLoadOutcome()).toBe('loaded');
+    expect(loaded.hasDocEntries('loaded-doc')).toBe(true);
+    loaded.dispose();
+  });
+
+  test('a hard snapshot failure leaves boot unready and retryable', async () => {
+    const index = VectorIndex.getInstance();
+    const edgevec = await import('edgevec');
+    (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load.mockRejectedValueOnce(new Error('corrupt snapshot'));
+    await expect(index.initialize()).rejects.toThrow('boot snapshot load failed');
+    expect(index.isReady()).toBe(false);
+    expect(index.getLoadOutcome()).toBe('failed');
+    expect(h.subscribers).toHaveLength(0);
+    h.failSnapshotLoad = false;
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    expect(index.isReady()).toBe(true);
+  });
+
+  test('a boot-time generation change remains ready but non-authoritative until reconciliation', async () => {
+    const boot = defer<null>();
+    const reconciliation = defer<{ free: ReturnType<typeof vi.fn>; liveCount: () => number }>();
+    installIdb(VECTOR_INDEX_VERSION);
+    h.loadQueue = [boot.promise, reconciliation.promise];
+    h.mapping = [{ id: 81, docId: 'foreign-doc', chunkIndex: 0 }];
+    const index = VectorIndex.getInstance();
+    const init = index.initialize();
+    await vi.waitFor(() => expect(h.loadCalls).toBe(1));
+    await vi.waitFor(() => expect(h.subscribers).toHaveLength(1));
+    h.subscribers[0]();
+    h.subscribers[0]();
+    expect(h.loadCalls).toBe(1);
+    expect(index.isMappingAuthoritative()).toBe(false);
+    boot.resolve(null);
+    await init;
+    expect(index.isReady()).toBe(true);
+    expect(index.isMappingAuthoritative()).toBe(false);
+    await vi.waitFor(() => expect(h.loadCalls).toBe(2));
+    reconciliation.resolve({ free: vi.fn(), liveCount: () => 1 });
+    await vi.waitFor(() => expect(index.isMappingAuthoritative()).toBe(true));
+    expect(index.hasDocEntries('foreign-doc')).toBe(true);
+  });
+
+  test('disposal during the mapping await prevents readiness and frees the loaded instance', async () => {
+    const mappingRead = defer<void>();
+    installIdb(VECTOR_INDEX_VERSION, mappingRead.promise);
+    const loaded = { free: vi.fn(), liveCount: () => 1 };
+    h.loadQueue = [Promise.resolve(loaded)];
+    const index = VectorIndex.getInstance();
+    const init = index.initialize();
+    await vi.waitFor(() => expect(h.loadCalls).toBe(1));
+    await Promise.resolve();
+    index.dispose();
+    mappingRead.resolve();
+    await init;
+    expect(index.isReady()).toBe(false);
+    expect(index.isMappingAuthoritative()).toBe(false);
+    expect(loaded.free).toHaveBeenCalledTimes(1);
+  });
+
+  test('a hard EdgeVec.load failure leaves the index unready and retryable', async () => {
+    const index = VectorIndex.getInstance();
+    const edgevec = await import('edgevec');
+    (edgevec as unknown as { load: ReturnType<typeof vi.fn> }).load.mockRejectedValueOnce(new Error('corrupt snapshot'));
+    await expect(index.initialize()).rejects.toThrow('boot snapshot load failed');
+    expect(index.isReady()).toBe(false);
+    expect(index.getLoadOutcome()).toBe('failed');
+    expect(h.subscribers).toHaveLength(0);
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    expect(index.isReady()).toBe(true);
+    expect(h.subscribers).toHaveLength(1);
+  });
+
+  test('boot failure can be retried with one remote subscription and initialize is idempotent', async () => {
+    h.loadQueue = [Promise.resolve(null)];
+    const index = VectorIndex.getInstance();
+    // Fail WASM initialization before a database load; retry should recreate it.
+    h.failWasmInit = true;
+    await expect(index.initialize()).rejects.toThrow('wasm boot failed');
+    expect(h.subscribers).toHaveLength(0);
+    h.failWasmInit = false;
+    installIdb(VECTOR_INDEX_VERSION);
+    await Promise.all([index.initialize(), index.initialize()]);
+    expect(h.subscribers).toHaveLength(1);
+  });
+
+  test('authority subscriptions replay and fire for every authoritative outcome and merge restoration', async () => {
+    const listener = vi.fn();
+    const index = VectorIndex.getInstance();
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    const unsubscribe = index.onMappingAuthority(listener);
+    expect(listener).toHaveBeenLastCalledWith(true);
+
+    listener.mockClear();
+    index.markMappingStale();
+    h.loadQueue = [Promise.resolve({ free: vi.fn(), liveCount: () => 1 })];
+    h.mapping = [{ id: 14, docId: 'loaded-doc', chunkIndex: 0 }];
+    await index.load();
+    expect(listener).toHaveBeenLastCalledWith(true);
+
+    listener.mockClear();
+    index.markMappingStale();
+    h.loadQueue = [Promise.resolve({ free: vi.fn(), liveCount: () => 0 })];
+    await index.load();
+    installIdb(VECTOR_INDEX_VERSION - 1);
+    await index.load();
+    expect(listener).toHaveBeenLastCalledWith(true);
+
+    // Centralization is a structural guard: no assignment outside the one transition method.
+    const source = await (await import('node:fs/promises')).readFile(new URL('./vector-index.ts', `file://${process.cwd().replace(/\\/g, '/')}/src/lib/search/vector-index.boot-authority.test.ts`), 'utf8');
+    const assignments = source.match(/this\.loadOutcome\s*=(?!=)/g) ?? [];
+    expect(assignments).toHaveLength(1);
+    expect(source).toContain('transitionMappingOutcome');
+    unsubscribe();
+  });
+
+  test('addBatch failure after partial native mutation removes only this batch and preserves existing entries', async () => {
+    const index = VectorIndex.getInstance();
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    await index.addVector(new Float32Array(768), 'concurrent-doc', 0);
+    const native = edgeInstances[0];
+    let mutating = false;
+    native.insert.mockImplementation(() => {
+      const id = native.nextId++;
+      native.insertedIds.push(id);
+      native.liveCount.mockReturnValue(native.liveCount() + 1);
+      if (mutating && id === 2) {
+        // Invoke a real unrelated wrapper while this batch's native insert is
+        // on the stack; that writer gets the next id before this call throws.
+        const concurrent = index.addVector(new Float32Array(768), 'concurrent-during-insert', 0);
+        expect(concurrent).toBeInstanceOf(Promise);
+        throw new Error('batch fault after mutation');
+      }
+      return id;
+    });
+    mutating = true;
+    const batch = index.addBatch([
+      { docId: 'repair-doc', chunkIndex: 0, vector: new Float32Array(768) },
+      { docId: 'repair-doc', chunkIndex: 1, vector: new Float32Array(768) },
+    ]);
+    // Let the native failure occur, then an unrelated concurrent vector is inserted.
+    const outcome = batch.catch((error) => error);
+    await Promise.resolve();
+    await index.addVector(new Float32Array(768), 'other-doc', 0);
+    const failure = await outcome;
+    await index.addVector(new Float32Array(768), 'concurrent-after-rollback', 0);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.message).toContain('batch fault after mutation');
+    expect(index.docEntryCount('concurrent-doc')).toBe(1);
+    expect(index.docEntryCount('repair-doc')).toBe(0);
+    expect(index.docEntryCount('concurrent-during-insert')).toBe(1);
+    expect(native.softDelete).toHaveBeenCalledWith(1);
+    expect(native.softDelete).toHaveBeenCalledWith(2);
+    expect(native.softDelete).not.toHaveBeenCalledWith(3);
+    expect(index.docEntryCount('other-doc')).toBe(1);
+    expect(index.docEntryCount('concurrent-after-rollback')).toBe(1);
+  });
+
+  test('addBatch returns inserted ids and removeEntriesByIds removes only those ids', async () => {
+    const index = VectorIndex.getInstance();
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    const inserted = await index.addBatch([
+      { docId: 'doc-a', chunkIndex: 0, vector: new Float32Array(768) },
+      { docId: 'doc-b', chunkIndex: 0, vector: new Float32Array(768) },
+    ]);
+    expect(inserted).toEqual(['0', '1']);
+    await index.removeEntriesByIds([inserted[0]]);
+    expect(index.docEntryCount('doc-a')).toBe(0);
+    expect(index.docEntryCount('doc-b')).toBe(1);
+  });
+});

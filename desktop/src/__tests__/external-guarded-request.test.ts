@@ -15,7 +15,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   guardedRequest,
   pinnedLookupFor,
@@ -92,6 +92,30 @@ describe('guarded outbound client', () => {
     expect(await res.text()).toBe('ok');
     expect(asked).toEqual(['gpu-box.lan']);
     expect(target.hits[0]?.headers.host).toBe(`gpu-box.lan:${target.port}`);
+  });
+
+  it('uses one HTTP request with all validated loopback answers available to family selection', async () => {
+    const target = await server((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    const requestSpy = vi.spyOn(http, 'request');
+    const response = await guardedRequest({
+      url: `http://localhost:${target.port}/v1/models`,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+      ctx: ctx(`http://localhost:${target.port}`),
+      airgap: false,
+      lookup: async () => [
+        { address: '::1', family: 6 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    });
+    expect(await response.text()).toBe('ok');
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(requestSpy.mock.calls[0]?.[0]).toMatchObject({ autoSelectFamily: true });
+    expect(target.hits).toHaveLength(1);
   });
 
   it('refuses a 3xx and never contacts the redirect target', async () => {
@@ -226,7 +250,32 @@ describe('guarded outbound client', () => {
   it('a public name may resolve to a public answer (the per-answer rule is not over-broad)', async () => {
     await expect(
       resolveTarget('api.example.com', async () => [{ address: '8.8.8.8', family: 4 }], ctx('https://api.example.com'), false),
-    ).resolves.toEqual({ address: '8.8.8.8', family: 4 });
+    ).resolves.toEqual({ addresses: [{ address: '8.8.8.8', family: 4 }] });
+  });
+
+  it('retains every validated DNS answer and derives each family from its address', async () => {
+    const addresses = await resolveTarget(
+      'api.example.com',
+      async () => [
+        { address: '8.8.8.8', family: 6 },
+        { address: '1.1.1.1', family: 6 },
+      ],
+      ctx('https://api.example.com'),
+      false,
+    );
+    expect(addresses).toEqual({
+      addresses: [
+        { address: '8.8.8.8', family: 4 },
+        { address: '1.1.1.1', family: 4 },
+      ],
+    });
+    let callbackArgs: unknown[] = [];
+    (pinnedLookupFor(addresses) as unknown as (...args: unknown[]) => void)(
+      'api.example.com',
+      { all: true },
+      (...args: unknown[]) => { callbackArgs = args; },
+    );
+    expect(callbackArgs).toEqual([null, addresses.addresses]);
   });
 
   // Review round 2 (R2-F2): local-use NAT64 outside the /96 layout and Teredo
@@ -253,12 +302,12 @@ describe('guarded outbound client', () => {
     });
   });
 
-  // Review round 1 (F5): the pinned lookup must hand back ONLY the validated
-  // address in every callback shape net/tls use; Node normally calls the
-  // {all:true} shape, so the single-address shapes are pinned directly here.
+  // The pinned lookup returns the whole validated set for autoSelectFamily and
+  // the first validated address for the single-address callback shapes.
   describe('pinned lookup (every callback shape)', () => {
     const target4 = { address: '10.1.2.3', family: 4 as const };
     const target6 = { address: 'fd12::7', family: 6 as const };
+    const targetSet = { addresses: [target6, target4] };
     const call = (fn: ReturnType<typeof pinnedLookupFor>, ...args: unknown[]): unknown[] => {
       let got: unknown[] = [];
       (fn as unknown as (...a: unknown[]) => void)(...args, (...cbArgs: unknown[]) => {
@@ -267,15 +316,17 @@ describe('guarded outbound client', () => {
       return got;
     };
     it('(host, {all:true}, cb) yields exactly the validated address list', () => {
-      expect(call(pinnedLookupFor(target4), 'gpu-box.lan', { all: true })).toEqual([null, [{ address: '10.1.2.3', family: 4 }]]);
+      expect(call(pinnedLookupFor({ addresses: [target4] }), 'gpu-box.lan', { all: true })).toEqual([null, [{ address: '10.1.2.3', family: 4 }]]);
+      expect(call(pinnedLookupFor(targetSet), 'gpu-box.lan', { all: true })).toEqual([null, targetSet.addresses]);
     });
     it('(host, {family}, cb) yields the validated address and family (single-address shape)', () => {
-      expect(call(pinnedLookupFor(target4), 'gpu-box.lan', { family: 0 })).toEqual([null, '10.1.2.3', 4]);
-      expect(call(pinnedLookupFor(target6), 'gpu-box.lan', { all: false })).toEqual([null, 'fd12::7', 6]);
+      expect(call(pinnedLookupFor({ addresses: [target4] }), 'gpu-box.lan', { family: 0 })).toEqual([null, '10.1.2.3', 4]);
+      expect(call(pinnedLookupFor({ addresses: [target6] }), 'gpu-box.lan', { all: false })).toEqual([null, 'fd12::7', 6]);
+      expect(call(pinnedLookupFor(targetSet), 'gpu-box.lan', { family: 0 })).toEqual([null, 'fd12::7', 6]);
     });
     it('(host, cb) yields the validated address and family (no options)', () => {
       let got: unknown[] = [];
-      (pinnedLookupFor(target6) as unknown as (h: string, cb: (...a: unknown[]) => void) => void)('gpu-box.lan', (...a) => {
+      (pinnedLookupFor({ addresses: [target6] }) as unknown as (h: string, cb: (...a: unknown[]) => void) => void)('gpu-box.lan', (...a) => {
         got = a;
       });
       expect(got).toEqual([null, 'fd12::7', 6]);
@@ -287,8 +338,7 @@ describe('guarded outbound client', () => {
       /loopback name/,
     );
     await expect(resolveTarget('localhost', async () => [{ address: '::1', family: 6 }], ctx('x'), false)).resolves.toEqual({
-      address: '::1',
-      family: 6,
+      addresses: [{ address: '::1', family: 6 }],
     });
   });
 
@@ -298,7 +348,7 @@ describe('guarded outbound client', () => {
       called += 1;
       return [];
     };
-    await expect(resolveTarget('127.0.0.1', lookup, ctx('x'), false)).resolves.toEqual({ address: '127.0.0.1', family: 4 });
+    await expect(resolveTarget('127.0.0.1', lookup, ctx('x'), false)).resolves.toEqual({ addresses: [{ address: '127.0.0.1', family: 4 }] });
     await expect(resolveTarget('169.254.169.254', lookup, ctx('x'), false)).rejects.toThrow(/metadata/);
     expect(called).toBe(0);
   });
@@ -546,7 +596,7 @@ describe('guarded outbound client', () => {
     it('resolveTarget keeps its 4-argument form (default bound) and still resolves', async () => {
       await expect(
         resolveTarget('gpu-box.lan', async () => [{ address: '10.0.0.5', family: 4 }], ctx('x'), false),
-      ).resolves.toEqual({ address: '10.0.0.5', family: 4 });
+      ).resolves.toEqual({ addresses: [{ address: '10.0.0.5', family: 4 }] });
     });
   });
 

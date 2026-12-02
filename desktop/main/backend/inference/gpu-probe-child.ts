@@ -133,7 +133,9 @@ async function runDeviceOnly(llama: Nlc.Llama): Promise<void> {
   let device: string | null = null;
   try {
     const names = await llama.getGpuDeviceNames();
-    device = Array.isArray(names) && names.length > 0 ? names.join(', ') : null;
+    device = Array.isArray(names) && names.length > 0
+      ? names.join(', ').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || null
+      : null;
   } catch {
     // A device name is a nicety; never let it fail the query.
     device = null;

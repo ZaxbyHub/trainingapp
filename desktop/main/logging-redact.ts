@@ -85,8 +85,6 @@ const DENYLIST_FIELD =
  * non-secret (`release.version`) stays clean because the union still has to
  * END in a sensitive morpheme.
  */
-const KV_SECRET_KEYS =
-  '(?:[A-Za-z0-9_-]+\\.){0,8}[A-Za-z0-9_-]*(?:secret|token|password|passwd|api_key|apikey|api-key|authorization|cookie|session_id|sessionid|session-id|credential)s?';
 
 /**
  * Zero-width/BOM characters stripped before classification (PRR-029's cheap
@@ -95,12 +93,9 @@ const KV_SECRET_KEYS =
 const ZERO_WIDTH_RE = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
 
 /**
- * PRR-029 (homoglyph half): the key union is ASCII-only, so `passwоrd=` with a
- * Cyrillic о classifies CLEAN and persists verbatim. A curated confusables map
- * (the Cyrillic/Greek letters that collide with the Latin ones in the key
- * union) is applied as a LEAK-AVOIDANCE OVERRIDE in redactLine: the folded
- * form is used ONLY when the un-folded line would otherwise pass as clean, so
- * an ordinary non-English log line keeps its original characters.
+ * Curated Cyrillic/Greek and small-cap lookalikes used by both expanded
+ * patterns and the shipped fallback in redactLine. Non-English prose is
+ * preserved unless a shipped secret pattern matches its folded form.
  */
 const CONFUSABLES: Record<string, string> = {
   'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'п': 'p', 'с': 'c',
@@ -122,45 +117,141 @@ function foldConfusables(line: string): string {
   return line.replace(CONFUSABLE_RE, (ch) => CONFUSABLES[ch] as string);
 }
 
-const BEARER_RE = /\bbearer\s+[^"'\s]+/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){1,2}/g;
-const SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
-const HEX_RUN_RE = /[0-9a-fA-F]{16,}/g;
-const USER_HOME_RE =
+const KV_SECRET_KEYS_SOURCE = String.raw`(?:[A-Za-z0-9_-]+\.){0,8}[A-Za-z0-9_-]*(?:secret|token|password|passwd|api_key|apikey|api-key|authorization|cookie|session_id|sessionid|session-id|credential)s?`;
+
+function confusablesFor(letter: string, insensitive = false): string[] {
+  const letterPattern = new RegExp(`^[${letter}]$`, insensitive ? 'i' : '');
+  return Object.entries(CONFUSABLES)
+    .filter(([, target]) => letterPattern.test(target))
+    .map(([ch]) => ch);
+}
+
+/** Expand bare ASCII letters, without changing existing character classes. */
+function expandBareLetters(source: string, insensitive = false): string {
+  let expanded = '';
+  let inClass = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i] as string;
+    if (ch.charCodeAt(0) === 92) {
+      expanded += ch;
+      if (i + 1 < source.length) expanded += source[++i] as string;
+    } else if (ch === '[') {
+      inClass = true;
+      expanded += ch;
+    } else if (ch === ']') {
+      inClass = false;
+      expanded += ch;
+    } else if (!inClass && /[A-Za-z]/.test(ch)) {
+      expanded += `[${ch}${confusablesFor(ch, insensitive).join('')}]`;
+    } else {
+      expanded += ch;
+    }
+  }
+  return expanded;
+}
+
+/** Add table lookalikes to a class used for a sensitive payload. */
+function expandCharacterClass(source: string): string {
+  const contents = source.slice(1, -1);
+  const matches = new RegExp(`^[${contents}]$`);
+  const lookalikes = Object.entries(CONFUSABLES)
+    .filter(([, target]) => matches.test(target))
+    .map(([ch]) => ch)
+    .join('');
+  const safe = contents.endsWith('-')
+    ? `${contents.slice(0, -1)}\\-`
+    : contents;
+  return `[${safe}${lookalikes}]`;
+}
+
+// Keep the shipped patterns intact: they decide whether to use the expanded
+// mixed-line pass, and reproduce the old folded fallback on lookalike-only lines.
+const KV_SECRET_KEYS_SHIPPED = KV_SECRET_KEYS_SOURCE;
+const KV_NAMESPACE_CLASS_EXPANDED = expandCharacterClass('[A-Za-z0-9_-]');
+const KV_SECRET_KEYS_EXPANDED = expandBareLetters(
+  KV_SECRET_KEYS_SOURCE.replace('[A-Za-z0-9_-]', KV_NAMESPACE_CLASS_EXPANDED),
+  true,
+);
+const SHIPPED_BEARER_RE = /\bbearer\s+[^"'\s]+/gi;
+const SHIPPED_JWT_RE = /\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){1,2}/g;
+const SHIPPED_SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
+const SHIPPED_HEX_RUN_RE = /[0-9a-fA-F]{16,}/g;
+const SHIPPED_USER_HOME_RE =
   /(?:[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/:*?"<>|\r\n]+|\/(?:home|Users)\/[^/\s:]+)/g;
-/**
- * Bounded email pattern (PRR-005): local part ≤64 and domain ≤255 (RFC 5321),
- * so a long non-matching run backtracks a bounded amount per start position
- * instead of quadratically.
- */
-const EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g;
-/** JSON shape `"key": "value"` (key quoted). */
-const KV_JSON_RE = new RegExp(
-  `("(?:${KV_SECRET_KEYS})"\\s*:\\s*)"(?:[^"\\\\\\n]|\\\\.)*"`,
+const SHIPPED_EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g;
+const SHIPPED_KV_JSON_RE = new RegExp(
+  `("(?:${KV_SECRET_KEYS_SHIPPED})"\\s*:\\s*)"(?:[^"\\\\\\n]|\\\\.)*"`,
   'gi',
 );
-/**
- * `key=value` / `key: value`. A QUOTED value redacts exactly the quoted span;
- * a BARE value is the rest of the line — a password phrase is the whole
- * remainder, not its first whitespace-delimited token (PRR-011).
- */
-const KV_BARE_RE = new RegExp(
-  `(\\b(?:${KV_SECRET_KEYS})\\b\\s*[:=]\\s*)("[^"\\n]*"|'[^'\\n]*'|[^\\r\\n]*)`,
+const SHIPPED_KV_BARE_RE = new RegExp(
+  `(\\b(?:${KV_SECRET_KEYS_SHIPPED})\\b\\s*[:=]\\s*)("[^"\\n]*"|'[^'\\n]*'|[^\\r\\n]*)`,
   'gi',
 );
 
-/** Apply every redaction class, in the fixed order above, to one string. */
-function applyClasses(line: string): string {
+const EXPANDED_BEARER_RE = new RegExp(
+  `(?<![A-Za-z0-9_])${expandBareLetters('bearer', true)}\\s+[^"'\\s]+`,
+  'gi',
+);
+const EXPANDED_PAYLOAD_CLASS = expandCharacterClass('[A-Za-z0-9_-]');
+const EXPANDED_JWT_RE = new RegExp(
+  `(?<![A-Za-z0-9_])${expandBareLetters('eyJ')}${EXPANDED_PAYLOAD_CLASS}+(?:\\.${EXPANDED_PAYLOAD_CLASS}+){1,2}`,
+  'g',
+);
+const EXPANDED_SK_KEY_RE = new RegExp(
+  `(?<![A-Za-z0-9_])${expandBareLetters('sk-')}${EXPANDED_PAYLOAD_CLASS}{8,}`,
+  'g',
+);
+const EXPANDED_HEX_CLASS = expandCharacterClass('[0-9a-fA-F]');
+const EXPANDED_HEX_RUN_RE = new RegExp(`${EXPANDED_HEX_CLASS}{16,}`, 'g');
+const EXPANDED_USER_HOME_RE = new RegExp(
+  expandBareLetters(SHIPPED_USER_HOME_RE.source),
+  'g',
+);
+const EXPANDED_EMAIL_RE = new RegExp(
+  `${expandCharacterClass('[A-Za-z0-9._%+-]')}{1,64}@${expandCharacterClass('[A-Za-z0-9.-]')}{1,255}\\.${expandCharacterClass('[A-Za-z]')}{2,}`,
+  'g',
+);
+const EXPANDED_KV_JSON_RE = new RegExp(
+  `("(${KV_SECRET_KEYS_EXPANDED})"\\s*:\\s*)"(?:[^"\\\\\\n]|\\\\.)*"`,
+  'gi',
+);
+const EXPANDED_KV_BARE_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(${KV_SECRET_KEYS_EXPANDED})(?![A-Za-z0-9_])(\\s*[:=]\\s*)("[^"\\n]*"|'[^'\\n]*'|[^\\r\\n]*)`,
+  'gi',
+);
+
+/** Apply the byte-compatible shipped expressions to one line. */
+function applyShipped(line: string): string {
   return line
-    .replace(BEARER_RE, '[redacted]')
-    .replace(JWT_RE, '[redacted]')
-    .replace(KV_JSON_RE, '$1"[redacted]"')
-    .replace(KV_BARE_RE, '$1[redacted]')
-    .replace(SK_KEY_RE, '[redacted]')
-    .replace(HEX_RUN_RE, '[redacted-hex]')
-    .replace(USER_HOME_RE, '<user-dir>')
-    .replace(EMAIL_RE, '[redacted-email]');
+    .replace(SHIPPED_BEARER_RE, '[redacted]')
+    .replace(SHIPPED_JWT_RE, '[redacted]')
+    .replace(SHIPPED_KV_JSON_RE, '$1"[redacted]"')
+    .replace(SHIPPED_KV_BARE_RE, '$1[redacted]')
+    .replace(SHIPPED_SK_KEY_RE, '[redacted]')
+    .replace(SHIPPED_HEX_RUN_RE, '[redacted-hex]')
+    .replace(SHIPPED_USER_HOME_RE, '<user-dir>')
+    .replace(SHIPPED_EMAIL_RE, '[redacted-email]');
 }
+
+/** Apply expanded identifying-token patterns for mixed ASCII/confusable lines. */
+function applyExpanded(line: string): string {
+  return line
+    .replace(EXPANDED_BEARER_RE, '[redacted]')
+    .replace(EXPANDED_JWT_RE, '[redacted]')
+    .replace(EXPANDED_KV_JSON_RE, (_match, prefix: string, key: string) =>
+      `${prefix.replace(key, foldConfusables(key))}"[redacted]"`,
+    )
+    .replace(EXPANDED_KV_BARE_RE, (_match, key: string, separator: string) =>
+      `${foldConfusables(key)}${separator}[redacted]`,
+    )
+    .replace(EXPANDED_SK_KEY_RE, '[redacted]')
+    .replace(EXPANDED_HEX_RUN_RE, (run) =>
+      /[0-9a-fA-F]/.test(run) ? '[redacted-hex]' : run,
+    )
+    .replace(EXPANDED_USER_HOME_RE, '<user-dir>')
+    .replace(EXPANDED_EMAIL_RE, '[redacted-email]');
+}
+
 
 /** Apply every redaction class, in the fixed order above. */
 export function redactLine(line: string): string {
@@ -169,14 +260,17 @@ export function redactLine(line: string): string {
   // persisted surface (LINE_BUDGET truncates to 2,000 first).
   const stripped = line.replace(ZERO_WIDTH_RE, '');
   const head = stripped.length > CLASSIFY_CAP ? stripped.slice(0, CLASSIFY_CAP) : stripped;
-  const direct = applyClasses(head);
-  // PRR-029 (homoglyph half): only when the direct pass redacts nothing do we
-  // fall back to the confusables-folded form, so a secret spelled with
-  // lookalike letters is still gated while an ordinary non-English line keeps
-  // its original characters.
-  const folded = foldConfusables(head);
-  const foldedRedacted = applyClasses(folded);
-  const redactedHead = direct !== head ? direct : foldedRedacted !== folded ? foldedRedacted : direct;
+  const shippedDirect = applyShipped(head);
+  // Mixed lines get the expanded classes only when the shipped ASCII pass
+  // found an ASCII secret. Otherwise retain the shipped direct/fold fallback
+  // byte-for-byte, including its treatment of lookalike-only text.
+  const redactedHead = shippedDirect !== head
+    ? applyExpanded(head)
+    : (() => {
+        const folded = foldConfusables(head);
+        const foldedRedacted = applyShipped(folded);
+        return foldedRedacted !== folded ? foldedRedacted : shippedDirect;
+      })();
   return head.length === stripped.length ? redactedHead : redactedHead + stripped.slice(CLASSIFY_CAP);
 }
 

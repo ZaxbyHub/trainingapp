@@ -1,0 +1,198 @@
+import type { DocumentEntry } from '../../types/document';
+import type { EmbeddingEntry } from '../../types/embedding';
+import { loadDocuments } from '../storage/document-store';
+import { getKeywordIndex } from './keyword-index';
+import { getVectorIndex } from './vector-index';
+
+export interface UserDocReembedDeps {
+  /** The embedding model's readiness gate, injected by the owner. */
+  ensureEmbeddingReady: () => Promise<boolean>;
+}
+export interface UserDocReembedProgress {
+  done: number;
+  total: number;
+  docId: string;
+}
+export interface UserDocReembedState {
+  status: 'idle' | 'running' | 'failed' | 'complete';
+  progress: number;
+  message: string | null;
+  error: string | null;
+  work: UserDocReembedProgress | null;
+}
+type Listener = (state: UserDocReembedState) => void;
+const state: UserDocReembedState = { status: 'idle', progress: 0, message: null, error: null, work: null };
+const listeners = new Set<Listener>();
+let deps: UserDocReembedDeps | null = null;
+let inFlight: Promise<void> | null = null;
+let rerunRequested = false;
+let authorityUnsub: (() => void) | null = null;
+let readyEventHandler: ((event: Event) => void) | null = null;
+let generation = 0;
+
+function publish(next: Partial<UserDocReembedState>): void {
+  Object.assign(state, next);
+  for (const listener of listeners) listener({ ...state });
+}
+
+function chunksForDocument(docId: string): ReturnType<ReturnType<typeof getKeywordIndex>['findChunks']> {
+  const keyword = getKeywordIndex();
+  let limit = 10;
+  for (;;) {
+    const page = keyword.findChunks((meta) => meta.docId === docId, limit);
+    if (page.length < limit) return page;
+    limit *= 2;
+  }
+}
+
+async function runPass(runGeneration: number): Promise<void> {
+  const vector = getVectorIndex();
+  const keyword = getKeywordIndex();
+  await Promise.all([vector.initialize(), keyword.initialize()]);
+  if (runGeneration !== generation || !vector.isReady() || !keyword.isReady() || !vector.isMappingAuthoritative()) return;
+
+  const allChunks = keyword.findChunks(() => true, keyword.size());
+  const docIds = [...new Set(allChunks.filter((chunk) => !chunk.packId && chunk.docId !== undefined).map((chunk) => chunk.docId))];
+  const storedDocs: DocumentEntry[] = await loadDocuments();
+  const storedIds = new Set(storedDocs.map((doc) => doc.id));
+  const candidates = docIds.flatMap((docId) => {
+    if (!storedIds.has(docId)) return [];
+    const chunks = chunksForDocument(docId).filter((chunk) => !chunk.packId);
+    return chunks.length > 0 && vector.docEntryCount(docId) !== chunks.length ? [{ docId, chunks }] : [];
+  });
+  if (candidates.length === 0) {
+    publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
+    return;
+  }
+  publish({ status: 'running', progress: 0, message: null, error: null, work: null });
+  if (deps === null || !(await deps.ensureEmbeddingReady())) {
+    throw new Error('Could not initialize the embedding search model. User document vectors were not restored.');
+  }
+  const embeddingService = (await import('../embeddings/embedding-service')).getEmbeddingService();
+  const candidateCount = candidates.length;
+  for (let candidateIndex = 0; candidateIndex < candidateCount; candidateIndex += 1) {
+    const { docId, chunks } = candidates[candidateIndex];
+    const work = { done: 0, total: chunks.length, docId };
+    publish({ status: 'running', progress: Math.round((candidateIndex / candidateCount) * 100), message: `Restoring search vectors for ${docId}`, error: null, work });
+    const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number, total: number) => {
+      const ratio = total > 0 ? done / total : 1;
+      const percentage = Math.round(((candidateIndex + ratio) / candidateCount) * 100);
+      publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done, total: chunks.length, docId } });
+    });
+    if (runGeneration !== generation) return;
+    // Re-check both the durable row and authority immediately before any write:
+    // a remote deletion or refresh during embedding must not resurrect stale data.
+    const latestDocs = await loadDocuments();
+    if (!latestDocs.some((doc) => doc.id === docId) || !vector.isMappingAuthoritative()) continue;
+    const entries: EmbeddingEntry[] = chunks.map((chunk, index) => ({
+      docId,
+      chunkIndex: chunk.chunkIndex,
+      vector: vectors[index],
+      text: chunk.text,
+      source: chunk.source,
+      page: chunk.page,
+    }));
+    let insertedIds: string[] = [];
+    try {
+      if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId)) continue;
+      // Remove only if some old vectors exist; a missing mapping is the repair case.
+      if (vector.docEntryCount(docId) > 0) {
+        await vector.removeByDocId(docId);
+        if (!vector.isMappingAuthoritative()) {
+          publish({ status: 'failed', progress: 0, message: null, error: 'Mapping authority changed during vector repair.', work: null });
+          return;
+        }
+      }
+      insertedIds = await vector.addBatch(entries);
+      const beforeSaveDocs = await loadDocuments();
+      if (!beforeSaveDocs.some((doc) => doc.id === docId) || !vector.isMappingAuthoritative()) {
+        if (insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
+        insertedIds = [];
+        continue;
+      }
+      if (vector.docEntryCount(docId) !== chunks.length) {
+        throw new Error(`Incomplete vector repair for ${docId}: expected ${chunks.length}, found ${vector.docEntryCount(docId)}`);
+      }
+      await vector.save();
+    } catch (error) {
+      if (insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
+      throw error;
+    }
+  }
+  publish({ status: 'complete', progress: candidateCount > 0 ? 100 : 0, message: null, error: null, work: null });
+}
+
+function requestPass(): Promise<void> {
+  if (inFlight !== null) {
+    rerunRequested = true;
+    return inFlight;
+  }
+  const runGeneration = generation;
+  const run = (async () => {
+    do {
+      rerunRequested = false;
+      try {
+        await runPass(runGeneration);
+      } catch (error) {
+        publish({
+          status: 'failed', progress: 0, message: null, work: null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+    } while (rerunRequested && runGeneration === generation);
+  })().finally(() => {
+    if (inFlight === run) inFlight = null;
+  });
+  inFlight = run;
+  return run;
+}
+
+export function registerUserDocReembedBoot(nextDeps: UserDocReembedDeps): void {
+  deps = nextDeps;
+  generation += 1;
+  authorityUnsub?.();
+  const vector = getVectorIndex();
+  authorityUnsub = vector.onMappingAuthority((authoritative) => {
+    if (authoritative) void requestPass();
+  });
+  if (typeof window !== 'undefined') {
+    if (readyEventHandler !== null) window.removeEventListener('embedding-service-ready', readyEventHandler);
+    readyEventHandler = (event: Event) => {
+      if ((event as CustomEvent<{ ready?: boolean }>).detail?.ready === true && state.status === 'failed') {
+        void requestPass();
+      }
+    };
+    window.addEventListener('embedding-service-ready', readyEventHandler);
+  }
+  void requestPass();
+}
+
+export function retryUserDocReembed(): Promise<void> {
+  if (state.status !== 'failed') return Promise.resolve();
+  return requestPass();
+}
+export function getUserDocReembedState(): UserDocReembedState { return { ...state }; }
+export function subscribeUserDocReembed(listener: Listener): () => void {
+  listeners.add(listener);
+  listener({ ...state });
+  return () => listeners.delete(listener);
+}
+
+/** Test/application lifecycle guard for module-scoped repair subscriptions. */
+export function isUserDocReembedBootRegistered(): boolean {
+  return deps !== null;
+}
+export function disposeUserDocReembedBoot(): void {
+  generation += 1;
+  authorityUnsub?.();
+  authorityUnsub = null;
+  if (typeof window !== 'undefined' && readyEventHandler !== null) {
+    window.removeEventListener('embedding-service-ready', readyEventHandler);
+  }
+  readyEventHandler = null;
+  deps = null;
+  rerunRequested = false;
+  inFlight = null;
+  publish({ status: 'idle', progress: 0, message: null, error: null, work: null });
+}

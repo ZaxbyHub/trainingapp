@@ -103,6 +103,10 @@ export class KeywordIndex {
   private refreshQueued = false;
   /** Unsubscribe for the remote-change refresh (PRR-004); nulled on dispose. */
   private channelUnsub: (() => void) | null = null;
+  private booting = false;
+  private remoteGeneration = 0;
+  private bootGeneration = 0;
+  private dirty = false;
 
   /**
    * Get the singleton instance, creating it if necessary.
@@ -184,6 +188,7 @@ export class KeywordIndex {
 
   /** Serialized remote refresh (PRR-004). */
   private scheduleRefresh(): void {
+    if (this.booting || this.disposed) return;
     if (this.refreshRunning) {
       this.refreshQueued = true;
       return;
@@ -201,31 +206,56 @@ export class KeywordIndex {
   }
 
   private async doInitialize(): Promise<void> {
+    let completed = false;
+    this.bootGeneration = this.remoteGeneration;
+    this.booting = true;
     try {
       this.index = this.createFlexIndex();
+      if (this.channelUnsub === null) {
+        this.channelUnsub = changeChannel.onRemoteChange(() => {
+          if (this.disposed) return;
+          this.remoteGeneration += 1;
+          if (this.booting) {
+            this.dirty = true;
+            return;
+          }
+          if (this.pendingOps.size > 0) return;
+          this.scheduleRefresh();
+        });
+      }
 
-      // Try to load persisted index from IndexedDB
       const loaded = await this.load();
+      if (this.disposed) return;
       if (loaded) {
         console.info(`[KeywordIndex] Loaded ${this.size()} entries from IndexedDB`);
       }
 
+      this.booting = false;
+      if (this.remoteGeneration !== this.bootGeneration && this.dirty && !this.disposed && this.pendingOps.size === 0) {
+        this.dirty = false;
+        await this.load();
+      }
+      if (this.disposed) return;
       this.ready = true;
-      // PRR-004: rebuild the live serving state on other tabs' saves — only
-      // when this tab has no unsaved local ops (a rebuild replaces the
-      // mapping their metadata lives in; the next save merges them anyway).
-      this.channelUnsub = changeChannel.onRemoteChange(() => {
-        if (this.disposed || this.pendingOps.size > 0) return;
-        this.scheduleRefresh();
-      });
+      completed = true;
     } catch (error) {
-      this.index = null;
-      this.ready = false;
-      this.initPromise = null;
+      if (!this.disposed) {
+        this.index = null;
+        this.ready = false;
+        this.initPromise = null;
+      }
       throw new Error(
         `Failed to initialize KeywordIndex: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error }
       );
+    } finally {
+      this.booting = false;
+      if (!completed) {
+        this.channelUnsub?.();
+        this.channelUnsub = null;
+        this.bootGeneration = 0;
+        this.dirty = false;
+      }
     }
   }
 

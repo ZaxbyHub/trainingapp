@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell, utilityProcess } from 'electron';
 import { createSafeStorageSecretStore } from './security/secret-store.js';
 import { registerPermissionHandlers } from './security/permissions.js';
-import { registerAppProtocol, registerAppSchemePrivileges } from './protocol.js';
+import { appRouteSegments, registerAppProtocol, registerAppSchemePrivileges } from './protocol.js';
 import { createAuditCallerAssertion, assertSenderNotOwnedElsewhere } from './audit-caller.js';
 import {
   createBackendHost,
@@ -147,14 +147,18 @@ function devStartUrl(): string | undefined {
  * file://, even loopback http in production — is denied.
  */
 function isAllowedNavigationTarget(url: string): boolean {
-  if (url.startsWith('app://')) return true;
-  const dev = devStartUrl();
-  if (dev === undefined) return false;
-  try {
-    return new URL(url).origin === new URL(dev).origin;
-  } catch {
-    return false;
+  if (!url.startsWith('app://')) {
+    const dev = devStartUrl();
+    if (dev === undefined) return false;
+    try {
+      return new URL(url).origin === new URL(dev).origin;
+    } catch {
+      return false;
+    }
   }
+  const segments = appRouteSegments(url);
+  if (segments === null || segments[0] === 'training') return false;
+  return true;
 }
 
 /** Directory of the compiled module (dist/main), valid under ESM. */
@@ -928,10 +932,10 @@ export function bootstrap(): void {
       } catch {
         return { ok: false as const, detail: 'url is not a valid URL' };
       }
-      if (parsed.protocol !== 'https:' || !allowedPrefixes.some((prefix) => url.startsWith(prefix))) {
+      if (parsed.protocol !== 'https:' || !allowedPrefixes.some((p) => parsed.href.startsWith(p))) {
         return { ok: false as const, detail: 'url is outside the allowlisted update hosts' };
       }
-      await shell.openExternal(url);
+      await shell.openExternal(parsed.href);
       return { ok: true as const };
     });
     // Boot-time check only when opted in (the state read is local; no network

@@ -408,8 +408,9 @@ describe('vector index mapping authority (#402)', () => {
     );
 
     const instance = VectorIndex.getInstance();
-    await instance.initialize();
+    await expect(instance.initialize()).rejects.toThrow('boot snapshot load failed');
 
+    expect(instance.isReady()).toBe(false);
     expect(
       instance.isMappingAuthoritative(),
       'a corrupt snapshot leaves the corpus unknown'

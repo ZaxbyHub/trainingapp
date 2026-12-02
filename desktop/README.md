@@ -54,8 +54,12 @@ whatever URL `ELECTRON_START_URL` points at. Production: `app://index.html`
 served from `<resourcesPath>/web_ui`. Note the packaged binary does not start a
 vite server — `--dev` on an installed app shows nothing; use `desktop:dev`.
 In dev mode the `app://` protocol handler is intentionally not registered (the
-vite server serves the renderer), so an `app://` navigation — allowed by the
-navigation policy — fails to load; that combination is production-only.
+vite server serves the renderer), so an otherwise-allowed `app://` navigation
+fails to load; that combination is production-only. In both modes the main
+frame refuses navigation into `app://training/`, the namespace used for pack
+HTML outside the app's control. The check uses decoded route segments, so
+percent-encoded spellings are refused too; course navigation inside its own
+frame is unaffected.
 
 ## Security posture (baseline, per issue #59)
 

@@ -5,17 +5,20 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
 import App from './App';
 
 const state = vi.hoisted(() => ({
+  userDocRepair: { status: 'idle' as string, progress: 0, message: null as string | null, error: null as string | null, work: null as null | { done: number; total: number; docId: string } },
   // false = service init still pending (the boot overlay is up); reset to true before each test.
   isInitialized: true,
   initError: null as string | null,
   // Overrides the boot step text the init hook reports (null = derived from isInitialized).
   currentStep: null as string | null,
-  persistenceError: null as string | null,
-  clearPersistenceError: vi.fn(),
+    persistenceError: null as string | null,
+    clearPersistenceError: vi.fn(),
+    currentRoute: 'chat' as 'chat' | 'documents',
+    repairSubscribers: [] as Array<(repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void>,
 }));
 
 vi.mock('./hooks/useConversations', () => ({
@@ -42,6 +45,11 @@ vi.mock('./hooks/useConversations', () => ({
     isInitialized: true,
     historyReady: true,
   }),
+}));
+vi.mock('./lib/search/user-doc-reembed', () => ({
+  getUserDocReembedState: () => state.userDocRepair,
+  subscribeUserDocReembed: (listener: (repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void) => { state.repairSubscribers.push(listener); listener(state.userDocRepair); return () => { state.repairSubscribers = state.repairSubscribers.filter((item) => item !== listener); }; },
+  retryUserDocReembed: vi.fn(async () => undefined),
 }));
 vi.mock('./hooks/useServiceInitialization', () => ({
   useServiceInitialization: () => ({
@@ -134,6 +142,12 @@ vi.mock('./lib/streaming', () => ({
 vi.mock('./pages/DocumentsPage', () => ({
   DocumentsPage: () => <div data-testid="documents-page-marker">Documents Page</div>,
 }));
+vi.mock('./layouts/AppLayout', () => ({
+  AppLayout: ({ children, currentPage, onNavigate }: { children: React.ReactNode; currentPage: string; onNavigate: (page: string) => void }) => {
+    state.currentRoute = currentPage as 'chat' | 'documents';
+    return <div><button onClick={() => onNavigate('documents')}>Documents</button><main>{children}</main></div>;
+  },
+}));
 vi.mock('./pages/SettingsPage', () => ({
   SettingsPage: () => <div data-testid="settings-page-marker">Settings Page</div>,
 }));
@@ -145,6 +159,8 @@ beforeEach(() => {
   state.currentStep = null;
   state.persistenceError = null;
   state.clearPersistenceError = vi.fn();
+  state.userDocRepair = { status: 'idle', progress: 0, message: null, error: null, work: null };
+  state.repairSubscribers = [];
 });
 afterEach(() => {
   cleanup();
@@ -208,6 +224,48 @@ describe('App notices (Lumen phase 7)', () => {
     expect(before).toContain(banner.parentElement);
   });
 
+  it('PC-52: reports deferred monotonic progress in the shell, then replaces it with failure', async () => {
+    render(<App />);
+    expect(state.currentRoute).toBe('chat');
+    let releaseWork!: () => void;
+    const work = new Promise<void>((resolve) => { releaseWork = resolve; });
+    const publish = (repair: typeof state.userDocRepair) => {
+      state.userDocRepair = repair;
+      state.repairSubscribers.forEach((listener) => listener(repair));
+    };
+    const progress = [
+      { status: 'running', progress: 0, message: 'Restoring search', error: null, work: { done: 0, total: 4, docId: 'doc-1' } },
+      { status: 'running', progress: 25, message: 'Restoring search', error: null, work: { done: 1, total: 4, docId: 'doc-1' } },
+      { status: 'running', progress: 50, message: 'Restoring search', error: null, work: { done: 2, total: 4, docId: 'doc-1' } },
+    ] as const;
+    for (const snapshot of progress) {
+      act(() => publish(snapshot));
+      expect(screen.getByText(new RegExp(`Restoring search for doc-1: ${snapshot.work.done}\\/4 chunks`))).toBeInTheDocument();
+    }
+    expect(progress.every((value, index) => index === 0 || value.progress >= progress[index - 1].progress)).toBe(true);
+    expect(state.currentRoute).toBe('chat');
+    act(() => releaseWork());
+    await work;
+    act(() => publish({ status: 'failed', progress: 0, message: null, error: 'embedding failed', work: null }));
+    expect(screen.queryByText(/Restoring search/)).toBeNull();
+    expect(screen.getByText(/User document search repair failed/)).toHaveTextContent('embedding failed');
+  });
+
+  it('PC-11: keeps repair failure visible in the shell while remaining on Chat and on Documents route', async () => {
+    state.userDocRepair = { status: 'failed', progress: 0, message: null, error: 'Could not initialize embedding service', work: null };
+    render(<App />);
+    const failure = screen.getByText(/User document search repair failed/);
+    expect(failure).toHaveTextContent('Could not initialize embedding service');
+    expect(failure.closest('.ui-banner')).toHaveClass('app-notice');
+    expect(failure.closest('[role="status"]')).toBeTruthy();
+    expect(state.currentRoute).toBe('chat');
+    const documents = await screen.findByRole('button', { name: 'Documents' });
+    fireEvent.click(documents);
+    await waitFor(() => expect(state.currentRoute).toBe('documents'));
+    expect(await screen.findByTestId('documents-page-marker')).toBeInTheDocument();
+    expect(screen.getByText(/User document search repair failed/)).toBeInTheDocument();
+  });
+
   it('renders neither notice when there is no error', () => {
     render(<App />);
     expect(screen.queryByText(/Search is degraded/)).toBeNull();
@@ -269,6 +327,7 @@ describe('App unsupported-browser notice', () => {
   });
 
   it('Electron: no notice even when the UA would classify as unsupported', async () => {
+    state.currentRoute = 'chat';
     setUa(UA.safari);
     vi.stubGlobal(
       'fetch',
@@ -282,7 +341,7 @@ describe('App unsupported-browser notice', () => {
     };
     render(<App />);
     // The boot gate resolves and the app shell mounts (so absence is not just "still booting").
-    await screen.findByRole('main');
+    await screen.findByText('Chat');
     expect(screen.queryByText(NOTICE)).toBeNull();
   });
 

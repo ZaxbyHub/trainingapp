@@ -664,7 +664,7 @@ function registerDiagnosticsIpc(): void {
       `${storePathHolder}-shm`,
     ];
     for (const live of livePaths) {
-      if (path.relative(path.resolve(live), dest) === '') {
+      if (path.resolve(live).toLowerCase() === dest.toLowerCase()) {
         return { ok: false as const, error: 'live-destination' as const };
       }
     }

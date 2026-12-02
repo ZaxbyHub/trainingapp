@@ -104,6 +104,20 @@ function notFound(): Response {
   return withSecurityHeaders(new Response('Not Found', { status: 404 }));
 }
 
+export function appRouteSegments(requestUrl: string): string[] | null {
+  const schemeEnd = requestUrl.indexOf('://');
+  let rest = schemeEnd >= 0 ? requestUrl.slice(schemeEnd + 3) : requestUrl;
+  const suffix = rest.search(/[?#]/);
+  if (suffix >= 0) rest = rest.slice(0, suffix);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+  return decoded.split('/').filter((segment) => segment.length > 0);
+}
+
 /**
  * Resolve and validate a request path against `rootAbs`.
  * Returns the absolute path to serve, or a Response to refuse with.
@@ -113,24 +127,15 @@ function resolveWithinRoot(rootAbs: string, requestUrl: string): string | Respon
   // like app://, WHATWG URL parsing treats everything up to the first `/` as
   // the host (app://index.html has host="index.html"), which would corrupt
   // single-segment paths. app:// is an opaque file-mapping scheme here.
-  const schemeEnd = requestUrl.indexOf('://');
-  let rest = schemeEnd >= 0 ? requestUrl.slice(schemeEnd + 3) : requestUrl;
-  const suffix = rest.search(/[?#]/);
-  if (suffix >= 0) rest = rest.slice(0, suffix);
-
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(rest);
-  } catch {
+  const segments = appRouteSegments(requestUrl);
+  if (segments === null) {
     // Malformed percent-encoding is not a resource we can name.
     return notFound();
   }
   // Backslashes are Windows separators and never legitimate in a web path;
   // NUL bytes are never legitimate anywhere. Refuse both before touching the
   // filesystem.
-  if (decoded.includes('\\') || decoded.includes('\0')) return forbidden();
-
-  const segments = decoded.split('/').filter((segment) => segment.length > 0);
+  if (segments.some((segment) => segment.includes('\\') || segment.includes('\0'))) return forbidden();
   // The renderer page is loaded from the host-only URL app://index.html (no
   // path component), so the browser resolves index.html's RELATIVE asset URLs
   // (`./assets/...` from the vite build) against the host: a subresource
@@ -175,18 +180,8 @@ function resolveTrainingRequest(
   packsAbs: string,
   requestUrl: string,
 ): string | Response | null {
-  const schemeEnd = requestUrl.indexOf('://');
-  let rest = schemeEnd >= 0 ? requestUrl.slice(schemeEnd + 3) : requestUrl;
-  const suffix = rest.search(/[?#]/);
-  if (suffix >= 0) rest = rest.slice(0, suffix);
-
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(rest);
-  } catch {
-    return notFound();
-  }
-  const segments = decoded.split('/').filter((segment) => segment.length > 0);
+  const segments = appRouteSegments(requestUrl);
+  if (segments === null) return notFound();
   if (segments.length === 0 || segments[0] !== 'training') return null;
   if (segments.length < 3) return notFound(); // training/<packId>/<rest> needs all three parts
 
@@ -196,7 +191,7 @@ function resolveTrainingRequest(
   if (restSegments.some((segment) => segment === '.' || segment === '..')) {
     return forbidden();
   }
-  if (decoded.includes('\\') || decoded.includes('\0')) return forbidden();
+  if (segments.some((segment) => segment.includes('\\') || segment.includes('\0'))) return forbidden();
 
   // Map a pack-relative URL tail onto <packRootDir>/assets/player/<tail>
   // (the pack layout of `packtool build-storyline`, PLAYER_ASSETS_PREFIX).
@@ -263,46 +258,52 @@ async function serveUnderRoot(
     if (real !== rootAbs && !real.startsWith(rootAbs + path.sep)) {
       return forbidden();
     }
-    const data = await fsp.readFile(real);
-    const bytes = new Uint8Array(data);
-    const total = bytes.byteLength;
-    const baseHeaders: Record<string, string> = {
-      'content-type': mimeTypeFor(real),
-      'x-content-type-options': 'nosniff',
-      'cache-control': 'no-cache',
-      'accept-ranges': 'bytes',
-    };
-    if (rangeHeader !== null) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-      if (match !== null && (match[1] !== '' || match[2] !== '')) {
-        let start: number;
-        let end: number;
-        if (match[1] === '') {
-          // suffix range: bytes=-N (last N bytes)
-          start = Math.max(0, total - Number(match[2]));
-          end = total - 1;
-        } else {
-          start = Number(match[1]);
-          end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
-        }
-        if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && start < total) {
-          return withSecurityHeaders(new Response(bytes.slice(start, end + 1), {
-            status: 206,
-            headers: {
-              ...baseHeaders,
-              'content-range': 'bytes ' + start + '-' + end + '/' + total,
-            },
+    const handle = await fsp.open(real, 'r');
+    try {
+      const total = (await handle.stat()).size;
+      const baseHeaders: Record<string, string> = {
+        'content-type': mimeTypeFor(real),
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-cache',
+        'accept-ranges': 'bytes',
+      };
+      if (rangeHeader !== null) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match !== null && (match[1] !== '' || match[2] !== '')) {
+          let start: number;
+          let end: number;
+          if (match[1] === '') {
+            // suffix range: bytes=-N (last N bytes)
+            start = Math.max(0, total - Number(match[2]));
+            end = total - 1;
+          } else {
+            start = Number(match[1]);
+            end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
+          }
+          if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && start < total) {
+            const window = Buffer.alloc(end - start + 1);
+            const { bytesRead } = await handle.read(window, 0, window.length, start);
+            return withSecurityHeaders(new Response(window.subarray(0, bytesRead), {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                'content-range': 'bytes ' + start + '-' + end + '/' + total,
+              },
+            }), csp, corp, allowCrossOrigin);
+          }
+          return withSecurityHeaders(new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'content-range': 'bytes */' + total },
           }), csp, corp, allowCrossOrigin);
         }
-        return withSecurityHeaders(new Response('Range Not Satisfiable', {
-          status: 416,
-          headers: { 'content-range': 'bytes */' + total },
-        }), csp, corp, allowCrossOrigin);
       }
+      const data = await handle.readFile();
+      return withSecurityHeaders(new Response(new Uint8Array(data), {
+        headers: baseHeaders,
+      }), csp, corp, allowCrossOrigin);
+    } finally {
+      await handle.close();
     }
-    return withSecurityHeaders(new Response(bytes, {
-      headers: baseHeaders,
-    }), csp, corp, allowCrossOrigin);
   } catch {
     return notFound();
   }
