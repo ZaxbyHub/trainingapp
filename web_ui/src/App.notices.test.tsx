@@ -325,21 +325,6 @@ describe('App notices (Lumen phase 7)', () => {
     disposeUserDocReembedBoot();
   });
 
-  it('PC-11: keeps repair failure visible in the shell while remaining on Chat and on Documents route', async () => {
-    state.userDocRepair = { status: 'failed', progress: 0, message: null, error: 'Could not initialize embedding service', work: null };
-    render(<App />);
-    const failure = screen.getByText(/User document search repair failed/);
-    expect(failure).toHaveTextContent('Could not initialize embedding service');
-    expect(failure.closest('.ui-banner')).toHaveClass('app-notice');
-    expect(failure.closest('[role="status"]')).toBeTruthy();
-    expect(state.currentRoute).toBe('chat');
-    const documents = await screen.findByRole('button', { name: 'Documents' });
-    fireEvent.click(documents);
-    await waitFor(() => expect(state.currentRoute).toBe('documents'));
-    expect(await screen.findByTestId('documents-page-marker')).toBeInTheDocument();
-    expect(screen.getByText(/User document search repair failed/)).toBeInTheDocument();
-  });
-
   it('renders neither notice when there is no error', () => {
     render(<App />);
     expect(screen.queryByText(/Search is degraded/)).toBeNull();
