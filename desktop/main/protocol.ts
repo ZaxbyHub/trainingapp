@@ -283,11 +283,22 @@ async function serveUnderRoot(
           if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && start < total) {
             const window = Buffer.alloc(end - start + 1);
             const { bytesRead } = await handle.read(window, 0, window.length, start);
+            if (bytesRead === 0) {
+              const currentTotal = (await handle.stat()).size;
+              return withSecurityHeaders(new Response('Range Not Satisfiable', {
+                status: 416,
+                headers: { ...baseHeaders, 'content-range': 'bytes */' + currentTotal },
+              }), csp, corp, allowCrossOrigin);
+            }
+            const actualEnd = start + bytesRead - 1;
+            const actualTotal = bytesRead < window.length
+              ? Math.max((await handle.stat()).size, actualEnd + 1)
+              : total;
             return withSecurityHeaders(new Response(window.subarray(0, bytesRead), {
               status: 206,
               headers: {
                 ...baseHeaders,
-                'content-range': 'bytes ' + start + '-' + end + '/' + total,
+                'content-range': 'bytes ' + start + '-' + actualEnd + '/' + actualTotal,
               },
             }), csp, corp, allowCrossOrigin);
           }

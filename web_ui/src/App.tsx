@@ -599,7 +599,7 @@ function AppContent() {
         {showBrowserNotice && browserNotice('app-notice')}
         {userDocRepair.status === 'running' && userDocRepair.work && (
           <Banner tone="info" live={false} className="app-notice">
-            Restoring search for {userDocRepair.work.docId}: {userDocRepair.work.done}/{userDocRepair.work.total} chunks.
+            Restoring search for {userDocRepair.work.docId}: {userDocRepair.work.done}/{userDocRepair.work.total} chunks across this repair pass.
           </Banner>
         )}
         {userDocRepair.status === 'failed' && userDocRepair.error !== dismissedRepairFailure && (

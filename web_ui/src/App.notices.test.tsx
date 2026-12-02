@@ -19,6 +19,13 @@ const state = vi.hoisted(() => ({
     clearPersistenceError: vi.fn(),
     currentRoute: 'chat' as 'chat' | 'documents',
     repairSubscribers: [] as Array<(repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void>,
+  useActualRepair: false,
+  repairEnsureReady: vi.fn(async () => true),
+  repairDocs: [] as Array<{ id: string }>,
+  repairChunks: [] as Array<{ docId: string; chunkIndex: number; text: string }>,
+  repairVectorCount: new Map<string, number>(),
+  encodeBatch: vi.fn(),
+  repairRegistered: false,
 }));
 
 vi.mock('./hooks/useConversations', () => ({
@@ -46,10 +53,56 @@ vi.mock('./hooks/useConversations', () => ({
     historyReady: true,
   }),
 }));
-vi.mock('./lib/search/user-doc-reembed', () => ({
-  getUserDocReembedState: () => state.userDocRepair,
-  subscribeUserDocReembed: (listener: (repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void) => { state.repairSubscribers.push(listener); listener(state.userDocRepair); return () => { state.repairSubscribers = state.repairSubscribers.filter((item) => item !== listener); }; },
-  retryUserDocReembed: vi.fn(async () => undefined),
+vi.mock('./lib/search/user-doc-reembed', async () => {
+  const actual = await vi.importActual<typeof import('./lib/search/user-doc-reembed')>('./lib/search/user-doc-reembed');
+  return {
+    ...actual,
+    getUserDocReembedState: () => state.useActualRepair ? actual.getUserDocReembedState() : state.userDocRepair,
+    registerUserDocReembedBoot: (...args: Parameters<typeof actual.registerUserDocReembedBoot>) => {
+      if (state.useActualRepair) {
+        state.repairRegistered = true;
+        actual.registerUserDocReembedBoot(...args);
+      }
+    },
+    disposeUserDocReembedBoot: (...args: Parameters<typeof actual.disposeUserDocReembedBoot>) => {
+      state.repairRegistered = false;
+      actual.disposeUserDocReembedBoot(...args);
+    },
+    subscribeUserDocReembed: (listener: (repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void) => state.useActualRepair
+      ? actual.subscribeUserDocReembed(listener)
+      : (() => { state.repairSubscribers.push(listener); listener(state.userDocRepair); return () => { state.repairSubscribers = state.repairSubscribers.filter((item) => item !== listener); }; })(),
+    retryUserDocReembed: actual.retryUserDocReembed,
+  };
+});
+vi.mock('./lib/search/vector-index', () => ({
+  getVectorIndex: () => ({
+    initialize: vi.fn(async () => undefined),
+    isReady: () => true,
+    isMappingAuthoritative: () => true,
+    onMappingAuthority: (listener: (authoritative: boolean) => void) => { listener(true); return () => undefined; },
+    docEntryCount: (docId: string) => state.repairVectorCount.get(docId) ?? 0,
+    addBatch: vi.fn(async (entries: Array<{ docId: string }>) => {
+      for (const entry of entries) state.repairVectorCount.set(entry.docId, (state.repairVectorCount.get(entry.docId) ?? 0) + 1);
+      return entries.map((_, index) => `repair-${index}`);
+    }),
+    removeByDocId: vi.fn(async (docId: string) => { state.repairVectorCount.set(docId, 0); }),
+    removeEntriesByIds: vi.fn(async () => undefined),
+    save: vi.fn(async () => undefined),
+  }),
+}));
+vi.mock('./lib/search/keyword-index', () => ({
+  getKeywordIndex: () => ({
+    initialize: vi.fn(async () => undefined),
+    isReady: () => true,
+    size: () => state.repairChunks.length,
+    findChunks: (predicate: (chunk: (typeof state.repairChunks)[number]) => boolean, limit = 10) => state.repairChunks.filter(predicate).slice(0, limit),
+  }),
+}));
+vi.mock('./lib/storage/document-store', () => ({
+  loadDocuments: async () => state.repairDocs,
+}));
+vi.mock('./lib/embeddings/embedding-service', () => ({
+  getEmbeddingService: () => ({ encodeBatch: state.encodeBatch }),
 }));
 vi.mock('./hooks/useServiceInitialization', () => ({
   useServiceInitialization: () => ({
@@ -161,6 +214,13 @@ beforeEach(() => {
   state.clearPersistenceError = vi.fn();
   state.userDocRepair = { status: 'idle', progress: 0, message: null, error: null, work: null };
   state.repairSubscribers = [];
+  state.useActualRepair = false;
+  state.repairRegistered = false;
+  state.repairEnsureReady.mockReset().mockResolvedValue(true);
+  state.repairDocs = [];
+  state.repairChunks = [];
+  state.repairVectorCount = new Map();
+  state.encodeBatch.mockReset().mockImplementation(async (texts: string[]) => texts.map(() => new Float32Array(768)));
 });
 afterEach(() => {
   cleanup();
@@ -224,31 +284,45 @@ describe('App notices (Lumen phase 7)', () => {
     expect(before).toContain(banner.parentElement);
   });
 
-  it('PC-52: reports deferred monotonic progress in the shell, then replaces it with failure', async () => {
+  it('PC-52: renders monotonic progress from the real deferred multi-document repair service', async () => {
+    const { disposeUserDocReembedBoot, registerUserDocReembedBoot, subscribeUserDocReembed } = await import('./lib/search/user-doc-reembed');
+    state.useActualRepair = true;
+    state.repairEnsureReady.mockResolvedValue(true);
+    state.repairDocs = [{ id: 'doc-a' }, { id: 'doc-b' }];
+    state.repairChunks = [
+      { docId: 'doc-a', chunkIndex: 0, text: 'first document' },
+      { docId: 'doc-b', chunkIndex: 0, text: 'second document' },
+    ];
+    let reportFirstProgress!: () => void;
+    let finishFirst!: (vectors: Float32Array<ArrayBuffer>[]) => void;
+    let failSecond!: (error: Error) => void;
+    state.encodeBatch.mockImplementationOnce((_texts: string[], onProgress?: (done: number, total: number) => void) =>
+      new Promise<Float32Array<ArrayBuffer>[]>((resolve) => {
+        reportFirstProgress = () => onProgress?.(1, 1);
+        finishFirst = resolve;
+      }),
+    );
+    state.encodeBatch.mockImplementationOnce(() => new Promise<Float32Array<ArrayBuffer>[]>((_resolve, reject) => { failSecond = reject; }));
+    const snapshots: Array<{ done: number; total: number; docId: string }> = [];
+    const unsubscribe = subscribeUserDocReembed((snapshot) => {
+      if (snapshot.status === 'running' && snapshot.work) snapshots.push(snapshot.work);
+    });
     render(<App />);
+    registerUserDocReembedBoot({ ensureEmbeddingReady: state.repairEnsureReady });
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-a: 0\/2 chunks across this repair pass/)).toBeInTheDocument());
     expect(state.currentRoute).toBe('chat');
-    let releaseWork!: () => void;
-    const work = new Promise<void>((resolve) => { releaseWork = resolve; });
-    const publish = (repair: typeof state.userDocRepair) => {
-      state.userDocRepair = repair;
-      state.repairSubscribers.forEach((listener) => listener(repair));
-    };
-    const progress = [
-      { status: 'running', progress: 0, message: 'Restoring search', error: null, work: { done: 0, total: 4, docId: 'doc-1' } },
-      { status: 'running', progress: 25, message: 'Restoring search', error: null, work: { done: 1, total: 4, docId: 'doc-1' } },
-      { status: 'running', progress: 50, message: 'Restoring search', error: null, work: { done: 2, total: 4, docId: 'doc-1' } },
-    ] as const;
-    for (const snapshot of progress) {
-      act(() => publish(snapshot));
-      expect(screen.getByText(new RegExp(`Restoring search for doc-1: ${snapshot.work.done}\\/4 chunks`))).toBeInTheDocument();
-    }
-    expect(progress.every((value, index) => index === 0 || value.progress >= progress[index - 1].progress)).toBe(true);
+    act(() => reportFirstProgress());
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-a: 1\/2 chunks across this repair pass/)).toBeInTheDocument());
+    act(() => finishFirst([new Float32Array(768)]));
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-b: 1\/2 chunks across this repair pass/)).toBeInTheDocument());
+    expect(screen.getAllByRole('status').some((region) => region.textContent?.includes('Restoring search for doc-b: 1/2 chunks across this repair pass.'))).toBe(true);
+    expect(snapshots.map((work) => work.done)).toEqual([0, 1, 1]);
+    expect(snapshots.every((work, index) => index === 0 || work.done >= snapshots[index - 1].done)).toBe(true);
+    act(() => failSecond(new Error('deferred shell test complete')));
+    await waitFor(() => expect(screen.getByText(/User document search repair failed/)).toHaveTextContent('deferred shell test complete'));
     expect(state.currentRoute).toBe('chat');
-    act(() => releaseWork());
-    await work;
-    act(() => publish({ status: 'failed', progress: 0, message: null, error: 'embedding failed', work: null }));
-    expect(screen.queryByText(/Restoring search/)).toBeNull();
-    expect(screen.getByText(/User document search repair failed/)).toHaveTextContent('embedding failed');
+    unsubscribe();
+    disposeUserDocReembedBoot();
   });
 
   it('PC-11: keeps repair failure visible in the shell while remaining on Chat and on Documents route', async () => {

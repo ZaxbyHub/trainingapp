@@ -190,8 +190,19 @@ export class VectorIndex {
    * export. Disclosed memory cost: about 3KB per unsaved 768-dim vector.
    */
   private vectorsById: Map<number, Float32Array> = new Map();
-  /** Monotonic internal ID high-water mark used to recover a post-mutation insert throw. */
+  /** Monotonic ID allocation cursor, including native tombstones, used to recover a post-mutation insert throw. */
   private nextInternalId = 0;
+
+  /**
+   * Reconstruct EdgeVec's next monotonic ID from its full native population,
+   * not only the live mapping (which omits tombstoned IDs). Mapping IDs remain
+   * a guard for sparse or partially mapped native snapshots.
+   */
+  private nativeIdHighWater(index: EdgeVec): number {
+    const deleted = typeof index.deletedCount === 'function' ? index.deletedCount() : 0;
+    const mappedHighWater = Math.max(0, ...Array.from(this.idMapping.keys(), (id) => id + 1));
+    return Math.max(mappedHighWater, this.nextInternalId, index.liveCount() + deleted);
+  }
   /** Remote-refresh serialization state (PRR-004): see KeywordIndex's twin. */
   private refreshRunning = false;
   private refreshQueued = false;
@@ -447,16 +458,16 @@ export class VectorIndex {
       }
 
       for (let j = 0; j < vectors.length; j += 1) {
-        const expectedInternalId = this.nextInternalId;
+        const allocationCursor = this.nextInternalId;
         const liveBeforeInsert = this.index!.liveCount();
         let internalId: number;
         try {
           internalId = this.index!.insert(vectors[j]);
         } catch (insertError) {
-          // EdgeVec allocates monotonically. A throw after native mutation has
-          // no returned ID, but the pre-insert high-water mark identifies only
-          // this call's last attempted insertion (never a concurrent writer's).
-          if (this.index!.liveCount() > liveBeforeInsert) failedMutationId = expectedInternalId;
+          // The cursor was rebuilt from live + tombstoned native IDs after
+          // load/merge. If native live count grew during this call, its first
+          // allocation was at that cursor; do not derive it from live mappings.
+          if (this.index!.liveCount() > liveBeforeInsert) failedMutationId = allocationCursor;
           throw insertError;
         }
         this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
@@ -484,12 +495,9 @@ export class VectorIndex {
       // and then threw before returning it to this wrapper.
       const rollbackIds = new Set(insertedInternalIds);
       if (failedMutationId !== null) rollbackIds.add(failedMutationId);
-      // Restore the native high-water mark only for the synchronous failed
-      // insert's reported ID. If unrelated inserts interleaved after it, their
-      // greater IDs and mappings are outside this rollback set.
-      const rollbackHighWater = failedMutationId === null
-        ? -1
-        : Math.max(...rollbackIds);
+      // Keep the allocator cursor beyond every ID EdgeVec allocated before
+      // this rollback, including unrelated concurrent insertions.
+      const rollbackHighWater = failedMutationId === null ? -1 : this.nativeIdHighWater(this.index!);
       for (const internalId of rollbackIds) {
         try {
           this.index!.softDelete(internalId);
@@ -959,7 +967,7 @@ export class VectorIndex {
           }
         }
         this.index = temp;
-        this.nextInternalId = Math.max(0, ...this.idMapping.keys()) + 1;
+        this.nextInternalId = this.nativeIdHighWater(temp);
         // #402: both writes succeeded, so the merged mapping (which carries
         // the other tab's rows) is complete - the authority a skipped
         // refresh revoked is restored here. It is restored only AFTER the
@@ -1509,7 +1517,7 @@ export class VectorIndex {
         disposeEdgeVec(this.index);
       }
       this.index = loadedIndex;
-      this.nextInternalId = Math.max(0, ...this.idMapping.keys()) + 1;
+      this.nextInternalId = this.nativeIdHighWater(loadedIndex);
       // #402: the snapshot loaded, but the MAPPING read decides whether the
       // mapping's emptiness is meaningful. 'authoritative' = the mapping row
       // was read and applied, so hasDocEntries() reflects the snapshot.

@@ -311,6 +311,45 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntryCount('concurrent-after-rollback')).toBe(1);
   });
 
+  test('PC-49: rolls back the actual inserted id after a tombstoned high id survives load', async () => {
+    const tombstonedId = 7;
+    const unrelatedIds = [3, 6];
+    const deletedIds = new Set([tombstonedId]);
+    let nextNativeId = 8;
+    const insertedIds = Array.from({ length: nextNativeId }, (_, id) => id);
+    const native = {
+      free: vi.fn(),
+      liveCount: vi.fn(() => nextNativeId - deletedIds.size),
+      deletedCount: vi.fn(() => deletedIds.size),
+      softDelete: vi.fn((id: number) => { deletedIds.add(id); return true; }),
+      insert: vi.fn(() => {
+        const id = nextNativeId++;
+        insertedIds.push(id);
+        native.liveCount.mockReturnValue(nextNativeId - deletedIds.size);
+        throw new Error('native insert fault after mutation');
+      }),
+      insertBatchWithProgress: vi.fn(),
+      nextId: nextNativeId,
+      insertedIds,
+      save: vi.fn(async () => undefined),
+    };
+    h.mapping = unrelatedIds.map((id, chunkIndex) => ({ id, docId: `survivor-${id}`, chunkIndex }));
+    h.loadQueue = [Promise.resolve(native)];
+    const index = VectorIndex.getInstance();
+    await index.initialize();
+
+    await expect(index.addBatch([
+      { docId: 'repair-doc', chunkIndex: 0, vector: new Float32Array(768) },
+    ])).rejects.toThrow('native insert fault after mutation');
+
+    const actualInsertedId = insertedIds[insertedIds.length - 1];
+    expect(actualInsertedId).toBe(8);
+    expect(deletedIds.has(actualInsertedId)).toBe(true);
+    expect(unrelatedIds.every((id) => !deletedIds.has(id))).toBe(true);
+    expect(index.docEntryCount('survivor-3')).toBe(1);
+    expect(index.docEntryCount('survivor-6')).toBe(1);
+  });
+
   test('addBatch returns inserted ids and removeEntriesByIds removes only those ids', async () => {
     const index = VectorIndex.getInstance();
     h.loadQueue = [Promise.resolve(null)];

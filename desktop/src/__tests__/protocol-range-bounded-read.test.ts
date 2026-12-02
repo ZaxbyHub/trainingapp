@@ -36,6 +36,31 @@ describe('app protocol reads only byte-range windows', () => {
     expect(readFile).not.toHaveBeenCalled();
   });
 
+  it('reports only the bytes actually read when the file shrinks mid-request', async () => {
+    const { dir, handler } = fixture(Buffer.from('0123456789'));
+    const filePath = path.join(dir, 'media.bin');
+    const originalOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      const originalStat = handle.stat.bind(handle);
+      vi.spyOn(handle, 'stat').mockImplementation(async () => {
+        const stats = await originalStat();
+        // Mutate after serveUnderRoot records the original total but before its read.
+        fs.truncateSync(filePath, 5);
+        return stats;
+      });
+      return handle;
+    });
+
+    const response = await handler(request('bytes=2-7'));
+    const payload = new Uint8Array(await response.arrayBuffer());
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get('content-range')).toBe('bytes 2-4/5');
+    expect(Array.from(payload)).toEqual([0x32, 0x33, 0x34]);
+    expect(payload).not.toContain(0);
+  });
+
   it.each([
     ['suffix range', 'bytes=-5', 206, 'bytes 5-9/10', '56789'],
     ['open-ended range', 'bytes=7-', 206, 'bytes 7-9/10', '789'],

@@ -221,15 +221,25 @@ describe('#407 user-document repair', () => {
     h.docs = [{ id: 'doc-a' }, { id: 'doc-b' }];
     h.chunks = [...chunks('doc-a', 1), ...chunks('doc-b', 1)];
     let finishFirst!: (vectors: Float32Array<ArrayBuffer>[]) => void;
-    h.encode.mockImplementationOnce(() => new Promise<Array<Float32Array<ArrayBuffer>>>((resolve) => { finishFirst = resolve; }));
+    h.encode.mockImplementationOnce((_texts, onProgress) => new Promise<Array<Float32Array<ArrayBuffer>>>((resolve) => {
+      finishFirst = (vectors) => { onProgress?.(1, 1); resolve(vectors); };
+    }));
     h.encode.mockRejectedValueOnce(new Error('encode failed'));
     const snapshots: number[] = [];
-    const unsubscribe = subscribeUserDocReembed((value) => { if (value.status === 'running' && value.work !== null) snapshots.push(value.progress); });
+    const doneSnapshots: number[] = [];
+    const unsubscribe = subscribeUserDocReembed((value) => {
+      if (value.status === 'running' && value.work !== null) {
+        snapshots.push(value.progress);
+        doneSnapshots.push(value.work.done);
+      }
+    });
     registerUserDocReembedBoot({ ensureEmbeddingReady: h.ensure });
     await vi.waitFor(() => expect(snapshots.length).toBeGreaterThan(0));
     finishFirst([new Float32Array(768)]);
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
     expect(snapshots.every((value, index) => index === 0 || value >= snapshots[index - 1])).toBe(true);
+    expect(doneSnapshots.every((value, index) => index === 0 || value >= doneSnapshots[index - 1])).toBe(true);
+    expect(doneSnapshots).toEqual([0, 1, 1]);
     expect(getUserDocReembedState().error).toContain('encode failed');
     unsubscribe();
   });

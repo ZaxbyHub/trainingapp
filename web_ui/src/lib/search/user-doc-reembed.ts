@@ -70,15 +70,17 @@ async function runPass(runGeneration: number): Promise<void> {
   }
   const embeddingService = (await import('../embeddings/embedding-service')).getEmbeddingService();
   const candidateCount = candidates.length;
+  const totalChunks = candidates.reduce((sum, candidate) => sum + candidate.chunks.length, 0);
+  let completedChunks = 0;
   for (let candidateIndex = 0; candidateIndex < candidateCount; candidateIndex += 1) {
     const { docId, chunks } = candidates[candidateIndex];
-    const work = { done: 0, total: chunks.length, docId };
-    publish({ status: 'running', progress: Math.round((candidateIndex / candidateCount) * 100), message: `Restoring search vectors for ${docId}`, error: null, work });
-    const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number, total: number) => {
-      const ratio = total > 0 ? done / total : 1;
-      const percentage = Math.round(((candidateIndex + ratio) / candidateCount) * 100);
-      publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done, total: chunks.length, docId } });
+    publish({ status: 'running', progress: Math.round((completedChunks / totalChunks) * 100), message: `Restoring search vectors for ${docId}`, error: null, work: { done: completedChunks, total: totalChunks, docId } });
+    const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number) => {
+      const cumulativeDone = completedChunks + done;
+      const percentage = Math.round((cumulativeDone / totalChunks) * 100);
+      publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done: cumulativeDone, total: totalChunks, docId } });
     });
+    completedChunks += chunks.length;
     if (runGeneration !== generation) return;
     // Re-check both the durable row and authority immediately before any write:
     // a remote deletion or refresh during embedding must not resurrect stale data.
