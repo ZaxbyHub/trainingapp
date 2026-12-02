@@ -801,19 +801,34 @@ corpus-pinned classifier (`contracts/diagnostics-redaction-vectors.json`):
 
 | Class | Matches | Replacement |
 | --- | --- | --- |
-| bearer scheme | `bearer <token>` | `[redacted]` |
-| JWT | `eyJ...` (2-3 base64url segments) | `[redacted]` |
-| kv secrets | `password`, `passwd`, `token`, `secret`, `credential`, `api-key`/`api_key`/`apikey`, `authorization`, `cookie`, `session-id`/`session_id`/`sessionid`, in `key=value`, `key: value` and JSON shapes — optionally under dotted namespace segments (`"external.apiKey"`, `"db.password"`), including the SecretStore entry names (`external-api-key`) | `[redacted]` |
-| provider keys | `sk-...` | `[redacted]` |
-| long hex | runs of 16+ hex characters | `[redacted-hex]` |
-| user-home paths | Windows and unix home prefixes including the username | `<user-dir>` prefix |
-| emails | address shapes | `[redacted-email]` |
+| bearer scheme | `bearer <token>`; the scheme letters also recognize curated Cyrillic, Greek and small-cap lookalikes | `[redacted]` |
+| JWT | `eyJ...` (2-3 base64url segments); the identifying prefix and payload recognize curated lookalikes | `[redacted]` |
+| kv secrets | `password`, `passwd`, `token`, `secret`, `credential`, `api-key`/`api_key`/`apikey`, `authorization`, `cookie`, `session-id`/`session_id`/`sessionid`, in `key=value`, `key: value` and JSON shapes — optionally under dotted namespace segments (`"external.apiKey"`, `"db.password"`), including the SecretStore entry names (`external-api-key`); sensitive morphemes and dotted namespace characters recognize curated lookalikes | `[redacted]` |
+| provider keys | `sk-...`; the prefix and key characters recognize curated lookalikes | `[redacted]` |
+| long hex | runs of 16+ hex-like characters; in the expanded matcher a run must contain at least one ASCII hex character | `[redacted-hex]` |
+| user-home paths | Windows and unix home prefixes including the username; the literal path segments recognize curated lookalikes | `<user-dir> prefix` |
+| emails | address shapes, including curated lookalikes in the address parts | `[redacted-email]` |
 
-Serialization of captured objects denies the fields `text`, `content`, `prompt`, `query`,
-`chunks`, `documents`, `body` and `payload` (`[redacted-field]`), caps depth at 2 and arrays
-at 20 members, and renders errors as `name: message`. Lines are redacted BEFORE truncation;
-the per-line budget is 2,000 characters (`...[truncated]` suffix), so a secret straddling the
-cut can never survive as a fragment.
+The expanded matcher recognizes only the curated Cyrillic, Greek and small-cap lookalikes
+in the redaction table, not arbitrary non-Latin letters. The expanded bare-key matcher uses
+ASCII lookarounds rather than JavaScript `\b`, which cannot start a match on a lookalike
+letter; the JSON-key matcher retains its shipped no-boundary shape. When an expanded key
+matches, its own name is folded to canonical ASCII and only that key
+span is rewritten; the key's value is redacted as usual, and the rest of the line is left
+alone by that match. The expanded hex matcher also requires an ASCII hex character, so it
+does not newly classify an all-lookalike run as hex on a mixed line.
+
+The shipped whole-line fold fallback is retained: when the shipped ASCII pass finds no
+match, the classifier folds the line and retries the shipped classes. This still redacts a
+line containing only a lookalike secret (including the pinned lookalike-only corpus shape).
+The fallback can therefore fold other lookalikes on that line; it is distinct from the
+expanded mixed-line pass, which folds only a matched key span. The corpus also pins ordinary
+non-English prose unchanged. Serialization of captured objects denies the fields `text`,
+`content`, `prompt`, `query`, `chunks`, `documents`, `body`, `payload`, `answer`, `response`,
+`context` and `message` (`[redacted-field]`), caps depth at 2 and arrays at 20 members, and
+renders errors as `name: message`. Lines are redacted BEFORE truncation; the per-line budget
+is 2,000 characters (`…[truncated]` suffix), so a secret straddling the cut can never survive
+as a fragment.
 
 ### Export diagnostics
 
