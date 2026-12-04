@@ -33,7 +33,7 @@
     "@fontsource/inter": "^5.2.8",
     "@huggingface/transformers": "^4.3.2",
     "@wllama/wllama": "^3.5.1",
-    "@wllama/wllama-compat": "^3.8.1",
+    "@wllama/wllama-compat": "^4.0.0",
     "dexie": "^4.4.7",
     "edgevec": "^0.6.0",
     "flexsearch": "^0.8.0",
