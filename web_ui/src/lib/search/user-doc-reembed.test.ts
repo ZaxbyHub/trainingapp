@@ -105,6 +105,9 @@ vi.mock('./vector-index', () => ({
     docEntryCount: (docId: string) => (h.entries.get(docId) ?? []).length,
     docEntries: (docId: string) => (h.entries.get(docId) ?? []).map((entry) => ({ ...entry })),
     removeByDocId: vi.fn(async (docId: string) => {
+      // The document-wide removal frees the document's ids, exactly as the
+      // exact removal does - the index can hand a freed id back.
+      h.lastRemovedIds = (h.entries.get(docId) ?? []).map((entry) => entry.id);
       h.entries.set(docId, []);
       h.vectorCount.set(docId, 0);
     }),
