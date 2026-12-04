@@ -143,9 +143,10 @@ async function runPass(runGeneration: number): Promise<void> {
       //      total, so a concurrent writer's extra entry cannot fail it);
       //   4. the removal removed what it set out to remove - no live
       //      entry is one of the removed ids, UNLESS it is one of THIS
-      //      repair's own insertions: the index allocates ids from a
-      //      cursor that can reuse a freed slot, so a removed id can come
-      //      back as a new vector, and that is not leftover state.
+      //      repair's own insertions. The shipped native does NOT hand
+      //      back a freed slot (its ids come from its own cursor and
+      //      continue upward), so that exclusion is a TOLERANCE for an
+      //      allocator that does, not a production case.
       //
       // A concurrent writer's entry that lands after the removal is an
       // ARRIVAL: it is neither embedded nor removed, and constraining it
