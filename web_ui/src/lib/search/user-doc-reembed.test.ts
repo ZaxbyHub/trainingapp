@@ -330,13 +330,13 @@ describe('#407 user-document repair', () => {
   });
 
   test('the repair reuses the ids its removal freed, and does not fail because of it', async () => {
-    // The index allocates ids from a cursor that can reuse a freed slot
-    // (the repository's own KEY invariant: `addBatch - KEY: uses
-    // startId = liveCount()`), so the batch that re-embeds a document can
-    // land on the very ids the removal just freed. A removed id is then
-    // live again - as the repair's OWN new vector - and an assertion that
-    // reads "a removed id must not be live" fails a CORRECT repair and
-    // rolls back its work. The first version of the fix did exactly that.
+    // A HARDENING, not a production invariant: the shipped native does
+    // NOT hand back a freed slot (the executed probe reports
+    // `AFTER_DELETE_BATCH ... ids=3` after deleting id 2), so
+    // "a removed id must not be live" is a valid production assertion.
+    // This case pins the tolerance anyway: an allocator that DID hand
+    // back a freed id must not make a correct repair fail and roll back
+    // its own work, which is what the first version of the fix did.
     h.docs = [{ id: 'doc' }];
     // The document's third chunk has no vector, so the repair runs.
     h.chunks = chunks('doc', 3);

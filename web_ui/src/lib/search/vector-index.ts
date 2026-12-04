@@ -494,6 +494,48 @@ export class VectorIndex {
         landedInternalIds.push(Number(result.ids[j]));
       }
 
+      // The native batch insert can UNDER-DELIVER, and then the ids it
+      // reports do not belong to the entries they are about to be mapped
+      // to. edgevec 0.6.0's `insertBatchWithProgress` lands N-1 of N
+      // vectors and DROPS THE FIRST ONE (executed against the shipped
+      // WASM at the production dimension and configuration: a batch of 3
+      // lands 2, and a search for each input shows the ids belong to the
+      // SECOND and THIRD inputs; a batch of 1 lands nothing). So a
+      // document's last chunk lost its vector, and every chunk's
+      // metadata was attached to the NEXT chunk's vector.
+      //
+      // The fix does not assume WHICH input the native dropped: it rolls
+      // back what the native landed and inserts the batch one vector at a
+      // time, so every entry is mapped to its OWN vector.
+      if (typeof result.inserted === 'number' && result.inserted !== vectors.length) {
+        console.warn(
+          `[VectorIndex] The native batch insert landed ${result.inserted} of ${vectors.length}`
+          + ' vectors; inserting them one at a time instead.',
+        );
+        for (const internalId of landedInternalIds) {
+          try {
+            this.index!.softDelete(internalId);
+          } catch (rollbackError) {
+            console.warn(
+              `[VectorIndex] Failed to roll back the batch's internal id ${internalId}.`,
+              rollbackError,
+            );
+          }
+          this.idMapping.delete(internalId);
+          this.vectorsById.delete(internalId);
+        }
+        landedInternalIds.length = 0;
+        for (let j = 0; j < vectors.length; j += 1) {
+          const internalId = this.index!.insert(vectors[j] as Float32Array);
+          if (!Number.isSafeInteger(internalId)) {
+            throw new Error(
+              `The sequential insert returned no usable id for entry ${j} of the batch.`,
+            );
+          }
+          landedInternalIds.push(internalId);
+        }
+      }
+
       for (let j = 0; j < landedInternalIds.length; j += 1) {
         const internalId = landedInternalIds[j];
         const entry = entries[entryIndices[j]];

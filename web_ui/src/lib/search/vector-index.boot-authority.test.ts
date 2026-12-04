@@ -12,6 +12,10 @@ const h = vi.hoisted(() => ({
   failWasmInit: false,
   failSnapshotLoad: false,
   insertedBeforeFailure: false,
+  // The native batch insert under-delivers: it lands N-1 of N vectors and
+  // drops the FIRST input (the shipped edgevec 0.6.0, at the production
+  // dimension and configuration). The mock reproduces exactly that.
+  batchUnderDelivers: false,
   mapping: [] as Array<{ id: number; docId: string; chunkIndex: number }>,
   setMappingRead: undefined as undefined | (() => void),
   reset() {
@@ -21,6 +25,7 @@ const h = vi.hoisted(() => ({
     this.failWasmInit = false;
     this.failSnapshotLoad = false;
     this.insertedBeforeFailure = false;
+    this.batchUnderDelivers = false;
     this.mapping = [];
     this.setMappingRead = undefined;
   },
@@ -67,6 +72,16 @@ vi.mock('edgevec', () => {
       // advances. (This is the repository's KEY invariant, pinned by
       // web_ui/src/lib/search/vector-index.test.ts.)
       insertBatchWithProgress: vi.fn((vectors: Float32Array[]) => {
+        if (h.batchUnderDelivers) {
+          // The native's real behaviour: the FIRST input's id is consumed
+          // but its vector never lands, so the ids it reports belong to the
+          // inputs AFTER it.
+          const landed = vectors.slice(1);
+          const ids = BigUint64Array.from(landed.map((_, i) => BigInt(instance.nextId + 1 + i)));
+          instance.nextId += vectors.length;
+          instance.insertedIds.push(...Array.from(ids, Number));
+          return { inserted: landed.length, ids, free: vi.fn() };
+        }
         const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(instance.nextId + i)));
         instance.nextId += vectors.length;
         instance.insertedIds.push(...Array.from(ids, Number));
@@ -401,5 +416,32 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntries('doc-a').map((entry) => entry.id)).toEqual([concurrent[0]]);
     expect(index.docEntryCount('doc-a')).toBe(1);
     expect(index.docEntryCount('doc-b')).toBe(1);
+  });
+
+  test('addBatch delivers EVERY vector, and maps each entry to its own id, when the native batch under-delivers', async () => {
+    // The shipped native (edgevec 0.6.0) lands N-1 of N vectors and drops
+    // the FIRST input, so the ids it reports belong to the SECOND and
+    // THIRD inputs. Mapping them positionally would attach each chunk's
+    // text, source and page to the NEXT chunk's vector, and the last
+    // chunk would have no vector at all.
+    const index = VectorIndex.getInstance();
+    h.batchUnderDelivers = true;
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+
+    const inserted = await index.addBatch([
+      { docId: 'doc-a', chunkIndex: 0, vector: new Float32Array(768).fill(0.1) },
+      { docId: 'doc-a', chunkIndex: 1, vector: new Float32Array(768).fill(0.2) },
+      { docId: 'doc-a', chunkIndex: 2, vector: new Float32Array(768).fill(0.3) },
+    ]);
+
+    // Every vector landed, and every entry is mapped to its OWN id.
+    expect(inserted).toHaveLength(3);
+    expect(index.docEntryCount('doc-a')).toBe(3);
+    expect(index.docEntries('doc-a')).toEqual([
+      { id: inserted[0], chunkIndex: 0 },
+      { id: inserted[1], chunkIndex: 1 },
+      { id: inserted[2], chunkIndex: 2 },
+    ]);
   });
 });
