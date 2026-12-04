@@ -31,7 +31,7 @@ rank_bm25>=0.2.2,<1.0.0
 sqlite-vec==0.1.9
 
 # GGUF LLM inference (CPU-only)
-llama-cpp-python>=0.2.72,<1.0.0
+llama-cpp-python>=0.3.38,<1.0.0
 
 # Web server (for API mode)
 fastapi>=0.162.5,<1.0.0
