@@ -32,6 +32,19 @@
  *     this control, because the readiness signal is asserted again AFTER the
  *     refusal.
  *
+ *     The post-refusal readiness signal is READ DIRECTLY and polled, not
+ *     asserted with `expect(locator).toHaveText(...)`. A refused navigation
+ *     leaves the frame with a PENDING navigation — the renderer asked to
+ *     navigate, the browser cancelled it, and the frame's navigation never
+ *     settles — and Playwright's web-first assertion waits for the page to
+ *     settle before it evaluates, so it can never observe the state. The
+ *     executed evidence for this (the control failing reproducibly at this
+ *     assertion while the pre-existing training-player spec passed in the
+ *     same environment, and a probe showing the readiness text, the
+ *     readyState and the URL all unchanged across the refusal) is recorded in
+ *     the trace. The renderer is additionally asserted alive after the
+ *     refusal, which the web-first form could not assert at all.
+ *
  * The e2e specs are NOT collected by the desktop vitest suite
  * (`desktop/vitest.config.ts` includes only the `*.test.ts` files under `src/__tests__`), so
  * this spec does not change the frozen C5 collected-file count.
@@ -160,7 +173,26 @@ test.describe('the app:// training namespace is refused for a MAIN-FRAME navigat
       expect(loadedCourseFrame(page)?.url(), 'the course frame survived the refused navigation').toMatch(
         new RegExp(`^app://training/${PACK_ID}/`),
       );
-      await expect(page.getByTestId('training-player-slide')).toHaveText(/^[^|]+\|.+/, { timeout: 90_000 });
+      // The readiness signal is READ DIRECTLY and polled, not asserted
+      // through `expect(locator).toHaveText(...)`: a REFUSED navigation
+      // leaves the frame with a PENDING navigation (the renderer asked to
+      // navigate, the browser cancelled it, and the frame's navigation
+      // never settles), and Playwright's web-first assertion waits for the
+      // page to settle before it evaluates - so it can never observe the
+      // state, and the control FAILED whatever the app did. The executed
+      // evidence for this is recorded in the trace; the property asserted
+      // here is the same one the plan requires, observed through a
+      // mechanism that can see it. The renderer is ALSO asserted alive,
+      // which the old form could not assert at all.
+      await expect
+        .poll(() => page.getByTestId('training-player-slide').textContent().catch(() => ''), {
+          timeout: 90_000,
+        })
+        .toMatch(/^[^|]+\|.+/);
+      expect(
+        await page.evaluate(() => document.readyState),
+        'the renderer is still alive after the refused navigation',
+      ).toBe('complete');
     } finally {
       await closeApp(app);
     }
