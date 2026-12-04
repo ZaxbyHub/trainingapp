@@ -396,11 +396,13 @@ describe('#407 user-document repair', () => {
     // repair and roll back its work - the exact regression the fix
     // exists to remove.
     //
-    // The promise is NOT that the arrival outlives the WHOLE repair: the
-    // repair replaces a document's vector set, so an entry that was live
-    // when a LATER pass began is replaced by that pass. What is promised
-    // is that the OVERLAPPING replacement does not delete it, and that
-    // its arrival does not fail the repair.
+    // The promise is NOT that the arrival outlives every later pass: a
+    // later pass that RE-EMBEDS the arrival's chunk replaces it, because
+    // that chunk is one the repair re-embeds. What is promised is that an
+    // arrival covering a chunk the keyword index does NOT hold is left
+    // alone - the repair has no text for that chunk, so it could never
+    // re-create the vector - and that an arrival never fails the repair
+    // or rolls back its insertions.
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
     h.concurrentAfterSnapshot = true;
