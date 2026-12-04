@@ -427,11 +427,10 @@ export class VectorIndex {
     }
 
     const insertedIds: string[] = [];
-    const insertedInternalIds: number[] = [];
+    const landedInternalIds: number[] = [];
     const affectedDocIds = new Set(entries.map((entry) => entry.docId).filter((docId): docId is string => typeof docId === 'string'));
     const pendingOpsBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOps.get(docId)]));
     const pendingOpsSeqBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOpsSeq.get(docId)]));
-    let failedMutationId: number | null = null;
     const total = entries.length;
 
     try {
@@ -448,8 +447,10 @@ export class VectorIndex {
         entryIndices.push(i);
       }
 
-      // Preflight capacity, then insert one-by-one so every successful native
-      // mutation has an ID recorded before the next insertion can throw.
+      // Preflight capacity, then let the NATIVE batch insert decide: its ids
+      // are allocated from the index's own cursor, which on a fresh index is
+      // liveCount() - the repository's KEY invariant, pinned by
+      // web_ui/src/lib/search/vector-index.test.ts.
       const currentCount = this.index!.liveCount();
       if (currentCount + vectors.length > this.config.maxElements) {
         throw new Error(
@@ -457,22 +458,44 @@ export class VectorIndex {
         );
       }
 
-      for (let j = 0; j < vectors.length; j += 1) {
-        const allocationCursor = this.nextInternalId;
-        const liveBeforeInsert = this.index!.liveCount();
-        let internalId: number;
-        try {
-          internalId = this.index!.insert(vectors[j]);
-        } catch (insertError) {
-          // The cursor was rebuilt from live + tombstoned native IDs after
-          // load/merge. If native live count grew during this call, its first
-          // allocation was at that cursor; do not derive it from live mappings.
-          if (this.index!.liveCount() > liveBeforeInsert) failedMutationId = allocationCursor;
-          throw insertError;
+      // The native call is ONE wasm call: it either returns the ids it landed
+      // or it throws. When it throws, the ids it may have landed are
+      // recovered from the live-count DELTA, because the native index
+      // allocates contiguously from the cursor this class mirrors.
+      const liveBeforeInsert = this.index!.liveCount();
+      const cursorBeforeInsert = this.nextInternalId;
+      let result: { ids: BigUint64Array; inserted: number; free?: () => void };
+      try {
+        result = this.index!.insertBatchWithProgress(vectors, (done: number, _total: number) => {
+          if (done > 0 && done % 1000 === 0) {
+            console.info(`[VectorIndex] Indexed ${done}/${vectors.length} vectors`);
+          }
+        });
+      } catch (insertError) {
+        const landed = this.index!.liveCount() - liveBeforeInsert;
+        if (landed > 0) {
+          for (let i = 0; i < landed; i += 1) {
+            const internalId = cursorBeforeInsert + i;
+            try {
+              this.index!.softDelete(internalId);
+            } catch (rollbackError) {
+              console.warn(`[VectorIndex] Failed to roll back partially inserted internal id ${internalId}.`, rollbackError);
+            }
+            this.idMapping.delete(internalId);
+            this.vectorsById.delete(internalId);
+            landedInternalIds.push(internalId);
+          }
+          this.nextInternalId = Math.max(this.nextInternalId, cursorBeforeInsert + landed);
         }
-        this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
-        insertedInternalIds.push(internalId);
-        insertedIds.push(String(internalId));
+        throw insertError;
+      }
+
+      for (let j = 0; j < result.inserted; j += 1) {
+        landedInternalIds.push(Number(result.ids[j]));
+      }
+
+      for (let j = 0; j < landedInternalIds.length; j += 1) {
+        const internalId = landedInternalIds[j];
         const entry = entries[entryIndices[j]];
         this.idMapping.set(internalId, {
           docId: entry.docId!,
@@ -486,19 +509,17 @@ export class VectorIndex {
         this.vectorsById.set(internalId, vectors[j]);
         this.pendingOps.set(entry.docId!, 'put');
         this.bumpOpSeq(entry.docId!);
-        if ((j + 1) % 1000 === 0) console.info(`[VectorIndex] Indexed ${j + 1}/${vectors.length} vectors`);
+        insertedIds.push(String(internalId));
+        this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
       }
       console.info(`[VectorIndex] Batch indexed ${insertedIds.length} vectors`);
+      result.free?.();
       return insertedIds;
     } catch (error) {
-      // Include the ID allocated by the insert call that mutated native state
-      // and then threw before returning it to this wrapper.
-      const rollbackIds = new Set(insertedInternalIds);
-      if (failedMutationId !== null) rollbackIds.add(failedMutationId);
-      // Keep the allocator cursor beyond every ID EdgeVec allocated before
-      // this rollback, including unrelated concurrent insertions.
-      const rollbackHighWater = failedMutationId === null ? -1 : this.nativeIdHighWater(this.index!);
-      for (const internalId of rollbackIds) {
+      // The exact rollback: remove EXACTLY the ids THIS call landed - never a
+      // concurrent ingest's - and restore the pending-operation state, then
+      // rethrow.
+      for (const internalId of landedInternalIds) {
         try {
           this.index!.softDelete(internalId);
         } catch (rollbackError) {
@@ -515,7 +536,6 @@ export class VectorIndex {
         if (previousSeq === undefined) this.pendingOpsSeq.delete(docId);
         else this.pendingOpsSeq.set(docId, previousSeq);
       }
-      if (rollbackHighWater >= 0) this.nextInternalId = Math.max(this.nextInternalId, rollbackHighWater + 1);
       throw new Error(
         `Batch add failed: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error }

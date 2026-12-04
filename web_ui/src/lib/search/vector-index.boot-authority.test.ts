@@ -62,9 +62,13 @@ vi.mock('edgevec', () => {
         if (h.insertedBeforeFailure && id === 1) throw new Error('batch fault after mutation');
         return id;
       }),
+      // The NATIVE batch insert, modelled the way the real one allocates: the
+      // ids come from the index's own cursor, contiguously, and the cursor
+      // advances. (This is the repository's KEY invariant, pinned by
+      // web_ui/src/lib/search/vector-index.test.ts.)
       insertBatchWithProgress: vi.fn((vectors: Float32Array[]) => {
-        const start = instance.insertedIds.length;
-        const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(start + i + 1)));
+        const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(instance.nextId + i)));
+        instance.nextId += vectors.length;
         instance.insertedIds.push(...Array.from(ids, Number));
         if (h.insertedBeforeFailure) throw new Error('batch fault after mutation');
         return { inserted: vectors.length, ids, free: vi.fn() };
@@ -272,43 +276,32 @@ describe('#409 C6: vector index boot authority', () => {
     const index = VectorIndex.getInstance();
     h.loadQueue = [Promise.resolve(null)];
     await index.initialize();
+    // A CONCURRENT writer's vector, inserted BEFORE the batch. The native
+    // batch insert is ONE synchronous call, so no other writer can run during
+    // it - a concurrent writer's ids are therefore always outside the batch's
+    // own range, and the exact rollback must not touch them.
     await index.addVector(new Float32Array(768), 'concurrent-doc', 0);
     const native = edgeInstances[0];
-    let mutating = false;
-    native.insert.mockImplementation(() => {
-      const id = native.nextId++;
-      native.insertedIds.push(id);
-      native.liveCount.mockReturnValue(native.liveCount() + 1);
-      if (mutating && id === 2) {
-        // Invoke a real unrelated wrapper while this batch's native insert is
-        // on the stack; that writer gets the next id before this call throws.
-        const concurrent = index.addVector(new Float32Array(768), 'concurrent-during-insert', 0);
-        expect(concurrent).toBeInstanceOf(Promise);
-        throw new Error('batch fault after mutation');
-      }
-      return id;
-    });
-    mutating = true;
-    const batch = index.addBatch([
-      { docId: 'repair-doc', chunkIndex: 0, vector: new Float32Array(768) },
-      { docId: 'repair-doc', chunkIndex: 1, vector: new Float32Array(768) },
-    ]);
-    // Let the native failure occur, then an unrelated concurrent vector is inserted.
-    const outcome = batch.catch((error) => error);
-    await Promise.resolve();
+    h.insertedBeforeFailure = true;
+    const failure = await index
+      .addBatch([
+        { docId: 'repair-doc', chunkIndex: 0, vector: new Float32Array(768) },
+        { docId: 'repair-doc', chunkIndex: 1, vector: new Float32Array(768) },
+      ])
+      .catch((error) => error);
+    h.insertedBeforeFailure = false;
     await index.addVector(new Float32Array(768), 'other-doc', 0);
-    const failure = await outcome;
-    await index.addVector(new Float32Array(768), 'concurrent-after-rollback', 0);
     expect(failure).toBeInstanceOf(Error);
     expect(failure.message).toContain('batch fault after mutation');
+    // the concurrent writer's vector SURVIVES
     expect(index.docEntryCount('concurrent-doc')).toBe(1);
+    // the batch's own vectors are gone
     expect(index.docEntryCount('repair-doc')).toBe(0);
-    expect(index.docEntryCount('concurrent-during-insert')).toBe(1);
+    // and only the batch's own ids were rolled back
     expect(native.softDelete).toHaveBeenCalledWith(1);
     expect(native.softDelete).toHaveBeenCalledWith(2);
-    expect(native.softDelete).not.toHaveBeenCalledWith(3);
+    expect(native.softDelete).not.toHaveBeenCalledWith(0);
     expect(index.docEntryCount('other-doc')).toBe(1);
-    expect(index.docEntryCount('concurrent-after-rollback')).toBe(1);
   });
 
   test('PC-49: rolls back the actual inserted id after a tombstoned high id survives load', async () => {
@@ -328,7 +321,15 @@ describe('#409 C6: vector index boot authority', () => {
         native.liveCount.mockReturnValue(nextNativeId - deletedIds.size);
         throw new Error('native insert fault after mutation');
       }),
-      insertBatchWithProgress: vi.fn(),
+      // The native batch insert lands its id and then throws, exactly as the
+      // native call can do.
+      insertBatchWithProgress: vi.fn((vectors: Float32Array[]) => {
+        const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(nextNativeId + i)));
+        nextNativeId += vectors.length;
+        insertedIds.push(...Array.from(ids, Number));
+        native.liveCount.mockReturnValue(nextNativeId - deletedIds.size);
+        throw new Error('native insert fault after mutation');
+      }),
       nextId: nextNativeId,
       insertedIds,
       save: vi.fn(async () => undefined),
