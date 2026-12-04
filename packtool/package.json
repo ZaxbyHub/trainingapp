@@ -24,7 +24,7 @@
     "xlsx": "file:../vendor/sheetjs/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "vitest": "^5.1.1"
   }
