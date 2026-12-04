@@ -1707,6 +1707,22 @@ export class VectorIndex {
   }
 
   /**
+   * The live internal ids of one document's mapping rows, as the strings
+   * `removeEntriesByIds` accepts.
+   *
+   * A caller that SNAPSHOTS this and later removes exactly those ids
+   * replaces the set it saw, and leaves alone anything that arrived
+   * afterwards - a concurrent writer's entry for the same document.
+   */
+  docEntryIds(docId: string): string[] {
+    const ids: string[] = [];
+    for (const [internalId, metadata] of this.idMapping) {
+      if (metadata.docId === docId) ids.push(String(internalId));
+    }
+    return ids;
+  }
+
+  /**
    * Get the number of vectors in the index.
    */
   size(): number {

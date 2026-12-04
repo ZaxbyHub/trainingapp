@@ -7,6 +7,11 @@ const h = vi.hoisted(() => ({
   chunks: [] as Array<{ docId: string; chunkIndex: number; text: string; source?: string; packId?: string; packVersion?: string }>,
   docs: [] as Array<{ id: string }>,
   vectorCount: new Map<string, number>(),
+  // The document's live entries as IDS (the count above is derived from
+  // them): the repair's replacement is about WHICH entries survive, so
+  // the mock has to model ids, not a count.
+  entryIds: new Map<string, string[]>(),
+  nextEntryId: 0,
   authority: true,
   authorityListeners: [] as Array<(value: boolean) => void>,
   calls: 0,
@@ -21,6 +26,10 @@ const h = vi.hoisted(() => ({
   insertedIds: [] as string[],
   rollbackIds: [] as string[],
   concurrentInsertion: false,
+  concurrentDuringLoad: false,
+  concurrentDocId: null as string | null,
+  loadCalls: 0,
+  saves: [] as Array<Record<string, string[]>>,
   partial: false,
   addHold: null as null | (() => void),
   packEmbedCalls: 0,
@@ -32,6 +41,8 @@ const h = vi.hoisted(() => ({
     this.chunks = [];
     this.docs = [];
     this.vectorCount = new Map();
+    this.entryIds = new Map();
+    this.nextEntryId = 0;
     this.authority = true;
     this.authorityListeners = [];
     this.calls = 0;
@@ -46,6 +57,10 @@ const h = vi.hoisted(() => ({
     this.insertedIds = [];
     this.rollbackIds = [];
     this.concurrentInsertion = false;
+    this.concurrentDuringLoad = false;
+    this.concurrentDocId = null;
+    this.loadCalls = 0;
+    this.saves = [];
     this.partial = false;
     this.addHold = null;
     this.packEmbedCalls = 0;
@@ -67,34 +82,53 @@ vi.mock('./vector-index', () => ({
       listener(h.authority);
       return () => { h.authorityListeners = h.authorityListeners.filter((entry) => entry !== listener); };
     },
-    docEntryCount: (docId: string) => h.vectorCount.get(docId) ?? 0,
-    removeByDocId: vi.fn(async (docId: string) => { h.vectorCount.set(docId, 0); }),
+    docEntryCount: (docId: string) => (h.entryIds.get(docId) ?? []).length,
+    docEntryIds: (docId: string) => [...(h.entryIds.get(docId) ?? [])],
+    removeByDocId: vi.fn(async (docId: string) => {
+      h.entryIds.set(docId, []);
+      h.vectorCount.set(docId, 0);
+    }),
     addBatch: async (entries: Array<{ docId: string }>) => {
       h.activeAdds += 1;
       h.maxActiveAdds = Math.max(h.maxActiveAdds, h.activeAdds);
       if (h.addHold) await new Promise<void>((resolve) => { h.addHold = resolve; });
       const count = h.partial ? Math.max(0, entries.length - 2) : entries.length;
-      const ids = entries.slice(0, count).map((_, i) => `repair-${i}`);
+      // The ids are unique PER DOCUMENT, as the real index's internal ids
+      // are unique across the whole index.
+      const ids = entries.slice(0, count).map(() => `repair-${h.nextEntryId++}`);
       h.insertedIds.push(...ids);
       h.encodeProgress?.(entries.length, entries.length);
-      for (const entry of entries.slice(0, count)) h.vectorCount.set(entry.docId, (h.vectorCount.get(entry.docId) ?? 0) + 1);
+      entries.slice(0, count).forEach((entry, index) => {
+        const live = h.entryIds.get(entry.docId) ?? [];
+        live.push(ids[index]);
+        h.entryIds.set(entry.docId, live);
+      });
       if (h.concurrentInsertion) {
-        h.vectorCount.set(entries[0].docId, (h.vectorCount.get(entries[0].docId) ?? 0) + 1);
-        h.insertedIds.push('concurrent-1');
+        // A concurrent writer's entry for the SAME document, landing
+        // DURING the repair's own addBatch (after its removal).
+        const docId = entries[0].docId;
+        const live = h.entryIds.get(docId) ?? [];
+        live.push(`concurrent-${docId}`);
+        h.entryIds.set(docId, live);
+        h.insertedIds.push(`concurrent-${docId}`);
       }
       h.activeAdds -= 1;
       return ids;
     },
     removeEntriesByIds: vi.fn(async (ids: string[]) => {
       h.rollbackIds = ids;
-      const passIds = ids.filter((id) => id.startsWith('repair-'));
-      const concurrent = h.insertedIds.filter((id) => id.startsWith('concurrent-')).length;
-      h.insertedIds = h.insertedIds.filter((id) => !passIds.includes(id) || id.startsWith('concurrent-'));
-      for (const [docId, count] of h.vectorCount) {
-        h.vectorCount.set(docId, Math.max(concurrent, count - passIds.length));
+      const removing = new Set(ids);
+      h.insertedIds = h.insertedIds.filter((id) => !removing.has(id));
+      for (const [docId, live] of h.entryIds) {
+        const kept = live.filter((id) => !removing.has(id));
+        if (kept.length !== live.length) h.entryIds.set(docId, kept);
       }
     }),
-    save: vi.fn(async () => undefined),
+    save: vi.fn(async () => {
+      // The live set at each save: the moment a repair's replacement is
+      // complete and durable.
+      h.saves.push(Object.fromEntries([...h.entryIds].map(([docId, ids]) => [docId, [...ids]])));
+    }),
   }),
 }));
 vi.mock('./keyword-index', () => ({
@@ -107,7 +141,23 @@ vi.mock('./keyword-index', () => ({
   }),
 }));
 vi.mock('../storage/document-store', () => ({
-  loadDocuments: async () => h.docs,
+  loadDocuments: async () => {
+    // A concurrent writer adds an entry for the SAME document during the
+    // repair's own await - the window the document-wide removal used to
+    // sweep (R1). The repair loads the documents at four points: the
+    // candidate selection (BEFORE the snapshot), then after the
+    // embedding, then immediately before the removal, then after the
+    // insertion. The THIRD call is the one inside the window between the
+    // snapshot and the removal, so the insertion lands there.
+    h.loadCalls += 1;
+    if (h.concurrentDuringLoad && h.concurrentDocId !== null && h.loadCalls === 3) {
+      const live = h.entryIds.get(h.concurrentDocId) ?? [];
+      live.push('concurrent-during-load');
+      h.entryIds.set(h.concurrentDocId, live);
+      h.concurrentDocId = null;
+    }
+    return h.docs;
+  },
 }));
 vi.mock('../embeddings/embedding-service', () => ({
   getEmbeddingService: () => ({ encodeBatch: h.encode }),
@@ -129,6 +179,11 @@ import {
 beforeEach(() => h.reset());
 afterEach(() => { cleanup(); disposeUserDocReembedBoot(); });
 
+/** The number of live entries a document has (the id list is the only truth). */
+function liveCount(docId: string): number {
+  return (h.entryIds.get(docId) ?? []).length;
+}
+
 function chunks(docId: string, count: number, meta: { packId?: string } = {}) {
   return Array.from({ length: count }, (_, chunkIndex) => ({
     docId, chunkIndex, text: `${docId} chunk ${chunkIndex}`, source: 'library.pdf', ...meta,
@@ -145,8 +200,8 @@ describe('#407 user-document repair', () => {
     h.docs = [{ id: 'large-doc' }, { id: 'pack-doc' }];
     h.chunks = [...chunks('large-doc', 25), ...chunks('pack-doc', 3, { packId: 'pack-1' })];
     await boot();
-    await vi.waitFor(() => expect(h.vectorCount.get('large-doc')).toBe(25));
-    expect(h.vectorCount.get('pack-doc')).toBeUndefined();
+    await vi.waitFor(() => expect(liveCount('large-doc')).toBe(25));
+    expect(liveCount('pack-doc')).toBe(0);
     expect(h.encode).toHaveBeenCalledTimes(1);
     expect(h.encode.mock.calls[0][0]).toHaveLength(25);
   });
@@ -167,7 +222,7 @@ describe('#407 user-document repair', () => {
   test('does not initialize the model unless a repair candidate exists', async () => {
     h.docs = [{ id: 'healthy-doc' }];
     h.chunks = chunks('healthy-doc', 2);
-    h.vectorCount.set('healthy-doc', 2);
+    h.entryIds.set('healthy-doc', ['healthy-0', 'healthy-1']);
     await boot();
     expect(h.ensure).not.toHaveBeenCalled();
     expect(h.encode).not.toHaveBeenCalled();
@@ -181,22 +236,44 @@ describe('#407 user-document repair', () => {
     expect(h.ensure).not.toHaveBeenCalled();
     h.authority = true;
     h.authorityListeners.forEach((listener) => listener(true));
-    await vi.waitFor(() => expect(h.vectorCount.get('doc')).toBe(2));
+    await vi.waitFor(() => expect(liveCount('doc')).toBe(2));
     expect(h.encode).toHaveBeenCalledTimes(1);
   });
 
   test('checks exact per-document completeness and rolls back only its ids after partial insertion', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 3);
-    h.vectorCount.set('doc', 1);
+    h.entryIds.set('doc', ['stale-0']);
     h.authority = true;
     h.partial = true;
     h.concurrentInsertion = true;
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
-    expect(h.vectorCount.get('doc')).toBe(1);
+    expect(liveCount('doc')).toBe(1);
     expect(h.rollbackIds).toEqual(['repair-0']);
-    expect(h.insertedIds).toEqual(['concurrent-1']);
+    expect(h.insertedIds).toEqual(['concurrent-doc']);
+  });
+
+  test('R1: a concurrent writer\'s entry for the same document SURVIVES the repair\'s replacement', async () => {
+    // The phase-4.5 reviewer's R1: the repair replaced the document's WHOLE
+    // vector set, so a concurrent writer's vector for the SAME document was
+    // deleted with it. The concurrent writer here lands during the repair's
+    // own await (the document load), which is the window the production code
+    // really has open.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entryIds.set('doc', ['stale-0']);
+    h.concurrentDuringLoad = true;
+    h.concurrentDocId = 'doc';
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    // The save that completed the OVERLAPPING replacement: the concurrent
+    // writer's entry is still live, the repair's own two entries are live,
+    // and the entry the repair snapshotted and replaced is gone.
+    const live = h.saves[0]?.['doc'] ?? [];
+    expect(live).toContain('concurrent-during-load');
+    expect(live.filter((id) => id.startsWith('repair-'))).toHaveLength(2);
+    expect(live).not.toContain('stale-0');
   });
 
   test('coalesces overlapping repair requests into one single-flight pass', async () => {
@@ -267,7 +344,7 @@ describe('#407 user-document repair', () => {
     registerUserDocReembedBoot({ ensureEmbeddingReady: h.ensure });
     await vi.waitFor(() => expect(progress.length).toBeGreaterThan(0));
     finishFirst([new Float32Array(768)]);
-    await vi.waitFor(() => expect(h.vectorCount.get('doc-b')).toBe(1));
+    await vi.waitFor(() => expect(liveCount('doc-b')).toBe(1));
     expect(progress).toContain(0);
     expect(progress.every((value, index) => index === 0 || value >= progress[index - 1])).toBe(true);
     unsubscribe();

@@ -58,7 +58,12 @@ async function runPass(runGeneration: number): Promise<void> {
   const candidates = docIds.flatMap((docId) => {
     if (!storedIds.has(docId)) return [];
     const chunks = chunksForDocument(docId).filter((chunk) => !chunk.packId);
-    return chunks.length > 0 && vector.docEntryCount(docId) !== chunks.length ? [{ docId, chunks }] : [];
+    if (chunks.length === 0 || vector.docEntryCount(docId) === chunks.length) return [];
+    // R1: the entries this repair replaces are the ones it SEES now, so
+    // they are snapshotted now. An entry a concurrent writer adds for the
+    // same document AFTER this point is not in the snapshot, and the
+    // replacement below leaves it alone.
+    return [{ docId, chunks, staleIds: vector.docEntryIds(docId) }];
   });
   if (candidates.length === 0) {
     publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
@@ -73,7 +78,7 @@ async function runPass(runGeneration: number): Promise<void> {
   const totalChunks = candidates.reduce((sum, candidate) => sum + candidate.chunks.length, 0);
   let completedChunks = 0;
   for (let candidateIndex = 0; candidateIndex < candidateCount; candidateIndex += 1) {
-    const { docId, chunks } = candidates[candidateIndex];
+    const { docId, chunks, staleIds } = candidates[candidateIndex];
     publish({ status: 'running', progress: Math.round((completedChunks / totalChunks) * 100), message: `Restoring search vectors for ${docId}`, error: null, work: { done: completedChunks, total: totalChunks, docId } });
     const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number) => {
       const cumulativeDone = completedChunks + done;
@@ -97,14 +102,23 @@ async function runPass(runGeneration: number): Promise<void> {
     let insertedIds: string[] = [];
     try {
       if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId)) continue;
-      // Remove only if some old vectors exist; a missing mapping is the repair case.
-      if (vector.docEntryCount(docId) > 0) {
-        await vector.removeByDocId(docId);
+      // Remove EXACTLY the entries snapshotted at the candidate selection
+      // (R1): a document-wide removal would also delete a concurrent
+      // writer's vector for this document, which arrived after the
+      // snapshot and is not this repair's to remove.
+      if (staleIds.length > 0) {
+        await vector.removeEntriesByIds(staleIds);
         if (!vector.isMappingAuthoritative()) {
           publish({ status: 'failed', progress: 0, message: null, error: 'Mapping authority changed during vector repair.', work: null });
           return;
         }
       }
+      // The entries that survived the removal are NOT this repair's: they
+      // belong to a concurrent writer for the same document, and the repair
+      // leaves them alone (R1). They are captured by ID so the completeness
+      // assertion below compares sets, not counts, and a writer that lands
+      // mid-window cannot make the check fail on a count alone.
+      const preservedIds = vector.docEntryIds(docId);
       insertedIds = await vector.addBatch(entries);
       const beforeSaveDocs = await loadDocuments();
       if (!beforeSaveDocs.some((doc) => doc.id === docId) || !vector.isMappingAuthoritative()) {
@@ -112,8 +126,22 @@ async function runPass(runGeneration: number): Promise<void> {
         insertedIds = [];
         continue;
       }
-      if (vector.docEntryCount(docId) !== chunks.length) {
-        throw new Error(`Incomplete vector repair for ${docId}: expected ${chunks.length}, found ${vector.docEntryCount(docId)}`);
+      // The COMPLETENESS of the re-embedded set (the approved algorithm's
+      // success assertion), EXACT and set-based: the repair inserted one
+      // vector per chunk, and the document's live entries are exactly its
+      // own insertions plus the concurrent writer's preserved entries. Any
+      // other live entry is leftover state the repair does not account for,
+      // and fails the pass as before.
+      const inserted = new Set(insertedIds);
+      const liveIds = vector.docEntryIds(docId);
+      const foreignIds = liveIds.filter((id) => !inserted.has(id));
+      const preserved = new Set(preservedIds);
+      if (
+        insertedIds.length !== chunks.length
+        || foreignIds.length !== preserved.size
+        || foreignIds.some((id) => !preserved.has(id))
+      ) {
+        throw new Error(`Incomplete vector repair for ${docId}: expected ${chunks.length}, inserted ${insertedIds.length}, live ${liveIds.length}`);
       }
       await vector.save();
     } catch (error) {
