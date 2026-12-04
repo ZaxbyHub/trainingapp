@@ -26,7 +26,7 @@ const state = vi.hoisted(() => ({
   repairVectorCount: new Map<string, number>(),
   // The repair snapshots a document's entry IDS and removes exactly those,
   // so the mock models ids (the count is derived from them).
-  repairEntryIds: new Map<string, string[]>(),
+  repairEntries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
   encodeBatch: vi.fn(),
   repairRegistered: false,
 }));
@@ -83,31 +83,34 @@ vi.mock('./lib/search/vector-index', () => ({
     isReady: () => true,
     isMappingAuthoritative: () => true,
     onMappingAuthority: (listener: (authoritative: boolean) => void) => { listener(true); return () => undefined; },
-    docEntryCount: (docId: string) => (state.repairEntryIds.get(docId) ?? []).length,
-    docEntryIds: (docId: string) => [...(state.repairEntryIds.get(docId) ?? [])],
-    addBatch: vi.fn(async (entries: Array<{ docId: string }>) => {
+    // The repair replaces the entries that cover the chunks it re-embeds
+    // and leaves the others alone, so the mock models the chunk index each
+    // entry covers (the count is derived from them).
+    docEntryCount: (docId: string) => (state.repairEntries.get(docId) ?? []).length,
+    docEntries: (docId: string) => (state.repairEntries.get(docId) ?? []).map((entry) => ({ ...entry })),
+    addBatch: vi.fn(async (entries: Array<{ docId: string; chunkIndex: number }>) => {
       const ids: string[] = [];
       for (const [index, entry] of entries.entries()) {
         const id = `repair-${entry.docId}-${index}`;
         ids.push(id);
-        const live = state.repairEntryIds.get(entry.docId) ?? [];
-        live.push(id);
-        state.repairEntryIds.set(entry.docId, live);
+        const live = state.repairEntries.get(entry.docId) ?? [];
+        live.push({ id, chunkIndex: entry.chunkIndex });
+        state.repairEntries.set(entry.docId, live);
       }
-      for (const [docId, live] of state.repairEntryIds) state.repairVectorCount.set(docId, live.length);
+      for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
       return ids;
     }),
     removeByDocId: vi.fn(async (docId: string) => {
-      state.repairEntryIds.set(docId, []);
+      state.repairEntries.set(docId, []);
       state.repairVectorCount.set(docId, 0);
     }),
     removeEntriesByIds: vi.fn(async (ids: string[]) => {
       const removing = new Set(ids);
-      for (const [docId, live] of state.repairEntryIds) {
-        const kept = live.filter((id) => !removing.has(id));
-        if (kept.length !== live.length) state.repairEntryIds.set(docId, kept);
+      for (const [docId, live] of state.repairEntries) {
+        const kept = live.filter((entry) => !removing.has(entry.id));
+        if (kept.length !== live.length) state.repairEntries.set(docId, kept);
       }
-      for (const [docId, live] of state.repairEntryIds) state.repairVectorCount.set(docId, live.length);
+      for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
     }),
     save: vi.fn(async () => undefined),
   }),
@@ -242,7 +245,7 @@ beforeEach(() => {
   state.repairDocs = [];
   state.repairChunks = [];
   state.repairVectorCount = new Map();
-  state.repairEntryIds = new Map();
+  state.repairEntries = new Map();
   state.encodeBatch.mockReset().mockImplementation(async (texts: string[]) => texts.map(() => new Float32Array(768)));
 });
 afterEach(() => {

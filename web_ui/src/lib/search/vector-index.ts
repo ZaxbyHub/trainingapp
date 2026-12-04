@@ -1707,19 +1707,22 @@ export class VectorIndex {
   }
 
   /**
-   * The live internal ids of one document's mapping rows, as the strings
-   * `removeEntriesByIds` accepts.
+   * The live entries of one document, each with the chunk index it covers.
    *
-   * A caller that SNAPSHOTS this and later removes exactly those ids
-   * replaces the set it saw, and leaves alone anything that arrived
-   * afterwards - a concurrent writer's entry for the same document.
+   * The id is the internal id as the string `removeEntriesByIds` accepts.
+   * The CHUNK INDEX is what says which chunk an entry covers, so a caller
+   * can tell the entries it replaces (the chunks it re-embeds) from the
+   * entries it must leave alone (a concurrent writer's entry for a chunk
+   * this document does not have).
    */
-  docEntryIds(docId: string): string[] {
-    const ids: string[] = [];
+  docEntries(docId: string): Array<{ id: string; chunkIndex: number }> {
+    const entries: Array<{ id: string; chunkIndex: number }> = [];
     for (const [internalId, metadata] of this.idMapping) {
-      if (metadata.docId === docId) ids.push(String(internalId));
+      if (metadata.docId === docId) {
+        entries.push({ id: String(internalId), chunkIndex: metadata.chunkIndex });
+      }
     }
-    return ids;
+    return entries;
   }
 
   /**

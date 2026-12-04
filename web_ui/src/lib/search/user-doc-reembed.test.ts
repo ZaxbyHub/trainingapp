@@ -7,11 +7,21 @@ const h = vi.hoisted(() => ({
   chunks: [] as Array<{ docId: string; chunkIndex: number; text: string; source?: string; packId?: string; packVersion?: string }>,
   docs: [] as Array<{ id: string }>,
   vectorCount: new Map<string, number>(),
-  // The document's live entries as IDS (the count above is derived from
-  // them): the repair's replacement is about WHICH entries survive, so
-  // the mock has to model ids, not a count.
-  entryIds: new Map<string, string[]>(),
+  // The document's live ENTRIES: the id and the CHUNK INDEX the entry
+  // covers. The repair replaces the entries that cover the chunks it
+  // re-embeds and leaves the others alone, so the mock has to model the
+  // chunk index, not a bare id or a count.
+  entries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
   nextEntryId: 0,
+  // The chunk index a concurrent writer's entry covers: one the keyword
+  // index does NOT hold, because that is the vector the repair could
+  // never re-create.
+  foreignChunkIndex: 99,
+  // The index allocates ids from a cursor that can reuse a freed slot,
+  // so the batch that re-embeds a document can land on the ids the
+  // removal just freed.
+  reuseRemovedIds: false,
+  lastRemovedIds: [] as string[],
   authority: true,
   authorityListeners: [] as Array<(value: boolean) => void>,
   calls: 0,
@@ -28,6 +38,11 @@ const h = vi.hoisted(() => ({
   concurrentInsertion: false,
   concurrentDuringLoad: false,
   concurrentDocId: null as string | null,
+  // PC-81: the ids `addBatch` reports but does not actually leave live.
+  dropInserted: false,
+  // PC-82: an entry that lands AFTER the survivor snapshot (i.e. during
+  // the repair's own `addBatch` await).
+  concurrentAfterSnapshot: false,
   loadCalls: 0,
   saves: [] as Array<Record<string, string[]>>,
   partial: false,
@@ -41,8 +56,11 @@ const h = vi.hoisted(() => ({
     this.chunks = [];
     this.docs = [];
     this.vectorCount = new Map();
-    this.entryIds = new Map();
+    this.entries = new Map();
     this.nextEntryId = 0;
+    this.foreignChunkIndex = 99;
+    this.reuseRemovedIds = false;
+    this.lastRemovedIds = [];
     this.authority = true;
     this.authorityListeners = [];
     this.calls = 0;
@@ -59,6 +77,8 @@ const h = vi.hoisted(() => ({
     this.concurrentInsertion = false;
     this.concurrentDuringLoad = false;
     this.concurrentDocId = null;
+    this.dropInserted = false;
+    this.concurrentAfterSnapshot = false;
     this.loadCalls = 0;
     this.saves = [];
     this.partial = false;
@@ -82,52 +102,74 @@ vi.mock('./vector-index', () => ({
       listener(h.authority);
       return () => { h.authorityListeners = h.authorityListeners.filter((entry) => entry !== listener); };
     },
-    docEntryCount: (docId: string) => (h.entryIds.get(docId) ?? []).length,
-    docEntryIds: (docId: string) => [...(h.entryIds.get(docId) ?? [])],
+    docEntryCount: (docId: string) => (h.entries.get(docId) ?? []).length,
+    docEntries: (docId: string) => (h.entries.get(docId) ?? []).map((entry) => ({ ...entry })),
     removeByDocId: vi.fn(async (docId: string) => {
-      h.entryIds.set(docId, []);
+      h.entries.set(docId, []);
       h.vectorCount.set(docId, 0);
     }),
-    addBatch: async (entries: Array<{ docId: string }>) => {
+    addBatch: async (entries: Array<{ docId: string; chunkIndex: number }>) => {
       h.activeAdds += 1;
       h.maxActiveAdds = Math.max(h.maxActiveAdds, h.activeAdds);
       if (h.addHold) await new Promise<void>((resolve) => { h.addHold = resolve; });
       const count = h.partial ? Math.max(0, entries.length - 2) : entries.length;
       // The ids are unique PER DOCUMENT, as the real index's internal ids
-      // are unique across the whole index.
-      const ids = entries.slice(0, count).map(() => `repair-${h.nextEntryId++}`);
+      // are unique across the whole index - UNLESS the index reuses the
+      // slot the removal just freed, which it does: its ids come from a
+      // cursor that can hand back a freed id.
+      const reused = h.reuseRemovedIds ? h.lastRemovedIds.slice(0, count) : [];
+      const ids = entries.slice(0, count).map((_, index) => reused[index] ?? `repair-${h.nextEntryId++}`);
       h.insertedIds.push(...ids);
       h.encodeProgress?.(entries.length, entries.length);
       entries.slice(0, count).forEach((entry, index) => {
-        const live = h.entryIds.get(entry.docId) ?? [];
-        live.push(ids[index]);
-        h.entryIds.set(entry.docId, live);
+        const live = h.entries.get(entry.docId) ?? [];
+        live.push({ id: ids[index], chunkIndex: entry.chunkIndex });
+        h.entries.set(entry.docId, live);
       });
       if (h.concurrentInsertion) {
         // A concurrent writer's entry for the SAME document, landing
         // DURING the repair's own addBatch (after its removal).
         const docId = entries[0].docId;
-        const live = h.entryIds.get(docId) ?? [];
-        live.push(`concurrent-${docId}`);
-        h.entryIds.set(docId, live);
+        const live = h.entries.get(docId) ?? [];
+        live.push({ id: `concurrent-${docId}`, chunkIndex: h.foreignChunkIndex });
+        h.entries.set(docId, live);
         h.insertedIds.push(`concurrent-${docId}`);
       }
       h.activeAdds -= 1;
+      if (h.dropInserted) {
+        // PC-81: the insertions are reported but do not stay live.
+        for (const docId of new Set(entries.slice(0, count).map((entry) => entry.docId))) {
+          h.entries.set(docId, []);
+        }
+      }
+      if (h.concurrentAfterSnapshot) {
+        // PC-82: a writer lands AFTER the survivor snapshot - an ARRIVAL.
+        // It lands ONCE: an entry that has been added does not reappear
+        // on a later call.
+        h.concurrentAfterSnapshot = false;
+        const docId = entries[0].docId;
+        const live = h.entries.get(docId) ?? [];
+        live.push({ id: 'concurrent-after-snapshot', chunkIndex: h.foreignChunkIndex });
+        h.entries.set(docId, live);
+      }
       return ids;
     },
     removeEntriesByIds: vi.fn(async (ids: string[]) => {
       h.rollbackIds = ids;
+      h.lastRemovedIds = [...ids];
       const removing = new Set(ids);
       h.insertedIds = h.insertedIds.filter((id) => !removing.has(id));
-      for (const [docId, live] of h.entryIds) {
-        const kept = live.filter((id) => !removing.has(id));
-        if (kept.length !== live.length) h.entryIds.set(docId, kept);
+      for (const [docId, live] of h.entries) {
+        const kept = live.filter((entry) => !removing.has(entry.id));
+        if (kept.length !== live.length) h.entries.set(docId, kept);
       }
     }),
     save: vi.fn(async () => {
       // The live set at each save: the moment a repair's replacement is
       // complete and durable.
-      h.saves.push(Object.fromEntries([...h.entryIds].map(([docId, ids]) => [docId, [...ids]])));
+      h.saves.push(
+        Object.fromEntries([...h.entries].map(([docId, entries]) => [docId, entries.map((entry) => entry.id)])),
+      );
     }),
   }),
 }));
@@ -151,9 +193,9 @@ vi.mock('../storage/document-store', () => ({
     // snapshot and the removal, so the insertion lands there.
     h.loadCalls += 1;
     if (h.concurrentDuringLoad && h.concurrentDocId !== null && h.loadCalls === 3) {
-      const live = h.entryIds.get(h.concurrentDocId) ?? [];
-      live.push('concurrent-during-load');
-      h.entryIds.set(h.concurrentDocId, live);
+      const live = h.entries.get(h.concurrentDocId) ?? [];
+      live.push({ id: 'concurrent-during-load', chunkIndex: h.foreignChunkIndex });
+      h.entries.set(h.concurrentDocId, live);
       h.concurrentDocId = null;
     }
     return h.docs;
@@ -181,7 +223,7 @@ afterEach(() => { cleanup(); disposeUserDocReembedBoot(); });
 
 /** The number of live entries a document has (the id list is the only truth). */
 function liveCount(docId: string): number {
-  return (h.entryIds.get(docId) ?? []).length;
+  return (h.entries.get(docId) ?? []).length;
 }
 
 function chunks(docId: string, count: number, meta: { packId?: string } = {}) {
@@ -222,7 +264,10 @@ describe('#407 user-document repair', () => {
   test('does not initialize the model unless a repair candidate exists', async () => {
     h.docs = [{ id: 'healthy-doc' }];
     h.chunks = chunks('healthy-doc', 2);
-    h.entryIds.set('healthy-doc', ['healthy-0', 'healthy-1']);
+    h.entries.set('healthy-doc', [
+      { id: 'healthy-0', chunkIndex: 0 },
+      { id: 'healthy-1', chunkIndex: 1 },
+    ]);
     await boot();
     expect(h.ensure).not.toHaveBeenCalled();
     expect(h.encode).not.toHaveBeenCalled();
@@ -243,7 +288,7 @@ describe('#407 user-document repair', () => {
   test('checks exact per-document completeness and rolls back only its ids after partial insertion', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 3);
-    h.entryIds.set('doc', ['stale-0']);
+    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0 }]);
     h.authority = true;
     h.partial = true;
     h.concurrentInsertion = true;
@@ -259,21 +304,112 @@ describe('#407 user-document repair', () => {
     // vector set, so a concurrent writer's vector for the SAME document was
     // deleted with it. The concurrent writer here lands during the repair's
     // own await (the document load), which is the window the production code
-    // really has open.
+    // really has open - and it lands BEFORE the removal, so even the
+    // replacement's own window could have swept it.
+    //
+    // The writer's entry covers a chunk the keyword index does NOT hold: it
+    // is the one vector the repair could never re-create, because it has
+    // no text for that chunk.
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
-    h.entryIds.set('doc', ['stale-0']);
+    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0 }]);
     h.concurrentDuringLoad = true;
     h.concurrentDocId = 'doc';
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
     // The save that completed the OVERLAPPING replacement: the concurrent
     // writer's entry is still live, the repair's own two entries are live,
-    // and the entry the repair snapshotted and replaced is gone.
+    // and the entry the repair replaced is gone.
     const live = h.saves[0]?.['doc'] ?? [];
     expect(live).toContain('concurrent-during-load');
     expect(live.filter((id) => id.startsWith('repair-'))).toHaveLength(2);
     expect(live).not.toContain('stale-0');
+  });
+
+  test('the repair reuses the ids its removal freed, and does not fail because of it', async () => {
+    // The index allocates ids from a cursor that can reuse a freed slot
+    // (the repository's own KEY invariant: `addBatch - KEY: uses
+    // startId = liveCount()`), so the batch that re-embeds a document can
+    // land on the very ids the removal just freed. A removed id is then
+    // live again - as the repair's OWN new vector - and an assertion that
+    // reads "a removed id must not be live" fails a CORRECT repair and
+    // rolls back its work. The first version of the fix did exactly that.
+    h.docs = [{ id: 'doc' }];
+    // The document's third chunk has no vector, so the repair runs.
+    h.chunks = chunks('doc', 3);
+    h.entries.set('doc', [
+      { id: 'stale-0', chunkIndex: 0 },
+      { id: 'stale-1', chunkIndex: 1 },
+    ]);
+    h.reuseRemovedIds = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    // The re-embedding landed on the freed ids - the cursor handed them
+    // back - and the repair accepted it: the document's three chunks are
+    // covered and the pass did not fail.
+    const live = h.saves[0]?.['doc'] ?? [];
+    expect(live).toHaveLength(3);
+    expect(live.slice(0, 2)).toEqual(['stale-0', 'stale-1']);
+    expect(getUserDocReembedState().error).toBeNull();
+  });
+
+  test('a document whose chunks are all covered is not a repair candidate, even with a concurrent writer\'s extra entry', async () => {
+    // The detection is COVERAGE, not the entry COUNT. A concurrent
+    // writer's extra entry must not make the document look like it needs
+    // repair again - otherwise every pass would re-embed it for ever,
+    // and the writer's entry would be replaced by the second pass.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [
+      { id: 'live-0', chunkIndex: 0 },
+      { id: 'live-1', chunkIndex: 1 },
+      { id: 'concurrent-extra', chunkIndex: h.foreignChunkIndex },
+    ]);
+    await boot();
+    expect(h.ensure).not.toHaveBeenCalled();
+    expect(h.encode).not.toHaveBeenCalled();
+    expect(h.saves).toEqual([]);
+    // The writer's entry is untouched.
+    expect(h.entries.get('doc')).toHaveLength(3);
+  });
+
+  test('PC-81: the repair FAILS when a vector it embedded is not live', async () => {
+    // The completeness assertion must be two-directional: the repair
+    // embedded one vector per chunk AND every one of them is still live.
+    // The old count-based assertion caught this; the first version of the
+    // set-based assertion did not, and let the pass publish completion.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.dropInserted = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toContain('Incomplete vector repair');
+    expect(liveCount('doc')).toBe(0);
+  });
+
+  test('PC-82: a writer landing after the survivor snapshot does NOT fail the repair', async () => {
+    // An entry that arrives after the snapshot is neither the repair's
+    // insertion nor a stale entry. Constraining it would fail a correct
+    // repair and roll back its work - the exact regression the fix
+    // exists to remove.
+    //
+    // The promise is NOT that the arrival outlives the WHOLE repair: the
+    // repair replaces a document's vector set, so an entry that was live
+    // when a LATER pass began is replaced by that pass. What is promised
+    // is that the OVERLAPPING replacement does not delete it, and that
+    // its arrival does not fail the repair.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.concurrentAfterSnapshot = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    // The overlapping replacement did NOT delete the arrival: it is live
+    // in the set the first save persists.
+    expect(h.saves[0]?.['doc'] ?? []).toContain('concurrent-after-snapshot');
+    // And the repair kept its own insertions: a rollback would have set
+    // the status to 'failed'.
+    expect(getUserDocReembedState().error).toBeNull();
+    expect((h.saves[0]?.['doc'] ?? []).filter((id) => id.startsWith('repair-'))).toHaveLength(2);
   });
 
   test('coalesces overlapping repair requests into one single-flight pass', async () => {

@@ -365,10 +365,12 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntryCount('doc-b')).toBe(1);
   });
 
-  test('docEntryIds returns the live entry ids of one document, and a snapshot of them can be removed exactly', async () => {
-    // The user-document repair SNAPSHOOTS a document's entry ids and later
-    // removes exactly that snapshot, so a concurrent writer's entry for the
-    // same document survives the replacement (the phase-4.5 reviewer's R1).
+  test('docEntries returns the live entries of one document with their chunk indices, and a snapshot of them can be removed exactly', async () => {
+    // The user-document repair takes a document's live ENTRIES - the id and
+    // the chunk index each covers - and later removes exactly the entries
+    // that cover the chunks it re-embeds, so a concurrent writer's entry for
+    // a chunk the document does not have survives the replacement (the
+    // phase-4.5 reviewer's R1).
     const index = VectorIndex.getInstance();
     h.loadQueue = [Promise.resolve(null)];
     await index.initialize();
@@ -377,23 +379,26 @@ describe('#409 C6: vector index boot authority', () => {
       { docId: 'doc-a', chunkIndex: 1, vector: new Float32Array(768) },
       { docId: 'doc-b', chunkIndex: 0, vector: new Float32Array(768) },
     ]);
-    expect(index.docEntryIds('doc-a')).toEqual([inserted[0], inserted[1]]);
-    expect(index.docEntryIds('doc-b')).toEqual([inserted[2]]);
-    expect(index.docEntryIds('doc-unknown')).toEqual([]);
-    expect(index.docEntryIds('doc-a')).toHaveLength(index.docEntryCount('doc-a'));
+    expect(index.docEntries('doc-a')).toEqual([
+      { id: inserted[0], chunkIndex: 0 },
+      { id: inserted[1], chunkIndex: 1 },
+    ]);
+    expect(index.docEntries('doc-b')).toEqual([{ id: inserted[2], chunkIndex: 0 }]);
+    expect(index.docEntries('doc-unknown')).toEqual([]);
+    expect(index.docEntries('doc-a')).toHaveLength(index.docEntryCount('doc-a'));
 
     // The SNAPSHOT is taken first - that is the repair's order - and a
     // concurrent writer's entry arrives after it.
-    const snapshot = index.docEntryIds('doc-a');
+    const snapshot = index.docEntries('doc-a');
     const concurrent = await index.addBatch([
       { docId: 'doc-a', chunkIndex: 2, vector: new Float32Array(768) },
     ]);
-    expect(snapshot).not.toContain(concurrent[0]);
-    expect(index.docEntryIds('doc-a')).toContain(concurrent[0]);
+    expect(snapshot.map((entry) => entry.id)).not.toContain(concurrent[0]);
+    expect(index.docEntries('doc-a').map((entry) => entry.id)).toContain(concurrent[0]);
 
     // Removing the snapshot leaves the concurrent writer's entry live.
-    await index.removeEntriesByIds(snapshot);
-    expect(index.docEntryIds('doc-a')).toEqual([concurrent[0]]);
+    await index.removeEntriesByIds(snapshot.map((entry) => entry.id));
+    expect(index.docEntries('doc-a').map((entry) => entry.id)).toEqual([concurrent[0]]);
     expect(index.docEntryCount('doc-a')).toBe(1);
     expect(index.docEntryCount('doc-b')).toBe(1);
   });
