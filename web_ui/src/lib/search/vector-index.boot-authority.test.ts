@@ -16,6 +16,15 @@ const h = vi.hoisted(() => ({
   // drops the FIRST input (the shipped edgevec 0.6.0, at the production
   // dimension and configuration). The mock reproduces exactly that.
   batchUnderDelivers: false,
+  // The Nth single insert faults AFTER it advanced the native's cursor and
+  // recorded the id - the repository's own batch-path mock models the same
+  // shape (`insertedBeforeFailure`), and the fallback's sequential inserts
+  // have to survive it.
+  failInsertAtCall: null as number | null,
+  // The persisted snapshot is ABSENT: the save merge builds a fresh
+  // baseline (the real `EdgeVec.load` either resolves an instance or
+  // rejects - it never resolves null).
+  loadNotFound: false,
   mapping: [] as Array<{ id: number; docId: string; chunkIndex: number }>,
   setMappingRead: undefined as undefined | (() => void),
   reset() {
@@ -26,6 +35,8 @@ const h = vi.hoisted(() => ({
     this.failSnapshotLoad = false;
     this.insertedBeforeFailure = false;
     this.batchUnderDelivers = false;
+    this.failInsertAtCall = null;
+    this.loadNotFound = false;
     this.mapping = [];
     this.setMappingRead = undefined;
   },
@@ -41,7 +52,7 @@ vi.mock('../storage/cross-tab-channel', () => ({
   }),
 }));
 
-const edgeInstances: Array<{ free: ReturnType<typeof vi.fn>; liveCount: ReturnType<typeof vi.fn>; softDelete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; insertBatchWithProgress: ReturnType<typeof vi.fn>; nextId: number; insertedIds: number[] }> = [];
+const edgeInstances: Array<{ free: ReturnType<typeof vi.fn>; liveCount: ReturnType<typeof vi.fn>; softDelete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; insertBatchWithProgress: ReturnType<typeof vi.fn>; nextId: number; insertedIds: number[]; insertCalls: number }> = [];
 vi.mock('edgevec', () => {
   const init = vi.fn(async () => {
     if (h.failWasmInit) throw new Error('wasm boot failed');
@@ -51,20 +62,28 @@ vi.mock('edgevec', () => {
     if (h.failSnapshotLoad) {
       throw new Error('corrupt snapshot');
     }
+    if (h.loadNotFound) {
+      throw new Error('index not found');
+    }
     return h.loadQueue.shift() ?? null;
   });
   const EdgeVec = vi.fn(function () {
     const instance = {
       free: vi.fn(),
       nextId: 0,
+      insertCalls: 0,
       deletedIds: new Set<number>(),
       liveCount: vi.fn(function (this: { nextId: number; deletedIds: Set<number> }) { return this.nextId - this.deletedIds.size; }),
       softDelete: vi.fn(function (this: { deletedIds: Set<number> }, id: number) { this.deletedIds.add(id); return true; }),
       canInsert: vi.fn(() => true),
-      insert: vi.fn(function (this: { nextId: number; insertedIds: number[] }) {
+      insert: vi.fn(function (this: { nextId: number; insertedIds: number[]; insertCalls: number }) {
         const id = this.nextId++;
         this.insertedIds.push(id);
+        const call = this.insertCalls++;
         if (h.insertedBeforeFailure && id === 1) throw new Error('batch fault after mutation');
+        if (h.failInsertAtCall !== null && call === h.failInsertAtCall) {
+          throw new Error('sequential insert fault after mutation');
+        }
         return id;
       }),
       // The NATIVE batch insert, modelled the way the real one allocates: the
@@ -80,13 +99,13 @@ vi.mock('edgevec', () => {
           const ids = BigUint64Array.from(landed.map((_, i) => BigInt(instance.nextId + 1 + i)));
           instance.nextId += vectors.length;
           instance.insertedIds.push(...Array.from(ids, Number));
-          return { inserted: landed.length, ids, free: vi.fn() };
+          return { inserted: landed.length, total: vectors.length, ids, free: vi.fn() };
         }
         const ids = BigUint64Array.from(vectors.map((_, i) => BigInt(instance.nextId + i)));
         instance.nextId += vectors.length;
         instance.insertedIds.push(...Array.from(ids, Number));
         if (h.insertedBeforeFailure) throw new Error('batch fault after mutation');
-        return { inserted: vectors.length, ids, free: vi.fn() };
+        return { inserted: vectors.length, total: vectors.length, ids, free: vi.fn() };
       }),
       insertedIds: [] as number[],
       save: vi.fn(async () => undefined),
@@ -416,6 +435,63 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntries('doc-a').map((entry) => entry.id)).toEqual([concurrent[0]]);
     expect(index.docEntryCount('doc-a')).toBe(1);
     expect(index.docEntryCount('doc-b')).toBe(1);
+  });
+
+  test('the save merge persists EVERY chunk when the native batch under-delivers', async () => {
+    // The merge PERSISTS the index, so an under-delivery there loses the
+    // vectors it was meant to save - and the mapping it writes is short AND
+    // misattributed, because the ids it reports belong to the SECOND and
+    // THIRD inputs. The repair's completeness assertion runs BEFORE the
+    // save, so nothing upstream of the merge would notice.
+    const index = VectorIndex.getInstance();
+    h.batchUnderDelivers = true;
+    h.loadNotFound = true;
+    await index.initialize();
+    await index.addBatch([
+      { docId: 'doc-a', chunkIndex: 0, vector: new Float32Array(768).fill(0.1) },
+      { docId: 'doc-a', chunkIndex: 1, vector: new Float32Array(768).fill(0.2) },
+      { docId: 'doc-a', chunkIndex: 2, vector: new Float32Array(768).fill(0.3) },
+    ]);
+    await index.save();
+    // Every chunk survived the merge, each mapped to its own chunk index.
+    expect(index.docEntryCount('doc-a')).toBe(3);
+    expect(index.docEntries('doc-a').map((entry) => entry.chunkIndex)).toEqual([0, 1, 2]);
+  });
+
+  test('a sequential insert that faults after allocating leaves no batch vector live', async () => {
+    // The native advanced its cursor and recorded the id, then threw. The
+    // fallback's sequential inserts must account for that id: no vector of
+    // the failed batch may be left live, and the class's id cursor must
+    // stay in step with the native's - a cursor that lagged would make a
+    // LATER failed batch roll back ids from the wrong starting point.
+    const index = VectorIndex.getInstance();
+    h.batchUnderDelivers = true;
+    // The second sequential insert faults.
+    h.failInsertAtCall = 1;
+    h.loadQueue = [Promise.resolve(null)];
+    await index.initialize();
+    await expect(
+      index.addBatch([
+        { docId: 'doc-a', chunkIndex: 0, vector: new Float32Array(768).fill(0.1) },
+        { docId: 'doc-a', chunkIndex: 1, vector: new Float32Array(768).fill(0.2) },
+        { docId: 'doc-a', chunkIndex: 2, vector: new Float32Array(768).fill(0.3) },
+      ]),
+    ).rejects.toThrow();
+    // Nothing of the failed batch is mapped.
+    expect(index.docEntryCount('doc-a')).toBe(0);
+    // The native's ids were all removed: the ones the fallback landed and
+    // the one the failing insert had allocated.
+    const instance = edgeInstances[edgeInstances.length - 1] as unknown as {
+      insertedIds: number[];
+      deletedIds: Set<number>;
+      nextId: number;
+    };
+    for (const id of instance.insertedIds) {
+      expect(instance.deletedIds.has(id)).toBe(true);
+    }
+    // And the class's cursor is the native's.
+    const internals = index as unknown as { nextInternalId: number };
+    expect(internals.nextInternalId).toBe(instance.nextId);
   });
 
   test('addBatch delivers EVERY vector, and maps each entry to its own id, when the native batch under-delivers', async () => {

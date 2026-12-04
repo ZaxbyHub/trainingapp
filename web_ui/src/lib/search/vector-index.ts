@@ -356,6 +356,113 @@ export class VectorIndex {
   }
 
   /**
+   * Insert a batch of vectors into an EdgeVec instance and return the ids
+   * they landed, in the order of the inputs.
+   *
+   * The native batch insert can UNDER-DELIVER: edgevec 0.6.0's
+   * `insertBatchWithProgress` lands N-1 of N vectors and DROPS THE FIRST
+   * input (executed against the shipped WASM at the production dimension
+   * and configuration: a batch of 3 lands 2, and a search for each input
+   * shows the ids belong to the SECOND and THIRD inputs), so the ids it
+   * reports do not correspond to the inputs they are about to be mapped
+   * to. A document's last chunk would lose its vector, and every chunk's
+   * metadata would be attached to the NEXT chunk's vector.
+   *
+   * So the count is VERIFIED, and a shortfall is repaired by rolling back
+   * what the native landed and inserting the batch one vector at a time -
+   * which lands every input, in order, with its own id. The repair
+   * assumes nothing about WHICH input the native dropped, so it is
+   * correct for any shortfall.
+   *
+   * BOTH callers use this: the live index's `addBatch` and the save
+   * merge's baseline insert, which PERSISTS the index - an
+   * under-delivery there loses the vectors it was meant to save.
+   *
+   * The live instance's id CURSOR is maintained here, because the native
+   * consumes ids the class never sees: it consumed `result.total` ids
+   * (the input count, the dropped one included), and a failed insert can
+   * consume one more. A cursor that lagged behind the native's would
+   * make a later failed batch roll back ids from the wrong starting
+   * point.
+   */
+  private insertBatchVerified(target: EdgeVec, vectors: Float32Array[]): number[] {
+    const isLive = target === this.index;
+    const cursorBefore = this.nextInternalId;
+    const result = target.insertBatchWithProgress(vectors, () => undefined);
+    const landed: number[] = [];
+    for (let j = 0; j < result.inserted; j += 1) landed.push(Number(result.ids[j]));
+    if (isLive) {
+      // The native consumes ONE ID PER INPUT - the dropped one included, so
+      // the ids it reports start one above the cursor. The consumed count is
+      // therefore the input count, and the class's cursor must advance past
+      // all of them, or a later failed batch would roll back ids from the
+      // wrong starting point.
+      this.nextInternalId = Math.max(this.nextInternalId, cursorBefore + vectors.length);
+    }
+    if (result.inserted === vectors.length) {
+      result.free();
+      return landed;
+    }
+    console.warn(
+      `[VectorIndex] The native batch insert landed ${result.inserted} of ${vectors.length}`
+      + ' vectors; inserting them one at a time instead.',
+    );
+    for (const id of landed) {
+      try {
+        target.softDelete(id);
+      } catch (rollbackError) {
+        console.warn(`[VectorIndex] Failed to roll back the batch's internal id ${id}.`, rollbackError);
+      }
+    }
+    const ids: number[] = [];
+    let pendingId = -1;
+    try {
+      for (const vector of vectors) {
+        // The id the native is about to hand out, for the live instance:
+        // its cursor and the class's are in step.
+        pendingId = isLive ? this.nextInternalId : -1;
+        const id = target.insert(vector);
+        if (isLive) this.nextInternalId = Math.max(this.nextInternalId, id + 1);
+        ids.push(id);
+      }
+    } catch (error) {
+      // Roll back what this call landed before the throw propagates: a
+      // vector without a mapping row cannot be searched, but it would
+      // still occupy the index and dilute the k-window.
+      for (const id of ids) {
+        try {
+          target.softDelete(id);
+        } catch (rollbackError) {
+          console.warn(
+            `[VectorIndex] Failed to roll back the sequential insert's internal id ${id}.`,
+            rollbackError,
+          );
+        }
+      }
+      if (isLive && pendingId >= 0) {
+        // The failing insert may have allocated the id the cursor pointed
+        // at before the call (the repository's own native mock models
+        // exactly that: it advances its cursor and records the id, then
+        // throws). Remove it and step the cursor past it, so no vector is
+        // left live and the cursor stays in step with the native's.
+        try {
+          target.softDelete(pendingId);
+        } catch (rollbackError) {
+          console.warn(
+            `[VectorIndex] Failed to roll back the failed insert's internal id ${pendingId}.`,
+            rollbackError,
+          );
+        }
+        this.nextInternalId = Math.max(this.nextInternalId, pendingId + 1);
+      }
+      result.free();
+      throw error;
+    }
+    result.free();
+    return ids;
+  }
+
+  /**
    * Add a single vector to the index.
    *
    * @param vector - The embedding vector to add
@@ -443,6 +550,23 @@ export class VectorIndex {
           console.warn(`[VectorIndex] Skipping entry ${i} with invalid vector dimension`);
           continue;
         }
+        // The native PANICS on a vector holding a NaN or an infinity
+        // ("RuntimeError: unreachable"), and the panic poisons the WASM
+        // instance: every later call on it fails, so the index is dead
+        // until the app reloads. A non-finite component is skipped here
+        // instead - and the caller sees a SHORT insert, which its own
+        // completeness assertion rejects.
+        let finite = true;
+        for (let k = 0; k < entry.vector.length; k++) {
+          if (!Number.isFinite(entry.vector[k])) {
+            finite = false;
+            break;
+          }
+        }
+        if (!finite) {
+          console.warn(`[VectorIndex] Skipping entry ${i} with a non-finite vector component`);
+          continue;
+        }
         vectors.push(entry.vector as Float32Array);
         entryIndices.push(i);
       }
@@ -464,13 +588,9 @@ export class VectorIndex {
       // allocates contiguously from the cursor this class mirrors.
       const liveBeforeInsert = this.index!.liveCount();
       const cursorBeforeInsert = this.nextInternalId;
-      let result: { ids: BigUint64Array; inserted: number; free?: () => void };
+      let landedIds: number[];
       try {
-        result = this.index!.insertBatchWithProgress(vectors, (done: number, _total: number) => {
-          if (done > 0 && done % 1000 === 0) {
-            console.info(`[VectorIndex] Indexed ${done}/${vectors.length} vectors`);
-          }
-        });
+        landedIds = this.insertBatchVerified(this.index!, vectors);
       } catch (insertError) {
         const landed = this.index!.liveCount() - liveBeforeInsert;
         if (landed > 0) {
@@ -490,51 +610,7 @@ export class VectorIndex {
         throw insertError;
       }
 
-      for (let j = 0; j < result.inserted; j += 1) {
-        landedInternalIds.push(Number(result.ids[j]));
-      }
-
-      // The native batch insert can UNDER-DELIVER, and then the ids it
-      // reports do not belong to the entries they are about to be mapped
-      // to. edgevec 0.6.0's `insertBatchWithProgress` lands N-1 of N
-      // vectors and DROPS THE FIRST ONE (executed against the shipped
-      // WASM at the production dimension and configuration: a batch of 3
-      // lands 2, and a search for each input shows the ids belong to the
-      // SECOND and THIRD inputs; a batch of 1 lands nothing). So a
-      // document's last chunk lost its vector, and every chunk's
-      // metadata was attached to the NEXT chunk's vector.
-      //
-      // The fix does not assume WHICH input the native dropped: it rolls
-      // back what the native landed and inserts the batch one vector at a
-      // time, so every entry is mapped to its OWN vector.
-      if (typeof result.inserted === 'number' && result.inserted !== vectors.length) {
-        console.warn(
-          `[VectorIndex] The native batch insert landed ${result.inserted} of ${vectors.length}`
-          + ' vectors; inserting them one at a time instead.',
-        );
-        for (const internalId of landedInternalIds) {
-          try {
-            this.index!.softDelete(internalId);
-          } catch (rollbackError) {
-            console.warn(
-              `[VectorIndex] Failed to roll back the batch's internal id ${internalId}.`,
-              rollbackError,
-            );
-          }
-          this.idMapping.delete(internalId);
-          this.vectorsById.delete(internalId);
-        }
-        landedInternalIds.length = 0;
-        for (let j = 0; j < vectors.length; j += 1) {
-          const internalId = this.index!.insert(vectors[j] as Float32Array);
-          if (!Number.isSafeInteger(internalId)) {
-            throw new Error(
-              `The sequential insert returned no usable id for entry ${j} of the batch.`,
-            );
-          }
-          landedInternalIds.push(internalId);
-        }
-      }
+      for (const internalId of landedIds) landedInternalIds.push(internalId);
 
       for (let j = 0; j < landedInternalIds.length; j += 1) {
         const internalId = landedInternalIds[j];
@@ -555,7 +631,6 @@ export class VectorIndex {
         this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
       }
       console.info(`[VectorIndex] Batch indexed ${insertedIds.length} vectors`);
-      result.free?.();
       return insertedIds;
     } catch (error) {
       // The exact rollback: remove EXACTLY the ids THIS call landed - never a
@@ -902,23 +977,26 @@ export class VectorIndex {
         }
 
         if (toInsert.length > 0) {
-          let result: ReturnType<EdgeVec['insertBatchWithProgress']>;
+          let mergedIds: number[];
           try {
-            result = temp.insertBatchWithProgress(
+            // The SAME verified insert the live path uses: the native batch
+            // insert under-delivers, and this path PERSISTS the index, so an
+            // under-delivery here would lose the vectors it was meant to
+            // save (and map the survivors to the wrong entries). The
+            // baseline is a temporary instance that is disposed when the
+            // merge throws, so no id-cursor bookkeeping is needed here.
+            mergedIds = this.insertBatchVerified(
+              temp,
               toInsert.map((e) => e.vector),
-              () => {
-                /* progress not surfaced through the merge path */
-              }
             );
           } catch (insertError) {
             // PRR-012: a mid-merge throw must not leak the baseline copy.
             disposeEdgeVec(temp);
             throw insertError;
           }
-          for (let j = 0; j < result.inserted; j++) {
-            newMapping.set(Number(result.ids[j]), toInsert[j].meta);
+          for (let j = 0; j < mergedIds.length; j++) {
+            newMapping.set(mergedIds[j], toInsert[j].meta);
           }
-          result.free();
         }
 
         // F11 order preserved: mapping+version FIRST, then the snapshot. If
