@@ -311,11 +311,14 @@ describe('#409 C6: vector index boot authority', () => {
     h.loadQueue = [Promise.resolve(null)];
     await index.initialize();
     // A CONCURRENT writer's vector, inserted BEFORE the batch. The native
-    // batch insert is ONE synchronous call, so no other writer can run during
-    // it - a concurrent writer's ids are therefore always outside the batch's
-    // own range, and the exact rollback must not touch them.
+    // insert is ONE synchronous call, so no other writer can run during it -
+    // a concurrent writer's ids are therefore always outside this call's own
+    // range, and the exact rollback must not touch them.
     await index.addVector(new Float32Array(768), 'concurrent-doc', 0);
     const native = edgeInstances[0];
+    // The native advances its cursor and records the id, then throws - the
+    // shape the repository's own mock models. The id it allocated must be
+    // removed, and no other id may be touched.
     h.insertedBeforeFailure = true;
     const failure = await index
       .addBatch([
@@ -331,9 +334,8 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntryCount('concurrent-doc')).toBe(1);
     // the batch's own vectors are gone
     expect(index.docEntryCount('repair-doc')).toBe(0);
-    // and only the batch's own ids were rolled back
+    // and only the id the failing insert had allocated was rolled back
     expect(native.softDelete).toHaveBeenCalledWith(1);
-    expect(native.softDelete).toHaveBeenCalledWith(2);
     expect(native.softDelete).not.toHaveBeenCalledWith(0);
     expect(index.docEntryCount('other-doc')).toBe(1);
   });
@@ -437,14 +439,12 @@ describe('#409 C6: vector index boot authority', () => {
     expect(index.docEntryCount('doc-b')).toBe(1);
   });
 
-  test('the save merge persists EVERY chunk when the native batch under-delivers', async () => {
-    // The merge PERSISTS the index, so an under-delivery there loses the
-    // vectors it was meant to save - and the mapping it writes is short AND
-    // misattributed, because the ids it reports belong to the SECOND and
-    // THIRD inputs. The repair's completeness assertion runs BEFORE the
-    // save, so nothing upstream of the merge would notice.
+  test('the save merge persists EVERY chunk, each mapped to its own chunk index', async () => {
+    // The merge PERSISTS the index, so it must deliver every vector it was
+    // asked to save and map each persisted id to its OWN chunk. The repair's
+    // completeness assertion runs BEFORE the save, so nothing upstream of
+    // the merge would notice a shortfall here.
     const index = VectorIndex.getInstance();
-    h.batchUnderDelivers = true;
     h.loadNotFound = true;
     await index.initialize();
     await index.addBatch([
@@ -494,14 +494,12 @@ describe('#409 C6: vector index boot authority', () => {
     expect(internals.nextInternalId).toBe(instance.nextId);
   });
 
-  test('addBatch delivers EVERY vector, and maps each entry to its own id, when the native batch under-delivers', async () => {
-    // The shipped native (edgevec 0.6.0) lands N-1 of N vectors and drops
-    // the FIRST input, so the ids it reports belong to the SECOND and
-    // THIRD inputs. Mapping them positionally would attach each chunk's
-    // text, source and page to the NEXT chunk's vector, and the last
-    // chunk would have no vector at all.
+  test('addBatch maps every entry to the id the native returned for it', async () => {
+    // The batch is inserted ONE VECTOR AT A TIME, because the native's
+    // batch insert lands N-1 of N vectors and drops the FIRST input (its
+    // ids belong to the inputs after it), and rolling that shortfall back
+    // leaves the native's search graph broken.
     const index = VectorIndex.getInstance();
-    h.batchUnderDelivers = true;
     h.loadQueue = [Promise.resolve(null)];
     await index.initialize();
 

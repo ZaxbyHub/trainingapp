@@ -356,64 +356,41 @@ export class VectorIndex {
   }
 
   /**
-   * Insert a batch of vectors into an EdgeVec instance and return the ids
-   * they landed, in the order of the inputs.
+   * Insert a batch of vectors into an EdgeVec instance, ONE AT A TIME, and
+   * return the ids they landed, in the order of the inputs.
    *
-   * The native batch insert can UNDER-DELIVER: edgevec 0.6.0's
+   * The native BATCH insert cannot be used. edgevec 0.6.0's
    * `insertBatchWithProgress` lands N-1 of N vectors and DROPS THE FIRST
    * input (executed against the shipped WASM at the production dimension
    * and configuration: a batch of 3 lands 2, and a search for each input
    * shows the ids belong to the SECOND and THIRD inputs), so the ids it
    * reports do not correspond to the inputs they are about to be mapped
-   * to. A document's last chunk would lose its vector, and every chunk's
+   * to: a document's last chunk would lose its vector, and every chunk's
    * metadata would be attached to the NEXT chunk's vector.
    *
-   * So the count is VERIFIED, and a shortfall is repaired by rolling back
-   * what the native landed and inserting the batch one vector at a time -
-   * which lands every input, in order, with its own id. The repair
-   * assumes nothing about WHICH input the native dropped, so it is
-   * correct for any shortfall.
+   * Rolling the shortfall back does not work either. A soft-delete of what
+   * the native landed leaves the native's SEARCH GRAPH broken: the
+   * vectors are live and mapped, and the index returns NOTHING for them
+   * (executed: three sequential inserts after a batch-and-soft-delete
+   * produce three live vectors and three EMPTY searches, while the same
+   * three sequential inserts on their own are all searchable).
+   *
+   * The native's single `insert` is therefore the only correct path: it
+   * lands every vector, gives it its own id, and leaves the graph
+   * searchable. It costs one WASM call per vector, which the embedding
+   * dominates.
    *
    * BOTH callers use this: the live index's `addBatch` and the save
-   * merge's baseline insert, which PERSISTS the index - an
-   * under-delivery there loses the vectors it was meant to save.
+   * merge's baseline insert, which PERSISTS the index.
    *
-   * The live instance's id CURSOR is maintained here, because the native
-   * consumes ids the class never sees: it consumed `result.total` ids
-   * (the input count, the dropped one included), and a failed insert can
-   * consume one more. A cursor that lagged behind the native's would
-   * make a later failed batch roll back ids from the wrong starting
-   * point.
+   * The live instance's id CURSOR is maintained here: it is the id the
+   * native will hand out next, and a failed insert can consume one more
+   * (the native may advance its cursor and then throw), so the cursor
+   * must step over it - a cursor that lagged behind the native's would
+   * make a later failed insert roll back the wrong id.
    */
-  private insertBatchVerified(target: EdgeVec, vectors: Float32Array[]): number[] {
+  private insertBatchOneByOne(target: EdgeVec, vectors: Float32Array[]): number[] {
     const isLive = target === this.index;
-    const cursorBefore = this.nextInternalId;
-    const result = target.insertBatchWithProgress(vectors, () => undefined);
-    const landed: number[] = [];
-    for (let j = 0; j < result.inserted; j += 1) landed.push(Number(result.ids[j]));
-    if (isLive) {
-      // The native consumes ONE ID PER INPUT - the dropped one included, so
-      // the ids it reports start one above the cursor. The consumed count is
-      // therefore the input count, and the class's cursor must advance past
-      // all of them, or a later failed batch would roll back ids from the
-      // wrong starting point.
-      this.nextInternalId = Math.max(this.nextInternalId, cursorBefore + vectors.length);
-    }
-    if (result.inserted === vectors.length) {
-      result.free();
-      return landed;
-    }
-    console.warn(
-      `[VectorIndex] The native batch insert landed ${result.inserted} of ${vectors.length}`
-      + ' vectors; inserting them one at a time instead.',
-    );
-    for (const id of landed) {
-      try {
-        target.softDelete(id);
-      } catch (rollbackError) {
-        console.warn(`[VectorIndex] Failed to roll back the batch's internal id ${id}.`, rollbackError);
-      }
-    }
     const ids: number[] = [];
     let pendingId = -1;
     try {
@@ -455,10 +432,8 @@ export class VectorIndex {
         }
         this.nextInternalId = Math.max(this.nextInternalId, pendingId + 1);
       }
-      result.free();
       throw error;
     }
-    result.free();
     return ids;
   }
 
@@ -590,7 +565,7 @@ export class VectorIndex {
       const cursorBeforeInsert = this.nextInternalId;
       let landedIds: number[];
       try {
-        landedIds = this.insertBatchVerified(this.index!, vectors);
+        landedIds = this.insertBatchOneByOne(this.index!, vectors);
       } catch (insertError) {
         const landed = this.index!.liveCount() - liveBeforeInsert;
         if (landed > 0) {
@@ -979,13 +954,14 @@ export class VectorIndex {
         if (toInsert.length > 0) {
           let mergedIds: number[];
           try {
-            // The SAME verified insert the live path uses: the native batch
-            // insert under-delivers, and this path PERSISTS the index, so an
-            // under-delivery here would lose the vectors it was meant to
-            // save (and map the survivors to the wrong entries). The
-            // baseline is a temporary instance that is disposed when the
-            // merge throws, so no id-cursor bookkeeping is needed here.
-            mergedIds = this.insertBatchVerified(
+            // The SAME one-at-a-time insert the live path uses: the native
+            // batch insert under-delivers, and this path PERSISTS the
+            // index, so an under-delivery here would lose the vectors it
+            // was meant to save (and map the survivors to the wrong
+            // entries). The baseline is a temporary instance that is
+            // disposed when the merge throws, so no id-cursor bookkeeping
+            // is needed here.
+            mergedIds = this.insertBatchOneByOne(
               temp,
               toInsert.map((e) => e.vector),
             );
