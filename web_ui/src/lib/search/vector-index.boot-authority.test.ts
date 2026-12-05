@@ -444,7 +444,11 @@ describe('#409 C6: vector index boot authority', () => {
     // asked to save and map each persisted id to its OWN chunk. The repair's
     // completeness assertion runs BEFORE the save, so nothing upstream of
     // the merge would notice a shortfall here.
+    //
+    // The native's batch under-delivers (it lands N-1 of N and drops the
+    // first input), so the merge must not use it.
     const index = VectorIndex.getInstance();
+    h.batchUnderDelivers = true;
     h.loadNotFound = true;
     await index.initialize();
     await index.addBatch([
