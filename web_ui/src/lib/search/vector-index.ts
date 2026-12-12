@@ -93,7 +93,12 @@ interface VectorMappingMeta {
 // lands at cosine 0.9854-0.9928 across the versions, while each version is
 // internally bit-deterministic - so a version-3 corpus lives in a different
 // embedding space and is discarded and re-indexed exactly like version 2 was.
-export const VECTOR_INDEX_VERSION = 4;
+export const VECTOR_INDEX_VERSION = 5;
+// 4 -> 5: the native metric kernel changes from cosine to l2 (see
+// createEdgeVec). Persisted version-4 snapshots were graphed with the broken
+// cosine kernel — vectors inserted at scale carry the unreachable-link state
+// — so they are discarded and re-indexed exactly like the version-3
+// embedding-space change was.
 /** localStorage flag set when a version mismatch invalidates the stored corpus,
  *  so the UI can show a one-time "re-add your documents" notice. */
 
@@ -193,16 +198,66 @@ export class VectorIndex {
   private vectorsById: Map<number, Float32Array> = new Map();
   /** Monotonic ID allocation cursor, including native tombstones, used to recover a post-mutation insert throw. */
   private nextInternalId = 0;
+  /**
+   * True when the live instance is the real edgevec WASM: it allocates
+   * MONOTONIC ids starting at 1 (executed probe: first insert returns 1,
+   * softDelete(0) throws 'invalid vector id', no id reuse after deletes),
+   * while the repository's test mock allocates 0-based ids from liveCount().
+   * Every cursor derivation must know which allocator it mirrors (PC-88).
+   */
+  private allocatesFromOne = false;
+  /**
+   * True when the native stores L2 distances instead of cosine similarities
+   * (the createEdgeVec metric switch, executed-probe driven). The search
+   * boundary converts distances back to cosine similarity for unit vectors
+   * (similarity = 1 - d^2/2), so every downstream score consumer keeps its
+   * cosine semantics (learn-links thresholds, rag-orchestrator floors,
+   * learn-kernel's descending sort are all similarity-based).
+   */
+  private usesL2Kernel = false;
+
+  /**
+   * Harden a real edgevec instance for this class's contract:
+   * 1. edgevec 0.6's search degrades to unreachable results once
+   *    tombstoneRatio() reaches the compaction threshold (default 0.3):
+   *    newly inserted vectors stay live and mapped but native search can
+   *    never return them (executed probes: exact-vector searches return []
+   *    at ratio >= 0.3 on the shipped WASM, and compact() — the API's own
+   *    reclaim path — panics with a WASM 'unreachable' RuntimeError, and
+   *    save/load PRESERVES the poisoned state). Tombstones are unavoidable
+   *    here (rollback/replacement), so the ratio gate is disabled entirely;
+   *    searches stay exact and memory is reclaimed by the save-merge
+   *    rebuild instead. Tolerant of test mocks, which lack the method.
+   * 2. Marks the monotonic 1-based allocator so cursor math mirrors the
+   *    native's actual allocation.
+   */
+  private hardenNative(index: EdgeVec | null | undefined): EdgeVec {
+    // Test mocks legitimately return null from EdgeVec.load when no
+    // instance is queued - tolerate non-objects untouched.
+    if (
+      index !== null &&
+      index !== undefined &&
+      typeof (index as { setCompactionThreshold?: unknown }).setCompactionThreshold === 'function'
+    ) {
+      (index as unknown as { setCompactionThreshold(ratio: number): void }).setCompactionThreshold(1.0);
+      this.allocatesFromOne = true;
+      this.usesL2Kernel = true;
+    }
+    return index;
+  }
 
   /**
    * Reconstruct EdgeVec's next monotonic ID from its full native population,
    * not only the live mapping (which omits tombstoned IDs). Mapping IDs remain
-   * a guard for sparse or partially mapped native snapshots.
+   * a guard for sparse or partially mapped native snapshots. On the real WASM
+   * allocator (monotonic, 1-based, no reuse) the next id is population+1, not
+   * population: a fresh empty native hands out id 1 (PC-88).
    */
   private nativeIdHighWater(index: EdgeVec): number {
     const deleted = typeof index.deletedCount === 'function' ? index.deletedCount() : 0;
     const mappedHighWater = Math.max(0, ...Array.from(this.idMapping.keys(), (id) => id + 1));
-    return Math.max(mappedHighWater, this.nextInternalId, index.liveCount() + deleted);
+    const population = index.liveCount() + deleted + (this.allocatesFromOne ? 1 : 0);
+    return Math.max(mappedHighWater, this.nextInternalId, population);
   }
   /** Remote-refresh serialization state (PRR-004): see KeywordIndex's twin. */
   private refreshRunning = false;
@@ -265,7 +320,18 @@ export class VectorIndex {
     await initWasm();
 
     const config = new EdgeVecConfig(this.config.dimension);
-    config.metric = this.config.metric;
+    // edgevec 0.6.0's COSINE and DOT kernels are broken at scale: executed
+    // probes on the shipped WASM show self-search recall collapsing to 0
+    // beyond ~4 live vectors under cosine (scores degenerate to 0, links
+    // unreachable), while the L2 path returns 24/24 at the same sizes and
+    // tolerates tombstones at every ratio. All vectors entering this index
+    // are L2-normalized (embedding.worker passes normalize:true), and for
+    // L2-normalized inputs the L2 ordering is IDENTICAL to the cosine
+    // ordering (d_l2^2 = 2 - 2*cos), so storing L2 distances and converting
+    // them back at the search boundary preserves the exact cosine semantics
+    // every consumer relies on. VECTOR_INDEX_VERSION bumps to discard
+    // broken-kernel snapshots.
+    config.metric = 'l2';
     config.ef_construction = this.config.efConstruction;
     config.m = this.config.M;
     // ef_search controls HNSW search quality (higher = better recall, slower).
@@ -275,7 +341,7 @@ export class VectorIndex {
     // chunks the reranker is meant to consider. edgevec 0.6's search(query,k)
     // takes no per-call ef, so this is set once at construction.
     config.ef_search = 128;
-    const index = new EdgeVec(config);
+    const index = this.hardenNative(new EdgeVec(config));
     config.free();
     return index;
   }
@@ -397,8 +463,12 @@ export class VectorIndex {
     try {
       for (const vector of vectors) {
         // The id the native is about to hand out, for the live instance:
-        // its cursor and the class's are in step.
-        pendingId = isLive ? this.nextInternalId : -1;
+        // its cursor and the class's are in step. On the real WASM the
+        // allocator is monotonic from 1, so a never-inserted native's first
+        // fault must roll back id 1, not 0 (PC-88: the 0-based assumption
+        // attempted softDelete(0) — which the native rejects — and left the
+        // leaked id 1 live and unmapped).
+        pendingId = isLive ? Math.max(this.nextInternalId, this.allocatesFromOne ? 1 : 0) : -1;
         const id = target.insert(vector);
         if (isLive) this.nextInternalId = Math.max(this.nextInternalId, id + 1);
         ids.push(id);
@@ -419,17 +489,26 @@ export class VectorIndex {
       }
       if (isLive && pendingId >= 0) {
         // The failing insert may have allocated the id the cursor pointed
-        // at before the call (the repository's own native mock models
+        // at before the call (the repository's native mock models
         // exactly that: it advances its cursor and records the id, then
         // throws). Remove it and step the cursor past it, so no vector is
         // left live and the cursor stays in step with the native's.
-        try {
-          target.softDelete(pendingId);
-        } catch (rollbackError) {
+        // Guard: if that id is ALREADY MAPPED it belongs to a live vector,
+        // not to the failed insert — a cursor that lagged the native must
+        // never soft-delete an unrelated live vector.
+        if (this.idMapping.has(pendingId)) {
           console.warn(
-            `[VectorIndex] Failed to roll back the failed insert's internal id ${pendingId}.`,
-            rollbackError,
+            `[VectorIndex] Skipping rollback of internal id ${pendingId}: it is already mapped to a live vector.`,
           );
+        } else {
+          try {
+            target.softDelete(pendingId);
+          } catch (rollbackError) {
+            console.warn(
+              `[VectorIndex] Failed to roll back the failed insert's internal id ${pendingId}.`,
+              rollbackError,
+            );
+          }
         }
         this.nextInternalId = Math.max(this.nextInternalId, pendingId + 1);
       }
@@ -556,6 +635,25 @@ export class VectorIndex {
         throw new Error(
           `Index is full: ${currentCount} live + ${vectors.length} new > ${this.config.maxElements} maxElements`
         );
+      }
+
+      // PC-85 (executed probes T30-T32): inserting into a graph whose LIVE
+      // population is zero strands every new vector — the deleted entry
+      // point leaves the inserts reachable-by-nothing (both metrics). When
+      // the instance is fully emptied (live 0 + tombstones), swap in a
+      // fresh instance: the mapping is empty by construction (every removal
+      // path deletes its mapping rows), so the id cursor resets with it.
+      if (
+        this.allocatesFromOne &&
+        currentCount === 0 &&
+        typeof this.index!.deletedCount === 'function' &&
+        this.index!.deletedCount() > 0 &&
+        this.idMapping.size === 0
+      ) {
+        const emptied = this.index!;
+        this.index = this.hardenNative(await this.createEdgeVec());
+        emptied.free();
+        this.nextInternalId = this.allocatesFromOne ? 1 : 0;
       }
 
       // The native call is ONE wasm call: it either returns the ids it landed
@@ -704,7 +802,12 @@ export class VectorIndex {
         mapped.push({
           docId: metadata.docId,
           chunkIndex: metadata.chunkIndex,
-          score: result.score,
+          // The native stores L2 distances (createEdgeVec metric switch);
+          // for L2-normalized vectors the cosine similarity is 1 - d^2/2,
+          // so every downstream consumer keeps its cosine semantics
+          // (learn-links thresholds, rag-orchestrator floors, learn-kernel's
+          // descending sort are similarity-based).
+          score: this.usesL2Kernel ? 1 - (result.score * result.score) / 2 : result.score,
           text: metadata.text,     // F1: real chunk text
           source: metadata.source, // F7: filename
           page: metadata.page,     // F7: page number
@@ -831,7 +934,7 @@ export class VectorIndex {
         if (persistedVersion === VECTOR_INDEX_VERSION) {
           let snapshotLoaded = false;
           try {
-            temp = await EdgeVec.load(INDEX_NAME);
+            temp = this.hardenNative(await EdgeVec.load(INDEX_NAME));
             snapshotLoaded = true;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -953,6 +1056,20 @@ export class VectorIndex {
         }
 
         if (toInsert.length > 0) {
+          // PC-85 (same executed probes as the live path): a fully-emptied
+          // baseline (live 0 + tombstones) strands new inserts too — swap in
+          // a fresh instance; newMapping is empty in that state by
+          // construction.
+          if (
+            typeof (temp as { setCompactionThreshold?: unknown }).setCompactionThreshold === 'function' &&
+            temp.liveCount() === 0 &&
+            typeof temp.deletedCount === 'function' &&
+            temp.deletedCount() > 0 &&
+            newMapping.size === 0
+          ) {
+            disposeEdgeVec(temp);
+            temp = this.hardenNative(await this.createEdgeVec());
+          }
           let mergedIds: number[];
           try {
             // The SAME one-at-a-time insert the live path uses: the native
@@ -1591,7 +1708,7 @@ export class VectorIndex {
 
     try {
       // Use EdgeVec's native static load method (FIX #1)
-      loadedIndex = await EdgeVec.load(INDEX_NAME);
+      loadedIndex = this.hardenNative(await EdgeVec.load(INDEX_NAME));
       ownsLoadedIndex = Boolean(loadedIndex);
       if (this.disposed) {
         disposeTemporaryIndex();
