@@ -235,14 +235,15 @@ export class VectorIndex {
     // Test mocks legitimately return null from EdgeVec.load when no
     // instance is queued - tolerate non-objects untouched.
     if (
-      index !== null &&
-      index !== undefined &&
-      typeof (index as { setCompactionThreshold?: unknown }).setCompactionThreshold === 'function'
+      index === null ||
+      index === undefined ||
+      typeof (index as { setCompactionThreshold?: unknown }).setCompactionThreshold !== 'function'
     ) {
-      (index as unknown as { setCompactionThreshold(ratio: number): void }).setCompactionThreshold(1.0);
-      this.allocatesFromOne = true;
-      this.usesL2Kernel = true;
+      return index as EdgeVec;
     }
+    (index as unknown as { setCompactionThreshold(ratio: number): void }).setCompactionThreshold(1.0);
+    this.allocatesFromOne = true;
+    this.usesL2Kernel = true;
     return index;
   }
 
@@ -518,6 +519,52 @@ export class VectorIndex {
   }
 
   /**
+   * PC-85 (executed probes T30-T32): inserting into a graph whose LIVE
+   * population is zero strands every new vector — the deleted entry point
+   * leaves the inserts reachable-by-nothing (both metrics). When the
+   * instance is fully emptied (live 0 + tombstones), swap in a fresh
+   * instance: the mapping is empty by construction (every removal path
+   * deletes its mapping rows), so the id cursor resets with it.
+   *
+   * Publication safety (impl-review round-14 R7): the replacement awaits
+   * WASM construction, so between capturing the current instance and
+   * publishing there is an async window. After the await the capture is
+   * revalidated — a concurrent operation's swap or a dispose() invalidates
+   * this replacement: a concurrently-installed fresh graph already
+   * satisfies this method's purpose (its insert proceeds into THAT graph),
+   * and a disposal must not be overwritten, so the newly built instance is
+   * freed and the caller's operation aborts cleanly. Callers must treat a
+   * thrown 'disposed' error as a voided operation.
+   */
+  private async ensureInsertableGraph(): Promise<void> {
+    if (!this.allocatesFromOne || this.index === null) return;
+    if (
+      typeof this.index.deletedCount !== 'function' ||
+      this.index.liveCount() !== 0 ||
+      this.index.deletedCount() === 0 ||
+      this.idMapping.size !== 0
+    ) {
+      return;
+    }
+    const captured = this.index;
+    const fresh = this.hardenNative(await this.createEdgeVec());
+    if (this.disposed) {
+      // dispose() owns the lifecycle from here on; never publish after it.
+      fresh.free();
+      throw new Error('VectorIndex disposed during batch initialization');
+    }
+    if (this.index !== captured) {
+      // Another operation already swapped in a fresh graph during the
+      // await — that graph serves this insert; discard ours.
+      fresh.free();
+      return;
+    }
+    this.index = fresh;
+    captured.free();
+    this.nextInternalId = this.allocatesFromOne ? 1 : 0;
+  }
+
+  /**
    * Add a single vector to the index.
    *
    * @param vector - The embedding vector to add
@@ -547,6 +594,11 @@ export class VectorIndex {
       if (!this.index!.canInsert()) {
         throw new Error('Index is full, cannot insert more vectors');
       }
+
+      // PC-85: the single-vector path runs the same zero-live recovery as
+      // addBatch (impl-review round-14 R8) - a fully emptied graph would
+      // strand this vector exactly the same way.
+      await this.ensureInsertableGraph();
 
       // Insert vector to EdgeVec index - returns internal ID
       // EdgeVec.insert expects Float32Array, pass directly without conversion
@@ -639,22 +691,8 @@ export class VectorIndex {
 
       // PC-85 (executed probes T30-T32): inserting into a graph whose LIVE
       // population is zero strands every new vector — the deleted entry
-      // point leaves the inserts reachable-by-nothing (both metrics). When
-      // the instance is fully emptied (live 0 + tombstones), swap in a
-      // fresh instance: the mapping is empty by construction (every removal
-      // path deletes its mapping rows), so the id cursor resets with it.
-      if (
-        this.allocatesFromOne &&
-        currentCount === 0 &&
-        typeof this.index!.deletedCount === 'function' &&
-        this.index!.deletedCount() > 0 &&
-        this.idMapping.size === 0
-      ) {
-        const emptied = this.index!;
-        this.index = this.hardenNative(await this.createEdgeVec());
-        emptied.free();
-        this.nextInternalId = this.allocatesFromOne ? 1 : 0;
-      }
+      // point leaves the inserts reachable-by-nothing (both metrics).
+      await this.ensureInsertableGraph();
 
       // The native call is ONE wasm call: it either returns the ids it landed
       // or it throws. When it throws, the ids it may have landed are

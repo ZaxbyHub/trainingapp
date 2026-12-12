@@ -272,6 +272,100 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     }
   });
 
+  it('R7: concurrent empty-graph writers both survive the swap-in (no lost batch, no double install)', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    const first = [entry('docE1', 0, 'e1 chunk'), entry('docE1', 1, 'e1 second')];
+    const firstIds = await index.addBatch(first);
+    await index.removeEntriesByIds(firstIds);
+    expect(nativeOf(index).liveCount()).toBe(0);
+
+    // Stall createEdgeVec so BOTH concurrent addBatch calls pass the
+    // empty-state check before either publishes its fresh graph - the
+    // round-14 R7 interleaving.
+    const originalCreate = (index as unknown as { createEdgeVec(): Promise<unknown> }).createEdgeVec.bind(index);
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const createSpy = vi.spyOn(index as unknown as { createEdgeVec(): Promise<unknown> }, 'createEdgeVec')
+      .mockImplementation(async () => { await barrier; return originalCreate(); });
+
+    const batchA = [entry('docE2', 0, 'a chunk'), entry('docE2', 1, 'a second')];
+    const batchB = [entry('docE3', 0, 'b chunk')];
+    const promiseA = index.addBatch(batchA);
+    const promiseB = index.addBatch(batchB);
+    release();
+    const [idsA, idsB] = await Promise.all([promiseA, promiseB]);
+    vi.restoreAllMocks();
+    expect(idsA).toHaveLength(2);
+    expect(idsB).toHaveLength(1);
+
+    // BOTH batches' vectors are searchable in the SAME live graph - the
+    // unguarded publication would overwrite the first batch's graph (and
+    // free the captured instance twice).
+    for (const chunk of [...batchA, ...batchB]) {
+      await expectSearchHit(index, chunk.vector, chunk.docId, chunk.text);
+    }
+    expect(nativeOf(index).liveCount()).toBe(3);
+  });
+
+  it('R7: disposal during the empty-graph rebuild voids the operation and never resurrects the index', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    const docs = [entry('docF', 0, 'f chunk')];
+    const docIds = await index.addBatch(docs);
+    await index.removeEntriesByIds(docIds);
+
+    const originalCreate = (index as unknown as { createEdgeVec(): Promise<unknown> }).createEdgeVec.bind(index);
+    let reached!: () => void;
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(index as unknown as { createEdgeVec(): Promise<unknown> }, 'createEdgeVec')
+      .mockImplementation(async () => { reached(); await barrier; return originalCreate(); });
+
+    const rebuilding = index.addBatch([entry('docF', 0, 'f chunk')]);
+    await reachedPromise;
+    index.dispose();
+    release();
+    // Post-fix the replacement revalidates the lifecycle after the await
+    // and aborts; the unguarded version publishes a fresh graph AFTER
+    // disposal and the batch resolves against the resurrected instance.
+    await expect(rebuilding).rejects.toThrow(/disposed/);
+    vi.restoreAllMocks();
+
+    // The lifecycle is sane: a fresh instance initializes and serves.
+    modules!.vectorIndex.VectorIndex['instance'] = null;
+    const fresh = vectorIndex.VectorIndex.getInstance();
+    activeIndex = fresh;
+    await fresh.initialize();
+    const again = [entry('docG', 0, 'g chunk')];
+    const againIds = await fresh.addBatch(again);
+    expect(againIds).toHaveLength(1);
+    await expectSearchHit(fresh, again[0].vector, 'docG', 'g chunk');
+  });
+
+  it('R8: the single-vector addVector path runs the same zero-live recovery', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    const original = [entry('docH', 0, 'h chunk')];
+    const originalIds = await index.addBatch(original);
+    await index.removeEntriesByIds(originalIds);
+    expect(nativeOf(index).liveCount()).toBe(0);
+
+    const single = entry('docH2', 0, 'single chunk');
+    await index.addVector(single.vector, single.docId, single.chunkIndex, { text: single.text, source: single.source });
+
+    // The unpatched addVector inserted straight into the emptied graph -
+    // the strand left it unsearchable.
+    await expectSearchHit(index, single.vector, 'docH2', 'single chunk');
+  });
+
   it('PC-90: search scores are cosine similarities for NON-self pairs, before and after persistence', async () => {
     const { vectorIndex } = modules!;
     const index = vectorIndex.VectorIndex.getInstance();
