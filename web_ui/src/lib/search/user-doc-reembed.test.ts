@@ -46,7 +46,15 @@ const h = vi.hoisted(() => ({
   loadCalls: 0,
   saves: [] as Array<Record<string, string[]>>,
   partial: false,
-  addHold: null as null | (() => void),
+  // The single-flight seam: while the gate is CLOSED, every `addBatch`
+  // waits at it BEFORE it inserts, so a repair pass's work can be held
+  // PENDING (the document is still unrepaired) while an overlapping
+  // request is issued. One release function per parked call.
+  insertGate: false,
+  insertWaiters: [] as Array<() => void>,
+  // The number of repair passes that STARTED: every pass initializes the
+  // vector index exactly once, before it enumerates any candidate.
+  passStarts: 0,
   packEmbedCalls: 0,
   packAuthorityListeners: [] as Array<(authoritative: boolean) => void>,
   repairListeners: [] as Array<(state: { status: string; progress: number; message: string | null; error: string | null }) => void>,
@@ -82,7 +90,9 @@ const h = vi.hoisted(() => ({
     this.loadCalls = 0;
     this.saves = [];
     this.partial = false;
-    this.addHold = null;
+    this.insertGate = false;
+    this.insertWaiters = [];
+    this.passStarts = 0;
     this.packEmbedCalls = 0;
     this.packAuthorityListeners = [];
     this.repairListeners = [];
@@ -94,7 +104,7 @@ const h = vi.hoisted(() => ({
 vi.mock('./vector-index', () => ({
   getVectorIndex: () => ({
     resetVectorIndexForTests: () => undefined,
-    initialize: vi.fn(async () => undefined),
+    initialize: vi.fn(async () => { h.passStarts += 1; }),
     isReady: () => true,
     isMappingAuthoritative: () => h.authority,
     onMappingAuthority: (listener: (value: boolean) => void) => {
@@ -114,7 +124,9 @@ vi.mock('./vector-index', () => ({
     addBatch: async (entries: Array<{ docId: string; chunkIndex: number }>) => {
       h.activeAdds += 1;
       h.maxActiveAdds = Math.max(h.maxActiveAdds, h.activeAdds);
-      if (h.addHold) await new Promise<void>((resolve) => { h.addHold = resolve; });
+      if (h.insertGate) {
+        await new Promise<void>((resolve) => { h.insertWaiters.push(resolve); });
+      }
       const count = h.partial ? Math.max(0, entries.length - 2) : entries.length;
       // The ids are unique PER DOCUMENT, as the real index's internal ids
       // are unique across the whole index - UNLESS the index reuses the
@@ -418,21 +430,70 @@ describe('#407 user-document repair', () => {
   });
 
   test('coalesces overlapping repair requests into one single-flight pass', async () => {
+    // The invariant: a user-document re-embed pass never runs two passes
+    // concurrently, and an overlapping repair request is COALESCED onto
+    // the pass in flight instead of repairing the document a second time.
+    //
+    // Two requests overlap the pass that is already in flight:
+    //
+    //   (a) a RETRY, issued while the first pass is in flight. The pass
+    //       has not published 'running' yet, so the retry still reaches
+    //       requestPass(), and requestPass() must coalesce it onto the
+    //       pass in flight rather than start a second one.
+    //   (b) a MAPPING-AUTHORITY trigger, issued while the first pass is
+    //       parked at its insertion - so the first pass's work is still
+    //       PENDING - which is again a repair request arriving while a
+    //       pass is in flight.
+    //
+    // The first pass parks at its insertion (the gate in the harness), so
+    // the document is still UNREPAIRED while the overlapping requests
+    // arrive: a pass that started here would enumerate the same
+    // uncovered document and embed and insert its chunks a second time.
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
-    h.addHold = () => undefined;
+    h.insertGate = true;
     h.ensure.mockResolvedValue(false);
     registerUserDocReembedBoot({ ensureEmbeddingReady: h.ensure });
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
     h.ensure.mockResolvedValue(true);
+
+    // (a) the overlapping retry: the first pass is in flight and its work
+    // is pending - it has not even enumerated the candidates yet.
     const first = retryUserDocReembed();
-    await vi.waitFor(() => expect(h.activeAdds).toBe(1));
     const second = retryUserDocReembed();
-    expect(h.maxActiveAdds).toBe(1);
-    h.addHold?.();
+
+    // The first pass reaches its insertion and parks there: from here on
+    // its repair work is PENDING until the gate is opened.
+    await vi.waitFor(() => expect(h.insertWaiters.length).toBeGreaterThanOrEqual(1));
+
+    // (b) an overlapping repair request while the first pass's insertion
+    // is HELD.
+    h.authorityListeners.forEach((listener) => listener(true));
+
+    // Let a concurrent pass get as far as it can while the first one is
+    // parked. The wait is bounded, so the check cannot hang when -
+    // correctly - no second pass exists at all.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // ONE pass ran: the boot pass that failed, and the pass the retry
+    // started. A second pass would be a third.
+    expect(h.passStarts, 'a second repair pass started while a pass was in flight').toBe(2);
+    expect(h.encode, 'the overlapping request embedded the document twice').toHaveBeenCalledTimes(1);
+    expect(h.maxActiveAdds, 'two repair passes were active at the same time').toBe(1);
+
+    // Open the gate: the parked pass - and anything that reaches the
+    // insertion later - proceeds.
+    h.insertGate = false;
+    h.insertWaiters.splice(0).forEach((release) => release());
     await Promise.all([first, second]);
-    expect(h.maxActiveAdds).toBe(1);
+
+    // The document holds ONE set of vectors and the index was saved once:
+    // the overlapping requests joined the pass in flight instead of
+    // repairing the document again.
     expect(h.encode).toHaveBeenCalledTimes(1);
+    expect(h.maxActiveAdds).toBe(1);
+    expect(liveCount('doc')).toBe(2);
+    expect(h.saves).toHaveLength(1);
   });
 
   test('PC-52: reports monotonic progress events while candidate work is deferred, then fails visibly', async () => {
