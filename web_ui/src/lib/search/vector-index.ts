@@ -207,6 +207,15 @@ export class VectorIndex {
    */
   private allocatesFromOne = false;
   /**
+   * Lifecycle generation: bumped on every dispose() and every initialize().
+   * Async operations capture it before an await and revalidate after — an
+   * operation begun in one lifecycle must never publish into or mutate a
+   * later one (impl-review round-15 R7: dispose-then-reinitialize during
+   * the empty-graph rebuild resets the disposed flag, so a flag-only check
+   * admits the old operation into the new lifecycle).
+   */
+  private lifecycleGeneration = 0;
+  /**
    * True when the native stores L2 distances instead of cosine similarities
    * (the createEdgeVec metric switch, executed-probe driven). The search
    * boundary converts distances back to cosine similarity for unit vectors
@@ -293,6 +302,7 @@ export class VectorIndex {
   async initialize(): Promise<void> {
     if (this.disposed) {
       this.disposed = false;
+      this.lifecycleGeneration += 1;
     }
     if (this.ready) {
       return;
@@ -546,16 +556,19 @@ export class VectorIndex {
     ) {
       return;
     }
+    const capturedGeneration = this.lifecycleGeneration;
     const captured = this.index;
     const fresh = this.hardenNative(await this.createEdgeVec());
-    if (this.disposed) {
-      // dispose() owns the lifecycle from here on; never publish after it.
+    if (this.lifecycleGeneration !== capturedGeneration) {
+      // The lifecycle this operation began in is gone (disposed, or
+      // disposed AND reinitialized - the disposed flag alone resets on
+      // reinitialize). Never publish into or mutate a later lifecycle.
       fresh.free();
-      throw new Error('VectorIndex disposed during batch initialization');
+      throw new Error('VectorIndex lifecycle changed during batch initialization');
     }
     if (this.index !== captured) {
-      // Another operation already swapped in a fresh graph during the
-      // await — that graph serves this insert; discard ours.
+      // Another operation in the SAME lifecycle already swapped in a fresh
+      // graph during the await — that graph serves this insert; discard ours.
       fresh.free();
       return;
     }
@@ -599,6 +612,14 @@ export class VectorIndex {
       // addBatch (impl-review round-14 R8) - a fully emptied graph would
       // strand this vector exactly the same way.
       await this.ensureInsertableGraph();
+
+      // R9 capacity re-validation after the helper's await (same reasoning
+      // as addBatch).
+      if (this.index!.liveCount() + 1 > this.config.maxElements) {
+        throw new Error(
+          `Index is full: ${this.index!.liveCount()} live + 1 new > ${this.config.maxElements} maxElements`
+        );
+      }
 
       // Insert vector to EdgeVec index - returns internal ID
       // EdgeVec.insert expects Float32Array, pass directly without conversion
@@ -693,6 +714,17 @@ export class VectorIndex {
       // population is zero strands every new vector — the deleted entry
       // point leaves the inserts reachable-by-nothing (both metrics).
       await this.ensureInsertableGraph();
+
+      // Capacity re-validation (impl-review round-15 R9): the helper await
+      // yields the microtask queue even when no rebuild runs, so two
+      // concurrent batches can both pass the preflight above; re-read the
+      // live population and re-apply the bound immediately before the
+      // synchronous insert.
+      if (this.index!.liveCount() + vectors.length > this.config.maxElements) {
+        throw new Error(
+          `Index is full: ${this.index!.liveCount()} live + ${vectors.length} new > ${this.config.maxElements} maxElements`
+        );
+      }
 
       // The native call is ONE wasm call: it either returns the ids it landed
       // or it throws. When it throws, the ids it may have landed are
@@ -2025,6 +2057,7 @@ export class VectorIndex {
    */
   dispose(): void {
     this.disposed = true;
+    this.lifecycleGeneration += 1;
     this.channelUnsub?.();
     this.channelUnsub = null;
 

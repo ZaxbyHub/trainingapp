@@ -331,10 +331,11 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     await reachedPromise;
     index.dispose();
     release();
-    // Post-fix the replacement revalidates the lifecycle after the await
-    // and aborts; the unguarded version publishes a fresh graph AFTER
-    // disposal and the batch resolves against the resurrected instance.
-    await expect(rebuilding).rejects.toThrow(/disposed/);
+    // Post-fix the replacement revalidates the lifecycle generation after
+    // the await and aborts; the unguarded version publishes a fresh graph
+    // AFTER disposal and the batch resolves against the resurrected
+    // instance.
+    await expect(rebuilding).rejects.toThrow(/lifecycle changed/);
     vi.restoreAllMocks();
 
     // The lifecycle is sane: a fresh instance initializes and serves.
@@ -364,6 +365,80 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     // The unpatched addVector inserted straight into the emptied graph -
     // the strand left it unsearchable.
     await expectSearchHit(index, single.vector, 'docH2', 'single chunk');
+  });
+
+  it('R7b: dispose-and-reinitialize during the rebuild voids the old operation without mutating the new lifecycle', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    const docs = [entry('docI', 0, 'i chunk')];
+    const docIds = await index.addBatch(docs);
+    await index.removeEntriesByIds(docIds);
+
+    const originalCreate = (index as unknown as { createEdgeVec(): Promise<unknown> }).createEdgeVec.bind(index);
+    let reached!: () => void;
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    // Stall ONLY the first construction (the held rebuild): the
+    // reinitialize's own createEdgeVec must pass through or the test
+    // deadlocks on its own barrier.
+    let constructions = 0;
+    vi.spyOn(index as unknown as { createEdgeVec(): Promise<unknown> }, 'createEdgeVec')
+      .mockImplementation(async () => {
+        constructions += 1;
+        if (constructions === 1) { reached(); await barrier; }
+        return originalCreate();
+      });
+
+    const rebuilding = index.addBatch([entry('docI', 0, 'i chunk')]);
+    await reachedPromise;
+    // The round-15 R7 sequence: dispose AND reinitialize THE SAME instance
+    // while the rebuild is held - the disposed flag alone resets to false,
+    // so a flag-only check admits the old operation into the new lifecycle.
+    index.dispose();
+    await index.initialize();
+    release();
+    // The old operation must reject and must NOT have inserted into the
+    // freshly reinitialized lifecycle.
+    await expect(rebuilding).rejects.toThrow(/lifecycle changed/);
+    vi.restoreAllMocks();
+    expect(nativeOf(index).liveCount()).toBe(0);
+    const survivors = await index.search(docs[0].vector, { k: 8 });
+    expect(survivors.find((r) => r.docId === 'docI')).toBeUndefined();
+  });
+
+  it('R9: two concurrent batches that individually fit but jointly exceed maxElements cannot both insert', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    // Fixed low capacity for the discrimination: each batch of 5 fits the
+    // bound of 8, the pair (10) does not.
+    (index as unknown as { config: { maxElements: number } }).config.maxElements = 8;
+    const pre = [entry('docJ', 0, 'j0'), entry('docJ', 1, 'j1'), entry('docJ', 2, 'j2')];
+    const preIds = await index.addBatch(pre);
+    await index.removeEntriesByIds(preIds);
+    (index as unknown as { config: { maxElements: number } }).config.maxElements = 8;
+
+    const batchA = Array.from({ length: 5 }, (_, i) => entry('docK', i, `k${i}`));
+    const batchB = Array.from({ length: 5 }, (_, i) => entry('docL', i, `l${i}`));
+    // The helper await yields the microtask queue for BOTH calls even when
+    // no rebuild runs, so both preflights read the same count first.
+    const [resA, resB] = await Promise.allSettled([
+      index.addBatch(batchA),
+      index.addBatch(batchB),
+    ]);
+    const fulfilled = [resA, resB].filter((r) => r.status === 'fulfilled');
+    expect(fulfilled).toHaveLength(1);
+    const live = nativeOf(index).liveCount();
+    expect(live).toBeLessThanOrEqual(8);
+    // The fulfilled batch's vectors are exactly what the native holds.
+    const winner = fulfilled[0] === resA ? batchA : batchB;
+    for (const chunk of winner) {
+      await expectSearchHit(index, chunk.vector, chunk.docId, chunk.text);
+    }
   });
 
   it('PC-90: search scores are cosine similarities for NON-self pairs, before and after persistence', async () => {
