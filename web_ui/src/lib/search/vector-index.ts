@@ -802,12 +802,16 @@ export class VectorIndex {
         mapped.push({
           docId: metadata.docId,
           chunkIndex: metadata.chunkIndex,
-          // The native stores L2 distances (createEdgeVec metric switch);
-          // for L2-normalized vectors the cosine similarity is 1 - d^2/2,
-          // so every downstream consumer keeps its cosine semantics
-          // (learn-links thresholds, rag-orchestrator floors, learn-kernel's
-          // descending sort are similarity-based).
-          score: this.usesL2Kernel ? 1 - (result.score * result.score) / 2 : result.score,
+          // The native stores SQUARED L2 distances (createEdgeVec metric
+          // switch; executed round-34 probe: the raw score equals the
+          // independently computed squared L2 to float precision). For
+          // L2-normalized vectors the cosine similarity is exactly
+          // 1 - d^2/2, so converting the RAW score directly keeps every
+          // downstream consumer's cosine semantics (learn-links thresholds,
+          // rag-orchestrator floors, learn-kernel's descending sort are
+          // similarity-based). A non-self pair discriminator in the
+          // committed native spec pins the units.
+          score: this.usesL2Kernel ? 1 - result.score / 2 : result.score,
           text: metadata.text,     // F1: real chunk text
           source: metadata.source, // F7: filename
           page: metadata.page,     // F7: page number

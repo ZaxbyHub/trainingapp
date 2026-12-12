@@ -60,6 +60,15 @@ function entry(docId: string, axis: number, text: string) {
   return { docId, chunkIndex: axis, vector: unitVector(axis), text };
 }
 
+type NativeProbe = { liveCount(): number; deletedCount(): number };
+
+/** Runtime read of the live native instance for immediate-state assertions
+ * (the round-34 falsifiers demand the post-fault state BEFORE any save -
+ * the old save-merge rebuild masks leaks in persisted counts). */
+function nativeOf(index: InstanceType<typeof import('./vector-index').VectorIndex>): NativeProbe {
+  return (index as unknown as { index: NativeProbe }).index;
+}
+
 async function expectSearchHit(
   index: InstanceType<typeof import('./vector-index').VectorIndex>,
   vector: Float32Array,
@@ -145,6 +154,14 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     expect(failingInsert).toHaveBeenCalledTimes(1);
     vi.restoreAllMocks();
 
+    // Immediate post-fault native state (PC-88 falsifier, read BEFORE any
+    // save - the save-merge rebuild would discard the leak and mask it):
+    // the fault's allocated id 1 was rolled back (1 tombstone, live 0). The
+    // 0-based cursor assumption attempts softDelete(0) - rejected by the
+    // 1-based native - so the leak stays live (liveCount 1, deleted 0).
+    expect(nativeOf(index).liveCount()).toBe(0);
+    expect(nativeOf(index).deletedCount()).toBe(1);
+
     // Retry on the tombstone left by the rollback: the unhardened native's
     // ratio gate (1 tombstone vs 0 live = Infinity) would poison these.
     const retry = Array.from({ length: 4 }, (_, i) => entry('docB', i, `chunk ${i}`));
@@ -203,6 +220,14 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     });
     await expect(index.addBatch([entry('docC', 0, 'chunk 0')])).rejects.toThrow();
 
+    // Immediate post-fault native state (PC-88 falsifier, read BEFORE any
+    // save): fault 2 ran on the FRESH instance the live=0 swap-in installed
+    // after fault 1 emptied the index, so its rollback tombstone is the
+    // only one (live 0, deleted 1). The 0-based assumption leaves fault
+    // ids live and unmapped instead (live >= 1 here).
+    expect(nativeOf(index).liveCount()).toBe(0);
+    expect(nativeOf(index).deletedCount()).toBe(1);
+
     // The third attempt succeeds. With an aligned cursor the two faults
     // leaked nothing: every fault's allocated id was rolled back, so the
     // native's population is exactly the successful batch and the mapping
@@ -242,6 +267,67 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
       expect(twin.deletedCount()).toBe(0);
     } finally {
       twin.free();
+    }
+  });
+
+  it('PC-90: search scores are cosine similarities for NON-self pairs, before and after persistence', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    // 24 vectors: beyond the size where the broken cosine kernel still
+    // accidentally answers, so this also rejects the pre-fix boundary.
+    const docs = Array.from({ length: 24 }, (_, i) => entry(`docD${i}`, i, `chunk ${i}`));
+    const ids = await index.addBatch(docs);
+    expect(ids).toHaveLength(24);
+
+    const dot = (a: Float32Array, b: Float32Array): number => {
+      let sum = 0;
+      for (let i = 0; i < a.length; i += 1) sum += a[i] * b[i];
+      return sum;
+    };
+
+    // Query with docD0's vector; docD1's hit must carry the independently
+    // computed cosine similarity (dot product of the two unit vectors) -
+    // the native reports squared L2 distances, so a double-squared
+    // conversion (or none) fails this assertion even though an exact
+    // self-match (~1) cannot distinguish the units.
+    const query = docs[0].vector;
+    const results = await index.search(query, { k: 16 });
+    const own = results.find((r) => r.docId === 'docD0');
+    expect(own).toBeDefined();
+    expect(own!.score).toBeCloseTo(1, 5);
+    // Verify BY RECONSTRUCTION (no membership assertion on a specific
+    // non-self doc - which of the 23 other vectors lands in the top-16 is
+    // ranking-dependent): every returned non-self hit must carry exactly
+    // its own cosine similarity to the query. The broken cosine kernel's
+    // degenerate scores (and any double-squared conversion) fail this.
+    const byDoc = new Map(docs.map((d) => [d.docId, d.vector]));
+    const others = results.filter((r) => r.docId !== 'docD0');
+    expect(others.length).toBeGreaterThan(0);
+    for (const hit of others) {
+      const expected = dot(query, byDoc.get(hit.docId)!);
+      expect(hit.score).toBeCloseTo(expected, 4);
+    }
+
+    // And after persistence + fresh reload the same non-self semantics.
+    await index.save();
+    activeIndex?.dispose();
+    activeIndex = null;
+    modules!.vectorIndex.VectorIndex['instance'] = null;
+    const reloaded = vectorIndex.VectorIndex.getInstance();
+    activeIndex = reloaded;
+    await reloaded.initialize();
+    const reloadedResults = await reloaded.search(query, { k: 16 });
+    const reloadedOwn = reloadedResults.find((r) => r.docId === 'docD0');
+    expect(reloadedOwn).toBeDefined();
+    expect(reloadedOwn!.score).toBeCloseTo(1, 5);
+    const reloadedByDoc = new Map(docs.map((d) => [d.docId, d.vector]));
+    const reloadedOthers = reloadedResults.filter((r) => r.docId !== 'docD0');
+    expect(reloadedOthers.length).toBeGreaterThan(0);
+    for (const hit of reloadedOthers) {
+      const expected = dot(query, reloadedByDoc.get(hit.docId)!);
+      expect(hit.score).toBeCloseTo(expected, 4);
     }
   });
 });
