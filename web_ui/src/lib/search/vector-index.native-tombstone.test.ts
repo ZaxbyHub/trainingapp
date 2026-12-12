@@ -183,13 +183,14 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
       await expectSearchHit(reloaded, chunk.vector, 'docB', `chunk ${chunk.chunkIndex}`);
     }
 
-    // The persisted native carries EXACTLY the retried corpus and no
-    // leftover: a 0-based cursor assumption fails the rollback
-    // (softDelete(0) is rejected by the 1-based native), so the fault's
-    // allocated id stays LIVE and the saved counts expose the leak
-    // (5 live instead of 4). The swap-in (live=0 guard) legitimately
-    // replaces the emptied instance with a fresh one, so the rollback's
-    // tombstone no longer persists either.
+    // Durable coverage only - NOT the pre-fix discriminator: the old
+    // save-merge rebuild also produced this four-vector, zero-tombstone
+    // corpus from the leaked state (it discards unmapped ids and rebuilds
+    // without tombstones), so the saved counts cannot distinguish the
+    // 0-based cursor assumption on their own. The IMMEDIATE native-state
+    // assertions above (live 0 / one rollback tombstone, read before any
+    // save) are what expose the pre-fix leak. The swap-in (live=0 guard)
+    // legitimately replaces the emptied instance with a fresh one.
     const twin = await modules!.edgevec.EdgeVec.load(modules!.indexName);
     try {
       expect(twin.liveCount()).toBe(4);
@@ -256,11 +257,12 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
       await expectSearchHit(reloaded, chunk.vector, 'docC', `chunk ${chunk.chunkIndex}`);
     }
 
-    // Two faults, two rolled-back allocations: the persisted native holds
-    // EXACTLY the two mapped vectors and nothing else. The 0-based
-    // assumption leaves each fault's id live and unmapped instead (4 live).
-    // The swap-in (live=0 guard) legitimately clears the rollback
-    // tombstones with the emptied instance.
+    // Durable coverage only - NOT the pre-fix discriminator: the old
+    // save-merge rebuild likewise produced this two-vector,
+    // zero-tombstone corpus from the leaked state. The IMMEDIATE
+    // native-state assertions above are the pre-fix discriminators. The
+    // swap-in (live=0 guard) legitimately clears the rollback tombstones
+    // with the emptied instance.
     const twin = await modules!.edgevec.EdgeVec.load(modules!.indexName);
     try {
       expect(twin.liveCount()).toBe(2);
