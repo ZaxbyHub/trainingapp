@@ -303,7 +303,10 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
       'saveMapping'
     ).mockRejectedValue(new Error('mapping write failed'));
 
-    await expect(instance.save()).rejects.toThrow('mapping write failed');
+    // The public 'Save failed' wrapper invariant is frozen: the rejection must
+    // carry BOTH the wrapper and the injected underlying error text, so an
+    // unwrapped rejection cannot satisfy this check.
+    await expect(instance.save()).rejects.toThrow('Save failed: mapping write failed');
     expect(saveMapping).toHaveBeenCalledTimes(2);
 
     const disposeCalls = (temp[Symbol.dispose] as ReturnType<typeof vi.fn>).mock.calls.length;
