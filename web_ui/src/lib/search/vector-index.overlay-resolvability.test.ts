@@ -84,13 +84,11 @@ function makeTempInstance() {
         throw new Error(`softDelete: unknown vector id ${id}`);
       }
     }),
-    insertBatchWithProgress: vi.fn(
-      (vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => {
-        const ids = new BigUint64Array(vectors.map(() => BigInt(nextTempVectorId++)));
-        for (const id of ids) insertedIds.add(Number(id));
-        return { ids, inserted: vectors.length, total: vectors.length, free: vi.fn() };
-      }
-    ),
+    insert: vi.fn((_vector: Float32Array) => {
+      const id = nextTempVectorId++;
+      insertedIds.add(id);
+      return id;
+    }),
     save: vi.fn(async () => {}),
     liveCount: vi.fn(() => 0),
     canInsert: vi.fn(() => true),
@@ -244,17 +242,24 @@ describe('VectorIndex overlay resolvability (PRR-001 pin)', () => {
     const liveMap = (instance as unknown as {
       idMapping: Map<number, { docId: string; chunkIndex: number }>;
     }).idMapping;
-    for (const [id, meta] of liveMap) {
-      if (meta.docId === 'doc-resolv-a' || meta.docId === 'doc-resolv-c') {
-        expect(temp1.insertedIds.has(id)).toBe(true);
-      }
+    const snapshotEntries = [...liveMap].filter(([, meta]) =>
+      meta.docId === 'doc-resolv-a' || meta.docId === 'doc-resolv-c'
+    );
+    expect(snapshotEntries.map(([, meta]) => `${meta.docId}:${meta.chunkIndex}`).sort()).toEqual([
+      'doc-resolv-a:0', 'doc-resolv-c:0', 'doc-resolv-c:1',
+    ]);
+    for (const [id] of snapshotEntries) {
+      expect(temp1.insertedIds.has(id)).toBe(true);
     }
+    const cIds = snapshotEntries.filter(([, meta]) => meta.docId === 'doc-resolv-c').map(([id]) => id);
 
     // Behavioral consequence (PRR-006 contract): removing the re-put doc
     // must complete with every softDelete targeting an id the live index
     // holds — the faithful mock THROWS on anything else.
     await expect(instance.removeByDocId('doc-resolv-c')).resolves.toBeUndefined();
     expect(instance.hasDocEntries('doc-resolv-c')).toBe(false);
+    expect(temp1.softDelete).toHaveBeenCalledTimes(2);
+    expect(temp1.softDelete.mock.calls.map(([id]) => id).sort((a, b) => a - b)).toEqual(cIds.sort((a, b) => a - b));
     for (const call of temp1.softDelete.mock.calls) {
       expect(temp1.insertedIds.has(call[0])).toBe(true);
     }

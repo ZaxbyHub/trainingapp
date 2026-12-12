@@ -147,6 +147,7 @@ export class VectorIndex {
    */
   private loadOutcome: VectorLoadOutcome = 'unknown';
   private readonly mappingAuthorityListeners = new Set<MappingAuthorityListener>();
+  private mappingAuthorityGeneration = 0;
   private booting = false;
   private bootGeneration = 0;
   private bootSnapshotLoadFailed: unknown = null;
@@ -1580,12 +1581,20 @@ export class VectorIndex {
       return false;
     }
     let loadedIndex = null;
+    let ownsLoadedIndex = false;
+    const disposeTemporaryIndex = (): void => {
+      if (loadedIndex && ownsLoadedIndex) {
+        ownsLoadedIndex = false;
+        disposeEdgeVec(loadedIndex);
+      }
+    };
 
     try {
       // Use EdgeVec's native static load method (FIX #1)
       loadedIndex = await EdgeVec.load(INDEX_NAME);
+      ownsLoadedIndex = Boolean(loadedIndex);
       if (this.disposed) {
-        if (loadedIndex) disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
         return false;
       }
 
@@ -1608,13 +1617,13 @@ export class VectorIndex {
       // Load mapping FIRST — if this fails, we dispose loadedIndex and keep old index intact
       const mappingApplied = await this.loadMapping();
       if (this.disposed) {
-        disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
         return false;
       }
       if (!mappingApplied) {
         // PRR-004: unsaved local ops arrived during the refresh read — abort
         // the swap so their metadata is not wiped; the next save merges.
-        disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
         if (this.disposed) return false;
         // #402: the mapping was not applied, so the mapping's emptiness is
         // UNKNOWN, not a statement that the vectors were wiped.
@@ -1625,7 +1634,7 @@ export class VectorIndex {
       // A disposal can happen while the mapping read is awaited. The loaded
       // WASM instance belongs to this load until it is safely installed.
       if (this.disposed) {
-        disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
         return false;
       }
       // Only assign index after mapping loads successfully
@@ -1633,6 +1642,7 @@ export class VectorIndex {
         disposeEdgeVec(this.index);
       }
       this.index = loadedIndex;
+      ownsLoadedIndex = false;
       this.nextInternalId = this.nativeIdHighWater(loadedIndex);
       // #402: the snapshot loaded, but the MAPPING read decides whether the
       // mapping's emptiness is meaningful. 'authoritative' = the mapping row
@@ -1653,7 +1663,7 @@ export class VectorIndex {
       return true;
     } catch (error) {
       if (this.disposed) {
-        if (loadedIndex) disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
         return false;
       }
       // F17: a "not found" rejection is the expected fresh-boot case (no saved
@@ -1684,14 +1694,9 @@ export class VectorIndex {
         // must not act on it.
         this.transitionMappingOutcome('failed');
       }
-      // Dispose loadedIndex to avoid WASM memory leak
-      if (loadedIndex) {
-        if (typeof loadedIndex[Symbol.dispose] === 'function') {
-          loadedIndex[Symbol.dispose]();
-        } else if (typeof loadedIndex.free === 'function') {
-          loadedIndex.free();
-        }
-      }
+      // A load may fail before installation; after publication, only this.index
+      // owns the instance and catch cleanup must not free it as a temporary.
+      disposeTemporaryIndex();
       // Return false on load failure - index remains empty but usable
       return false;
     }
@@ -1728,11 +1733,33 @@ export class VectorIndex {
     const wasAuthoritative = this.isMappingAuthoritative();
     this.loadOutcome = outcome;
     const isAuthoritative = this.isMappingAuthoritative();
+    if (wasAuthoritative !== isAuthoritative) this.mappingAuthorityGeneration += 1;
     if (this.disposed) return;
     if (isAuthoritative && !wasAuthoritative) {
+      const transitionGeneration = this.mappingAuthorityGeneration;
       for (const listener of this.mappingAuthorityListeners) {
-        if (this.disposed) return;
-        listener(true);
+        if (
+          this.disposed ||
+          !this.isMappingAuthoritative() ||
+          this.mappingAuthorityGeneration !== transitionGeneration
+        ) {
+          return;
+        }
+        try {
+          listener(true);
+        } catch (error) {
+          console.warn('[VectorIndex] Mapping authority listener failed:', error);
+        }
+        // A callback may synchronously revoke authority and then restore it.
+        // In that case the nested transition delivered the new true event; do
+        // not continue this now-stale notification pass or emit duplicates.
+        if (
+          this.disposed ||
+          !this.isMappingAuthoritative() ||
+          this.mappingAuthorityGeneration !== transitionGeneration
+        ) {
+          return;
+        }
       }
     }
   }
@@ -1741,7 +1768,13 @@ export class VectorIndex {
   onMappingAuthority(listener: MappingAuthorityListener): () => void {
     if (this.disposed) return () => undefined;
     this.mappingAuthorityListeners.add(listener);
-    listener(this.isMappingAuthoritative());
+    try {
+      listener(this.isMappingAuthoritative());
+    } catch (error) {
+      // Keep the subscription active and return its disposer: a failed replay
+      // must neither escape to callers nor leave them without an unsubscribe.
+      console.warn('[VectorIndex] Mapping authority listener failed:', error);
+    }
     return () => this.mappingAuthorityListeners.delete(listener);
   }
 

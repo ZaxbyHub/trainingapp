@@ -167,13 +167,11 @@ function makeTempInstance() {
   return {
     insertedIds,
     softDelete: vi.fn(),
-    insertBatchWithProgress: vi.fn(
-      (vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => {
-        const ids = new BigUint64Array(vectors.map(() => BigInt(nextTempVectorId++)));
-        for (const id of ids) insertedIds.add(Number(id));
-        return { ids, inserted: vectors.length, total: vectors.length, free: vi.fn() };
-      }
-    ),
+    insert: vi.fn((_vector: Float32Array) => {
+      const id = nextTempVectorId++;
+      insertedIds.add(id);
+      return id;
+    }),
     save: vi.fn(async () => {}),
     liveCount: vi.fn(() => 0),
     canInsert: vi.fn(() => true),
