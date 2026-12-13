@@ -5,18 +5,34 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
 import App from './App';
 
 const state = vi.hoisted(() => ({
+  userDocRepair: { status: 'idle' as string, progress: 0, message: null as string | null, error: null as string | null, work: null as null | { done: number; total: number; docId: string } },
   // false = service init still pending (the boot overlay is up); reset to true before each test.
   isInitialized: true,
   initError: null as string | null,
   // Overrides the boot step text the init hook reports (null = derived from isInitialized).
   currentStep: null as string | null,
-  persistenceError: null as string | null,
-  clearPersistenceError: vi.fn(),
+    persistenceError: null as string | null,
+    clearPersistenceError: vi.fn(),
+    currentRoute: 'chat' as 'chat' | 'documents',
+    repairSubscribers: [] as Array<(repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void>,
+  useActualRepair: false,
+  repairEnsureReady: vi.fn(async () => true),
+  repairDocs: [] as Array<{ id: string; status: string }>,
+  repairChunks: [] as Array<{ docId: string; chunkIndex: number; text: string }>,
+  repairVectorCount: new Map<string, number>(),
+  // The repair snapshots a document's entry IDS and removes exactly those,
+  // so the mock models ids (the count is derived from them).
+  repairEntries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
+  repairLifecycleGeneration: 0,
+  encodeBatch: vi.fn(),
+  repairRegistered: false,
 }));
+
+const originalNavigatorLocks = Object.getOwnPropertyDescriptor(window.navigator, 'locks');
 
 vi.mock('./hooks/useConversations', () => ({
   useConversations: () => ({
@@ -42,6 +58,83 @@ vi.mock('./hooks/useConversations', () => ({
     isInitialized: true,
     historyReady: true,
   }),
+}));
+vi.mock('./lib/search/user-doc-reembed', async () => {
+  const actual = await vi.importActual<typeof import('./lib/search/user-doc-reembed')>('./lib/search/user-doc-reembed');
+  return {
+    ...actual,
+    getUserDocReembedState: () => state.useActualRepair ? actual.getUserDocReembedState() : state.userDocRepair,
+    registerUserDocReembedBoot: (...args: Parameters<typeof actual.registerUserDocReembedBoot>) => {
+      if (state.useActualRepair) {
+        state.repairRegistered = true;
+        actual.registerUserDocReembedBoot(...args);
+      }
+    },
+    disposeUserDocReembedBoot: (...args: Parameters<typeof actual.disposeUserDocReembedBoot>) => {
+      state.repairRegistered = false;
+      actual.disposeUserDocReembedBoot(...args);
+    },
+    subscribeUserDocReembed: (listener: (repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void) => state.useActualRepair
+      ? actual.subscribeUserDocReembed(listener)
+      : (() => { state.repairSubscribers.push(listener); listener(state.userDocRepair); return () => { state.repairSubscribers = state.repairSubscribers.filter((item) => item !== listener); }; })(),
+    retryUserDocReembed: actual.retryUserDocReembed,
+  };
+});
+vi.mock('./lib/search/vector-index', () => ({
+  getVectorIndex: () => ({
+    getLifecycleGeneration: () => state.repairLifecycleGeneration,
+    initialize: vi.fn(async () => undefined),
+    isReady: () => true,
+    isMappingAuthoritative: () => true,
+    onMappingAuthority: (listener: (authoritative: boolean) => void) => { listener(true); return () => undefined; },
+    // The repair replaces the entries that cover the chunks it re-embeds
+    // and leaves the others alone, so the mock models the chunk index each
+    // entry covers (the count is derived from them).
+    docEntryCount: (docId: string) => (state.repairEntries.get(docId) ?? []).length,
+    docEntries: (docId: string) => (state.repairEntries.get(docId) ?? []).map((entry) => ({ ...entry })),
+    addBatch: vi.fn(async (entries: Array<{ docId: string; chunkIndex: number }>) => {
+      const ids: string[] = [];
+      for (const [index, entry] of entries.entries()) {
+        const id = `repair-${entry.docId}-${index}`;
+        ids.push(id);
+        const live = state.repairEntries.get(entry.docId) ?? [];
+        live.push({ id, chunkIndex: entry.chunkIndex });
+        state.repairEntries.set(entry.docId, live);
+      }
+      for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
+      return ids;
+    }),
+    removeByDocId: vi.fn(async (docId: string) => {
+      state.repairEntries.set(docId, []);
+      state.repairVectorCount.set(docId, 0);
+    }),
+    removeEntriesByIds: vi.fn(async (ids: string[]) => {
+      const removing = new Set(ids);
+      for (const [docId, live] of state.repairEntries) {
+        const kept = live.filter((entry) => !removing.has(entry.id));
+        if (kept.length !== live.length) state.repairEntries.set(docId, kept);
+      }
+      for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
+    }),
+    withStableMapping<T>(operation: (save: () => Promise<void>) => Promise<T>): Promise<T> {
+      return operation(this.save);
+    },
+    save: vi.fn(async () => undefined),
+  }),
+}));
+vi.mock('./lib/search/keyword-index', () => ({
+  getKeywordIndex: () => ({
+    initialize: vi.fn(async () => undefined),
+    isReady: () => true,
+    size: () => state.repairChunks.length,
+    findChunks: (predicate: (chunk: (typeof state.repairChunks)[number]) => boolean, limit = 10) => state.repairChunks.filter(predicate).slice(0, limit),
+  }),
+}));
+vi.mock('./lib/storage/document-store', () => ({
+  loadDocuments: async () => state.repairDocs,
+}));
+vi.mock('./lib/embeddings/embedding-service', () => ({
+  getEmbeddingService: () => ({ encodeBatch: state.encodeBatch }),
 }));
 vi.mock('./hooks/useServiceInitialization', () => ({
   useServiceInitialization: () => ({
@@ -134,6 +227,12 @@ vi.mock('./lib/streaming', () => ({
 vi.mock('./pages/DocumentsPage', () => ({
   DocumentsPage: () => <div data-testid="documents-page-marker">Documents Page</div>,
 }));
+vi.mock('./layouts/AppLayout', () => ({
+  AppLayout: ({ children, currentPage, onNavigate }: { children: React.ReactNode; currentPage: string; onNavigate: (page: string) => void }) => {
+    state.currentRoute = currentPage as 'chat' | 'documents';
+    return <div><button onClick={() => onNavigate('documents')}>Documents</button><main>{children}</main></div>;
+  },
+}));
 vi.mock('./pages/SettingsPage', () => ({
   SettingsPage: () => <div data-testid="settings-page-marker">Settings Page</div>,
 }));
@@ -145,9 +244,22 @@ beforeEach(() => {
   state.currentStep = null;
   state.persistenceError = null;
   state.clearPersistenceError = vi.fn();
+  state.userDocRepair = { status: 'idle', progress: 0, message: null, error: null, work: null };
+  state.repairSubscribers = [];
+  state.useActualRepair = false;
+  state.repairRegistered = false;
+  state.repairEnsureReady.mockReset().mockResolvedValue(true);
+  state.repairDocs = [];
+  state.repairChunks = [];
+  state.repairVectorCount = new Map();
+  state.repairEntries = new Map();
+  state.repairLifecycleGeneration = 0;
+  state.encodeBatch.mockReset().mockImplementation(async (texts: string[]) => texts.map(() => new Float32Array(768)));
 });
 afterEach(() => {
   cleanup();
+  if (originalNavigatorLocks === undefined) Reflect.deleteProperty(window.navigator, 'locks');
+  else Object.defineProperty(window.navigator, 'locks', originalNavigatorLocks);
   // PRR-151-061: undo stubGlobal here so a failing assertion can never leak the
   // `location` stub into the next test.
   vi.unstubAllGlobals();
@@ -206,6 +318,57 @@ describe('App notices (Lumen phase 7)', () => {
     const banner = screen.getByText(/Search is degraded/).closest('.ui-banner') as HTMLElement;
     // The notice sits in a region element that already existed (inserted-with-content would be a new node).
     expect(before).toContain(banner.parentElement);
+  });
+
+  it('PC-52: renders monotonic progress from the real deferred multi-document repair service', async () => {
+    Object.defineProperty(window.navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: async (_name: string, optionsOrCallback: unknown, callback?: () => unknown) => {
+          const work = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
+          if (!work) throw new Error('navigator.locks.request requires a callback');
+          return work();
+        },
+      },
+    });
+    const { disposeUserDocReembedBoot, registerUserDocReembedBoot, subscribeUserDocReembed } = await import('./lib/search/user-doc-reembed');
+    state.useActualRepair = true;
+    state.repairEnsureReady.mockResolvedValue(true);
+    state.repairDocs = [{ id: 'doc-a', status: 'ready' }, { id: 'doc-b', status: 'ready' }];
+    state.repairChunks = [
+      { docId: 'doc-a', chunkIndex: 0, text: 'first document' },
+      { docId: 'doc-b', chunkIndex: 0, text: 'second document' },
+    ];
+    let reportFirstProgress!: () => void;
+    let finishFirst!: (vectors: Float32Array<ArrayBuffer>[]) => void;
+    let failSecond!: (error: Error) => void;
+    state.encodeBatch.mockImplementationOnce((_texts: string[], onProgress?: (done: number, total: number) => void) =>
+      new Promise<Float32Array<ArrayBuffer>[]>((resolve) => {
+        reportFirstProgress = () => onProgress?.(1, 1);
+        finishFirst = resolve;
+      }),
+    );
+    state.encodeBatch.mockImplementationOnce(() => new Promise<Float32Array<ArrayBuffer>[]>((_resolve, reject) => { failSecond = reject; }));
+    const snapshots: Array<{ done: number; total: number; docId: string }> = [];
+    const unsubscribe = subscribeUserDocReembed((snapshot) => {
+      if (snapshot.status === 'running' && snapshot.work) snapshots.push(snapshot.work);
+    });
+    render(<App />);
+    registerUserDocReembedBoot({ ensureEmbeddingReady: state.repairEnsureReady });
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-a: 0\/2 chunks across this repair pass/)).toBeInTheDocument());
+    expect(state.currentRoute).toBe('chat');
+    act(() => reportFirstProgress());
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-a: 1\/2 chunks across this repair pass/)).toBeInTheDocument());
+    act(() => finishFirst([new Float32Array(768)]));
+    await waitFor(() => expect(screen.getByText(/Restoring search for doc-b: 1\/2 chunks across this repair pass/)).toBeInTheDocument());
+    expect(screen.getAllByRole('status').some((region) => region.textContent?.includes('Restoring search for doc-b: 1/2 chunks across this repair pass.'))).toBe(true);
+    expect(snapshots.map((work) => work.done)).toEqual([0, 1, 1]);
+    expect(snapshots.every((work, index) => index === 0 || work.done >= snapshots[index - 1].done)).toBe(true);
+    act(() => failSecond(new Error('deferred shell test complete')));
+    await waitFor(() => expect(screen.getByText(/User document search repair failed/)).toHaveTextContent('deferred shell test complete'));
+    expect(state.currentRoute).toBe('chat');
+    unsubscribe();
+    disposeUserDocReembedBoot();
   });
 
   it('renders neither notice when there is no error', () => {
@@ -269,6 +432,7 @@ describe('App unsupported-browser notice', () => {
   });
 
   it('Electron: no notice even when the UA would classify as unsupported', async () => {
+    state.currentRoute = 'chat';
     setUa(UA.safari);
     vi.stubGlobal(
       'fetch',
@@ -282,7 +446,7 @@ describe('App unsupported-browser notice', () => {
     };
     render(<App />);
     // The boot gate resolves and the app shell mounts (so absence is not just "still booting").
-    await screen.findByRole('main');
+    await screen.findByText('Chat');
     expect(screen.queryByText(NOTICE)).toBeNull();
   });
 
