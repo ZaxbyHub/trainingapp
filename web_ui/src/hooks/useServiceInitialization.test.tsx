@@ -6,6 +6,16 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, cleanup, act } from '@testing-library/react';
 
+const { mockRegisterUserDocReembedBoot, mockDisposeUserDocReembedBoot } = vi.hoisted(() => ({
+  mockRegisterUserDocReembedBoot: vi.fn(),
+  mockDisposeUserDocReembedBoot: vi.fn(),
+}));
+
+vi.mock('../lib/search/user-doc-reembed', () => ({
+  registerUserDocReembedBoot: mockRegisterUserDocReembedBoot,
+  disposeUserDocReembedBoot: mockDisposeUserDocReembedBoot,
+}));
+
 // Mock the service modules (hoisted, apply on dynamic import after resetModules)
 vi.mock('../lib/embeddings/embedding-service', () => ({
   getEmbeddingService: vi.fn(),
@@ -446,6 +456,7 @@ describe('useServiceInitialization', () => {
 
       // vectorIndex.initialize should only be called once despite rerender (boot behavior unchanged)
       expect(mockVectorIndex.initialize).toHaveBeenCalledTimes(1);
+      expect(mockRegisterUserDocReembedBoot).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -512,7 +523,7 @@ describe('useServiceInitialization', () => {
       // Trigger lazy inits (as real app does on first RAG query)
       await act(async () => {
         await ensureEmbeddingServiceReady();
-        await ensureReadinessGateChecked();
+        await ensureReadinessGateChecked('wllama');
       });
 
       await waitFor(() => {

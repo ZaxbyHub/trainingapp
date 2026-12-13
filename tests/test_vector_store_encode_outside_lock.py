@@ -107,7 +107,7 @@ def sample_chunks():
 class TestEncodeSingleOutsideLock:
     """Tests for encode_single() being called outside the lock in search()."""
 
-    def test_search_encodes_outside_lock(self, vector_store, mock_embedding_model):
+    def test_search_encodes_outside_lock(self, vector_store):
         """Test that encode_single() is called OUTSIDE the lock in search() method."""
         # Track call order by wrapping embedder methods
         call_order = []
@@ -117,15 +117,16 @@ class TestEncodeSingleOutsideLock:
             call_order.append(("encode_single", text))
             return original_encode_single(text)
 
-        def tracked_collection_query(*args, **kwargs):
+        def tracked_collection_query(collection, *args, **kwargs):
+            assert collection is vector_store.collection
             call_order.append(("collection_query", args, kwargs))
             return {"documents": [[]], "metadatas": [[]], "distances": [[]]}
 
-        vector_store.embedder.encode_single = tracked_encode_single
-        original_query = vector_store.collection.query
-        vector_store.collection.query = tracked_collection_query
-
-        try:
+        # Chroma 0.4.16's Pydantic collection disallows assigning instance methods.
+        with (
+            patch.object(vector_store.embedder, "encode_single", tracked_encode_single),
+            patch.object(type(vector_store.collection), "query", tracked_collection_query),
+        ):
             # Call search without query_embedding - should encode first
             vector_store.search("Python programming", n_results=2)
 
@@ -140,9 +141,6 @@ class TestEncodeSingleOutsideLock:
             encode_idx = call_order.index(encode_calls[0])
             query_idx = call_order.index(query_calls[0])
             assert encode_idx < query_idx, "encode_single must be called BEFORE collection.query (outside lock)"
-        finally:
-            vector_store.embedder.encode_single = original_encode_single
-            vector_store.collection.query = original_query
 
     def test_search_skips_encoding_when_query_embedding_provided(self, vector_store):
         """Test that search() skips encoding when query_embedding is provided."""
