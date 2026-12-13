@@ -116,6 +116,9 @@ vi.mock('./lib/search/vector-index', () => ({
       }
       for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
     }),
+    withStableMapping<T>(operation: (save: () => Promise<void>) => Promise<T>): Promise<T> {
+      return operation(this.save);
+    },
     save: vi.fn(async () => undefined),
   }),
 }));
