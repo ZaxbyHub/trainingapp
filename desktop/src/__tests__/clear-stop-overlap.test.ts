@@ -80,6 +80,50 @@ test.each([false, true])('stop drains a pending clear before restart (journal fa
   }
 });
 
+test('document listing reports unavailable while a failed clear is pending', { timeout: 20_000 }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'trainingapp-clear-listing-'));
+  const host = new NodeBackendHost({
+    token, engine: new StubEngine(), storePath: path.join(root, 'store.sqlite'),
+    storeEmbeddingDims: 8, env: { TRAININGAPP_DESKTOP_EMBEDDER: 'hash' },
+  });
+  let release!: () => void;
+  let entered!: () => void;
+  const paused = new Promise<void>((resolve) => { release = resolve; });
+  const waiting = new Promise<void>((resolve) => { entered = resolve; });
+  let clearing: Promise<number> | undefined;
+  try {
+    const { port } = await host.start();
+    const base = 'http://127.0.0.1:' + port;
+    const headers = { 'x-desktop-token': token };
+    const form = new FormData();
+    form.append('file', new File(['A document retained when the journal fails. '.repeat(20)], 'retained.txt'));
+    const ingest = await fetch(base + '/ingest/file', { method: 'POST', headers, body: form, signal: AbortSignal.timeout(8_000) });
+    expect(await ingest.json()).toMatchObject({ success: true, documents: 1 });
+    vi.spyOn(audit, 'journalDestructiveTransition').mockImplementationOnce(async () => {
+      entered();
+      await paused;
+      throw new Error('fixture journal failure');
+    });
+    clearing = fetch(base + '/documents', { method: 'DELETE', headers, signal: AbortSignal.timeout(8_000) })
+      .then(async (response) => { await response.text(); return response.status; });
+    await Promise.race([waiting, clearing.then(() => { throw new Error('clear did not enter journal'); })]);
+    const during = await fetch(base + '/documents', { headers, signal: AbortSignal.timeout(8_000) });
+    expect(during.status).toBe(503);
+    await during.text();
+    release();
+    expect(await clearing).toBe(500);
+    const restored = await fetch(base + '/documents', { headers, signal: AbortSignal.timeout(8_000) });
+    expect(restored.status).toBe(200);
+    expect(await restored.json()).toMatchObject({ total: 1 });
+  } finally {
+    release();
+    await Promise.allSettled([clearing]);
+    await host.stop();
+    vi.restoreAllMocks();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test('clear discards an upload admitted before its body finished', { timeout: 20_000 }, async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'trainingapp-clear-admission-'));
   const host = new NodeBackendHost({

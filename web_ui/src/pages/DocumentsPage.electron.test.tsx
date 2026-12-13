@@ -118,6 +118,16 @@ function renderWithSession(session: DesktopSession) {
   );
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 beforeEach(() => {
   seenEvents.length = 0;
   window.addEventListener('documents-changed', documentsChangedListener);
@@ -243,14 +253,14 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     fireEvent.change(input, { target: { files: [file] } });
 
     expect(await screen.findByText("unsupported content", { exact: true })).toBeTruthy();
-    const checkbox = await screen.findByLabelText('Select failed upload 1: notes.txt');
+    const checkbox = await screen.findByRole('checkbox', { name: 'notes.txt (failed upload 1)' });
     fireEvent.click(checkbox);
     fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
 
     await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(1));
     expect(uploadFile).toHaveBeenCalledTimes(1);
     expect(uploadBatch.mock.calls[0][0]).toEqual([file]);
-    await waitFor(() => expect(screen.queryByLabelText('Select failed upload 1: notes.txt')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('checkbox', { name: 'notes.txt (failed upload 1)' })).toBeNull());
   });
 
   it('does not retry a failed same-name replacement over a ready document', async () => {
@@ -277,13 +287,13 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     const second = new File(['different bytes'], 'notes.txt', { type: 'text/plain' });
     fireEvent.change(input, { target: { files: [first, second] } });
 
-    const failed = await screen.findByLabelText('Select failed upload 2: notes.txt');
+    const failed = await screen.findByRole('checkbox', { name: 'notes.txt (failed upload 2)' });
     fireEvent.click(failed);
     fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
 
     await waitFor(() => expect(screen.getByText(/Rename this failed file before adding it again/i)).toBeTruthy());
     expect(uploadBatch).toHaveBeenCalledTimes(1);
-    expect(screen.queryByLabelText('Select failed upload 2: notes.txt')).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: 'notes.txt (failed upload 2)' })).toBeNull();
   });
 
   it('preserves a prior grouped success and still sends fresh files after a same-name conflict', async () => {
@@ -346,7 +356,7 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     fireEvent.change(input, { target: { files } });
 
     for (let position = 1; position <= files.length; position += 1) {
-      fireEvent.click(await screen.findByLabelText(`Select failed upload ${position}: ${files[position - 1].name}`));
+      fireEvent.click(await screen.findByRole('checkbox', { name: `${files[position - 1].name} (failed upload ${position})` }));
     }
     fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
 
@@ -391,12 +401,281 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     await waitFor(() => expect(
       screen.getAllByText(/Upload outcome unknown: connection dropped/i).length
     ).toBeGreaterThan(0));
-    const earlierFailure = await screen.findByLabelText('Select failed upload 1: x.txt');
+    const earlierFailure = await screen.findByRole('checkbox', { name: 'x.txt (failed upload 1)' });
     fireEvent.click(earlierFailure);
     fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
 
     await waitFor(() => expect(screen.getByText(/previous upload of "x\.txt" may already have been saved/i)).toBeTruthy());
     expect(uploadBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks a fresh same-name selection after an upload outcome becomes uncertain', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const uploadBatch = vi.fn().mockRejectedValueOnce(new Error('connection dropped'));
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['first'], 'notes.txt', { type: 'text/plain' }),
+      new File(['other'], 'other.txt', { type: 'text/plain' }),
+    ] } });
+    await screen.findAllByText(/Upload outcome unknown: connection dropped/i);
+
+    fireEvent.change(input, { target: { files: [new File(['different bytes'], 'notes.txt', { type: 'text/plain' })] } });
+
+    expect(await screen.findByText(/a previous upload may already have been saved\. Rename the file or check the desktop library/i)).toBeTruthy();
+    expect(uploadBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('protects an older same-name retry when clear fails during a later in-flight upload', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const activeUpload = deferred<unknown>();
+    const uploadBatch = vi.fn()
+      .mockResolvedValueOnce({
+        total_files: 2, successful: 1, failed: 1,
+        results: [
+          { filename: 'notes.txt', success: false, chunks_added: 0, error: 'first failure' },
+          { filename: 'saved.txt', success: true, chunks_added: 2 },
+        ],
+      })
+      .mockImplementationOnce(() => activeUpload.promise);
+    const clearDocuments = vi.fn().mockRejectedValue(new Error('clear failed'));
+    renderWithSession(makeSession({ listDocuments, uploadBatch, clearDocuments }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['first'], 'notes.txt', { type: 'text/plain' }),
+      new File(['saved'], 'saved.txt', { type: 'text/plain' }),
+    ] } });
+    const olderFailure = await screen.findByRole('checkbox', { name: 'notes.txt (failed upload 1)' });
+
+    fireEvent.change(input, { target: { files: [
+      new File(['different bytes'], 'notes.txt', { type: 'text/plain' }),
+      new File(['new'], 'new.txt', { type: 'text/plain' }),
+    ] } });
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByLabelText('Clear all documents'));
+    fireEvent.click(screen.getByLabelText('Confirm clear all documents'));
+    await screen.findByText(/Failed to clear documents: clear failed/i);
+    activeUpload.reject(new Error('connection dropped'));
+    await screen.findAllByText(/Upload outcome unknown: connection dropped/i);
+
+    fireEvent.click(olderFailure);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    expect(await screen.findByText(/A previous upload of "notes\.txt" may already have been saved/i)).toBeTruthy();
+    expect(uploadBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps queued files safe and selected when a clear fails after the active batch settles', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const activeBatch = deferred<unknown>();
+    const uploadBatch = vi.fn()
+      .mockImplementationOnce(() => activeBatch.promise)
+      .mockImplementationOnce(async (files: File[]) => ({
+        total_files: files.length,
+        successful: files.length,
+        failed: 0,
+        results: files.map((file) => ({ filename: file.name, success: true, chunks_added: 2 })),
+      }));
+    const clearRequest = deferred<unknown>();
+    const clearDocuments = vi.fn(() => clearRequest.promise);
+    renderWithSession(makeSession({ listDocuments, uploadBatch, clearDocuments }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    // Force two groups without moving the queued row outside the viewport
+    // or allocating real 30 MiB payloads for an API client mock.
+    const files = ['active.txt', 'queued.txt'].map((name) => {
+      const file = new File([name], name, { type: 'text/plain' });
+      Object.defineProperty(file, 'size', { value: 30 * 1024 * 1024 });
+      return file;
+    });
+    fireEvent.change(input, { target: { files } });
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByLabelText('Clear all documents'));
+    fireEvent.click(screen.getByLabelText('Confirm clear all documents'));
+    await waitFor(() => expect(clearDocuments).toHaveBeenCalledTimes(1));
+
+    activeBatch.resolve({
+      total_files: 1,
+      successful: 1,
+      failed: 0,
+      results: [{ filename: 'active.txt', success: true, chunks_added: 2 }],
+    });
+    await screen.findAllByText(/2 chunks/i);
+    clearRequest.reject(new Error('clear failed'));
+
+    const queued = await screen.findByRole('checkbox', { name: 'queued.txt (failed upload 2)' });
+    expect(queued).toBeChecked();
+    expect(uploadBatch).toHaveBeenCalledExactlyOnceWith([files[0]]);
+    expect(screen.getByText(/Upload was not sent because clear-all interrupted it/i)).toBeTruthy();
+    expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(2));
+    expect(uploadBatch.mock.calls[1]?.[0]).toEqual([files[1]]);
+  });
+
+  it('returns focus to Upload when the last selected retry removes its panel', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const uploadBatch = vi.fn()
+      .mockResolvedValueOnce({
+        total_files: 2, successful: 1, failed: 1,
+        results: [
+          { filename: 'notes.txt', success: false, chunks_added: 0, error: 'temporary failure' },
+          { filename: 'saved.txt', success: true, chunks_added: 2 },
+        ],
+      })
+      .mockResolvedValueOnce({
+        total_files: 1, successful: 1, failed: 0,
+        results: [{ filename: 'notes.txt', success: true, chunks_added: 3 }],
+      });
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['notes'], 'notes.txt', { type: 'text/plain' }),
+      new File(['saved'], 'saved.txt', { type: 'text/plain' }),
+    ] } });
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'notes.txt (failed upload 1)' }));
+    const retryButton = screen.getByRole('button', { name: 'Retry selected files' });
+    retryButton.focus();
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Failed batch uploads' })).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Upload' }));
+  });
+
+  it('does not steal focus if the user moves to another control while a retry runs', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const retryResponse = deferred<unknown>();
+    const uploadBatch = vi.fn()
+      .mockResolvedValueOnce({
+        total_files: 2, successful: 1, failed: 1,
+        results: [
+          { filename: 'notes.txt', success: false, chunks_added: 0, error: 'temporary failure' },
+          { filename: 'saved.txt', success: true, chunks_added: 2 },
+        ],
+      })
+      .mockImplementationOnce(() => retryResponse.promise);
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['notes'], 'notes.txt', { type: 'text/plain' }),
+      new File(['saved'], 'saved.txt', { type: 'text/plain' }),
+    ] } });
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'notes.txt (failed upload 1)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+    const clearButton = screen.getByLabelText('Clear all documents');
+    clearButton.focus();
+    retryResponse.resolve({
+      total_files: 1,
+      successful: 1,
+      failed: 0,
+      results: [{ filename: 'notes.txt', success: true, chunks_added: 3 }],
+    });
+
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Failed batch uploads' })).toBeNull());
+    expect(document.activeElement).toBe(clearButton);
+  });
+
+  it('does not classify a confirmed clear as failed when the follow-up listing fails', async () => {
+    const listAfterClear = deferred<never>();
+    const listDocuments = vi.fn()
+      .mockResolvedValueOnce({ documents: [], total: 0 })
+      .mockImplementationOnce(() => listAfterClear.promise);
+    const activeBatch = deferred<unknown>();
+    const uploadBatch = vi.fn(() => activeBatch.promise);
+    const clearDocuments = vi.fn(async () => ({ status: 'cleared' }));
+    renderWithSession(makeSession({ listDocuments, uploadBatch, clearDocuments }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['one'], 'one.txt', { type: 'text/plain' }),
+      new File(['two'], 'two.txt', { type: 'text/plain' }),
+    ] } });
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByLabelText('Clear all documents'));
+    fireEvent.click(screen.getByLabelText('Confirm clear all documents'));
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
+
+    activeBatch.resolve({
+      total_files: 2,
+      successful: 2,
+      failed: 0,
+      results: [
+        { filename: 'one.txt', success: true, chunks_added: 2 },
+        { filename: 'two.txt', success: true, chunks_added: 2 },
+      ],
+    });
+    listAfterClear.reject(new Error('listing unavailable'));
+
+    await screen.findByText(/Documents were cleared, but the desktop library could not refresh: listing unavailable/i);
+    expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
+    expect(screen.queryByText('one.txt')).toBeNull();
+    expect(screen.queryByText('two.txt')).toBeNull();
+  });
+
+  it('keeps a pre-clear receipt stale across a later failed clear', async () => {
+    const initialBatch = deferred<unknown>();
+    const uploadBatch = vi.fn(() => initialBatch.promise);
+    const clearDocuments = vi.fn()
+      .mockResolvedValueOnce({ status: 'cleared' })
+      .mockRejectedValueOnce(new Error('second clear failed'));
+    const listDocuments = vi.fn()
+      .mockResolvedValueOnce({ documents: [], total: 0 })
+      // A document added by another writer after the confirmed clear makes a
+      // second clear available while the old upload receipt is still pending.
+      .mockResolvedValueOnce({ documents: [{ id: 'C:/docs/external.pdf', chunk_count: 1 }], total: 1 });
+    renderWithSession(makeSession({ listDocuments, uploadBatch, clearDocuments }));
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    fireEvent.change(input, { target: { files: [
+      new File(['old one'], 'old-one.txt', { type: 'text/plain' }),
+      new File(['old two'], 'old-two.txt', { type: 'text/plain' }),
+    ] } });
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByLabelText('Clear all documents'));
+    fireEvent.click(screen.getByLabelText('Confirm clear all documents'));
+    await screen.findByText('external.pdf');
+    fireEvent.click(screen.getByLabelText('Clear all documents'));
+    fireEvent.click(screen.getByLabelText('Confirm clear all documents'));
+    await screen.findByText(/Failed to clear documents: second clear failed/i);
+
+    initialBatch.resolve({
+      total_files: 2,
+      successful: 2,
+      failed: 0,
+      results: [
+        { filename: 'old-one.txt', success: true, chunks_added: 2 },
+        { filename: 'old-two.txt', success: true, chunks_added: 2 },
+      ],
+    });
+    await waitFor(() => expect(screen.queryByText('old-one.txt')).toBeNull());
+    expect(screen.queryByRole('region', { name: 'Failed batch uploads' })).toBeNull();
+    expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
   });
 
   it('DELETE is clear-all via the header button (no per-document delete in the contract)', async () => {

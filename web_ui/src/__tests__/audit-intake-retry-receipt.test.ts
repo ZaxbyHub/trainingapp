@@ -142,7 +142,7 @@ describe('DocumentsPage Electron batch receipt and retry', () => {
     await waitFor(() => expect(screen.getByText('unsupported content')).toBeInTheDocument());
     expect(screen.getAllByText('notes.txt').length).toBeGreaterThan(1);
     expect(screen.getByText(/4 chunks/i)).toBeInTheDocument();
-    expect(screen.getByRole('checkbox', { name: 'Select failed upload 2: notes.txt' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'notes.txt (failed upload 2)' })).toBeInTheDocument();
   });
 
   it('retries only the checked failed position after an all-failed batch', async () => {
@@ -168,7 +168,7 @@ describe('DocumentsPage Electron batch receipt and retry', () => {
     await selectFiles([first, second, third]);
 
     await waitFor(() => expect(screen.getByText('third failure')).toBeInTheDocument());
-    const selectSecond = screen.getByRole('checkbox', { name: 'Select failed upload 2: same.txt' });
+    const selectSecond = screen.getByRole('checkbox', { name: 'same.txt (failed upload 2)' });
     fireEvent.click(selectSecond);
     fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
 
@@ -180,16 +180,46 @@ describe('DocumentsPage Electron batch receipt and retry', () => {
     expect(screen.getByText('third failure')).toBeInTheDocument();
   });
 
+  it('preserves selected files after a definite pre-ingest batch rejection', async () => {
+    const uploadBatch = vi.fn()
+      .mockResolvedValueOnce({
+        total_files: 2, successful: 0, failed: 2,
+        results: [
+          { filename: 'first.txt', success: false, chunks_added: 0, error: 'first failure' },
+          { filename: 'second.txt', success: false, chunks_added: 0, error: 'second failure' },
+        ],
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('Batch rejected before ingestion'), { status: 400 }));
+    const session = makeSession({ uploadBatch });
+    renderPage(session);
+    const first = new File(['first'], 'first.txt', { type: 'text/plain' });
+    const second = new File(['second'], 'second.txt', { type: 'text/plain' });
+    await selectFiles([first, second]);
+
+    const firstCheckbox = await screen.findByRole('checkbox', { name: 'first.txt (failed upload 1)' });
+    const secondCheckbox = screen.getByRole('checkbox', { name: 'second.txt (failed upload 2)' });
+    fireEvent.click(firstCheckbox);
+    fireEvent.click(secondCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    await waitFor(() => expect(screen.getByText(/Batch upload was rejected before ingestion/i)).toBeInTheDocument());
+    expect(firstCheckbox).toBeChecked();
+    expect(secondCheckbox).toBeChecked();
+    expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
+    expect(uploadBatch.mock.calls[1]?.[0]).toEqual([first, second]);
+  });
+
   it('keeps a single-upload HTTP failure distinct from an item failure in a successful batch', async () => {
     const uploadBatch = vi.fn();
-    const uploadFile = vi.fn().mockRejectedValueOnce(new Error('413 Request too large'));
+    const uploadFile = vi.fn().mockRejectedValueOnce(Object.assign(new Error('413 Request too large'), { status: 413 }));
     const session = makeSession({ uploadBatch, uploadFile });
     renderPage(session);
     const file = new File(['valid'], 'valid.txt', { type: 'text/plain' });
     await selectFiles([file]);
 
     await waitFor(() => expect(screen.getByText('413 Request too large')).toBeInTheDocument());
-    expect(screen.queryByRole('checkbox', { name: /select failed upload/i })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Failed batch uploads' })).not.toBeInTheDocument();
+    expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
     expect(uploadFile).toHaveBeenCalledTimes(1);
     expect(uploadBatch).not.toHaveBeenCalled();
   });

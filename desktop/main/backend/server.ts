@@ -23,7 +23,7 @@ import { RESERVED_PROFILE_HEADER_NAME, ModelNotConfiguredError, type Citation, t
 import { PackManagerError } from './store/pack-manager.js';
 import { StoreUnavailableError, type StoreHandle } from './store/sqlite-store.js';
 import { ExternalProviderError } from './net/provider-error.js';
-import { isSupportedFile } from './ingest/extractors.js';
+import { extensionOf, isSupportedFile } from './ingest/extractors.js';
 
 /** universal-provider-settings-overhaul: external.* keys never reach settings.json. */
 function isExternalKey(key: string): boolean {
@@ -919,9 +919,11 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               return;
             }
             if (!isSupportedFile(input.name)) {
-              const extensionStart = input.name.lastIndexOf('.');
-              const extension = extensionStart >= 0 ? input.name.slice(extensionStart).toLowerCase() : '';
-              sendJson(res, 400, { detail: `Unsupported file type: ${extension}` }, cors);
+              const extension = extensionOf(input.name);
+              const detail = extension && extension !== '.'
+                ? `Unsupported file type: ${extension}`
+                : 'Unsupported file type: choose a file with a supported extension';
+              sendJson(res, 400, { detail }, cors);
               return;
             }
             assertAdmittedStore();

@@ -250,6 +250,16 @@ describe('audit intake multipart conservation (AC1, AC3)', () => {
     );
   }
 
+  itReal('explains why a single file without an extension cannot be ingested', async () => {
+    const root = makeTempDir();
+    const form = multipart('file', [{ filename: 'README', content: 'Training material' }]);
+    await withHost(path.join(root, 'store', 'store.sqlite'), async (port) => {
+      const response = await postMultipart(port, 'file', form.body, form.contentType);
+      expect(response.status).toBe(400);
+      expect(response.json.detail).toBe('Unsupported file type: choose a file with a supported extension');
+    });
+  });
+
   itReal('the shared multipart limit remains the OpenAPI batch limit', () => {
     const overLimit = matrix.cases.find((scenario) => scenario.name === 'too-many-including-leading-empty');
     expect(overLimit).toBeDefined();

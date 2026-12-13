@@ -131,7 +131,10 @@ export class StoreDocumentSurface implements DocumentSurface {
 
   async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }> {
     const store = this.opts.getStore();
-    if (store === null) return { documents: [], total: 0 };
+    if (store === null) {
+      if (this.clearInFlight !== null || this.resetTarget !== null) throw new StoreUnavailableError();
+      return { documents: [], total: 0 };
+    }
     const rows = store.db
       .prepare(
         'SELECT d.path AS path, COUNT(c.id) AS chunk_count FROM docs d LEFT JOIN chunks c ON c.doc_id = d.id ' +
@@ -194,7 +197,23 @@ export class StoreDocumentSurface implements DocumentSurface {
     // If removal, opening or probing fails, retain the target for a later
     // explicit clear. Do not reopen stale bytes or publish an unprobed handle.
     for (const suffix of ['', '-wal', '-shm']) {
-      fs.rmSync(target.dbPath + suffix, { force: true });
+      const targetPath = target.dbPath + suffix;
+      try {
+        fs.rmSync(targetPath, { force: true });
+      } catch (err) {
+        console.error(
+          `[trainingapp-store] clear-cache: failed to remove ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        // A failed main database removal cannot be ignored. For sidecars,
+        // continue only when a fresh metadata lookup confirms the path is gone.
+        if (suffix === '') throw err;
+        try {
+          fs.lstatSync(targetPath);
+        } catch (statError) {
+          if (typeof statError === 'object' && statError !== null && 'code' in statError && statError.code === 'ENOENT') continue;
+        }
+        throw err;
+      }
     }
     const fresh = openStore({
       ...target,
@@ -244,7 +263,7 @@ export class StoreDocumentSurface implements DocumentSurface {
         successful: 0,
         failed: inputs?.length ?? 0,
         results: (inputs ?? []).map((input) => ({
-          filename: input.name, success: false, chunks_added: 0, error: 'Document store unavailable',
+          filename: input.name, success: false, chunks_added: 0, error: new StoreUnavailableError().message,
         })),
       };
     }
