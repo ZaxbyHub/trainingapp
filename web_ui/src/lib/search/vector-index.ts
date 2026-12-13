@@ -2089,6 +2089,36 @@ export class VectorIndex {
   }
 
   /**
+   * Snapshot the full restorable entries for one document.
+   *
+   * Each id is the internal id accepted by `removeEntriesByIds`, paired with
+   * the mapping metadata and retained vector for that same id. Mappings whose
+   * raw vector is unavailable are skipped because they cannot be restored.
+   */
+  docEntrySnapshots(docId: string): Array<{ id: string; entry: EmbeddingEntry }> {
+    const snapshots: Array<{ id: string; entry: EmbeddingEntry }> = [];
+    for (const [internalId, metadata] of this.idMapping) {
+      if (metadata.docId !== docId) continue;
+      const vector = this.vectorsById.get(internalId);
+      if (vector === undefined) continue;
+      snapshots.push({
+        id: String(internalId),
+        entry: {
+          docId: metadata.docId,
+          chunkIndex: metadata.chunkIndex,
+          vector: vector.slice(),
+          ...(metadata.text !== undefined ? { text: metadata.text } : {}),
+          ...(metadata.source !== undefined ? { source: metadata.source } : {}),
+          ...(metadata.page !== undefined ? { page: metadata.page } : {}),
+          ...(metadata.packId !== undefined ? { packId: metadata.packId } : {}),
+          ...(metadata.packVersion !== undefined ? { packVersion: metadata.packVersion } : {}),
+        },
+      });
+    }
+    return snapshots;
+  }
+
+  /**
    * Get the number of vectors in the index.
    */
   size(): number {

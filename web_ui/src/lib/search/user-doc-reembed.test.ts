@@ -5,14 +5,22 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 
 const h = vi.hoisted(() => ({
   chunks: [] as Array<{ docId: string; chunkIndex: number; text: string; source?: string; packId?: string; packVersion?: string }>,
-  docs: [] as Array<{ id: string; status?: string }>,
+  docs: [] as Array<{ id: string; status?: string; chunkCount?: number }>,
   vectorCount: new Map<string, number>(),
   // The document's live ENTRIES: the id and the CHUNK INDEX the entry
   // covers. The repair replaces the entries that cover the chunks it
   // re-embeds and leaves the others alone, so the mock has to model the
   // chunk index, not a bare id or a count.
-  entries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
+  entries: new Map<string, Array<{ id: string; chunkIndex: number; vector?: Float32Array; text?: string; source?: string; page?: number; packId?: string; packVersion?: string }>>(),
   nextEntryId: 0,
+  documentLoadFailures: 0,
+  keywordChunksFailOnce: false,
+  authorityFlipOnSecondLoad: false,
+  authorityEventOnSecondLoad: false,
+  // T1c/T1d: when true, suppress the authority replay fired on subscription
+  // so authority restoration is driven only through the queued-event path.
+  suppressAuthorityReplay: false,
+  failNextAdd: false,
   // The chunk index a concurrent writer's entry covers: one the keyword
   // index does NOT hold, because that is the vector the repair could
   // never re-create.
@@ -70,6 +78,12 @@ const h = vi.hoisted(() => ({
     this.vectorCount = new Map();
     this.entries = new Map();
     this.nextEntryId = 0;
+    this.documentLoadFailures = 0;
+    this.keywordChunksFailOnce = false;
+    this.authorityFlipOnSecondLoad = false;
+    this.authorityEventOnSecondLoad = false;
+    this.suppressAuthorityReplay = false;
+    this.failNextAdd = false;
     this.foreignChunkIndex = 99;
     this.reuseRemovedIds = false;
     this.lastRemovedIds = [];
@@ -118,11 +132,26 @@ vi.mock('./vector-index', () => ({
     isMappingAuthoritative: () => h.authority,
     onMappingAuthority: (listener: (value: boolean) => void) => {
       h.authorityListeners.push(listener);
-      listener(h.authority);
+      if (!h.suppressAuthorityReplay) listener(h.authority);
       return () => { h.authorityListeners = h.authorityListeners.filter((entry) => entry !== listener); };
     },
     docEntryCount: (docId: string) => (h.entries.get(docId) ?? []).length,
-    docEntries: (docId: string) => (h.entries.get(docId) ?? []).map((entry) => ({ ...entry })),
+    docEntries: (docId: string) => (h.entries.get(docId) ?? []).map((entry) => ({ id: entry.id, chunkIndex: entry.chunkIndex })),
+    docEntrySnapshots: (docId: string) => (h.entries.get(docId) ?? [])
+      .filter((entry) => entry.vector !== undefined)
+      .map((entry) => ({
+        id: entry.id,
+        entry: {
+          docId,
+          chunkIndex: entry.chunkIndex,
+          vector: entry.vector!,
+          ...(entry.text !== undefined ? { text: entry.text } : {}),
+          ...(entry.source !== undefined ? { source: entry.source } : {}),
+          ...(entry.page !== undefined ? { page: entry.page } : {}),
+          ...(entry.packId !== undefined ? { packId: entry.packId } : {}),
+          ...(entry.packVersion !== undefined ? { packVersion: entry.packVersion } : {}),
+        },
+      })),
     removeByDocId: vi.fn(async (docId: string) => {
       // The document-wide removal frees the document's ids, exactly as the
       // exact removal does - the index can hand a freed id back.
@@ -130,7 +159,11 @@ vi.mock('./vector-index', () => ({
       h.entries.set(docId, []);
       h.vectorCount.set(docId, 0);
     }),
-    addBatch: async (entries: Array<{ docId: string; chunkIndex: number }>) => {
+    addBatch: async (entries: Array<{ docId: string; chunkIndex: number; vector?: Float32Array; text?: string; source?: string; page?: number }>) => {
+      if (h.failNextAdd) {
+        h.failNextAdd = false;
+        throw new Error('replacement insertion failed');
+      }
       h.activeAdds += 1;
       h.maxActiveAdds = Math.max(h.maxActiveAdds, h.activeAdds);
       if (h.insertGate) {
@@ -147,7 +180,7 @@ vi.mock('./vector-index', () => ({
       h.encodeProgress?.(entries.length, entries.length);
       entries.slice(0, count).forEach((entry, index) => {
         const live = h.entries.get(entry.docId) ?? [];
-        live.push({ id: ids[index], chunkIndex: entry.chunkIndex });
+        live.push({ ...entry, id: ids[index] });
         h.entries.set(entry.docId, live);
       });
       if (h.concurrentInsertion) {
@@ -209,12 +242,21 @@ vi.mock('./keyword-index', () => ({
     initialize: vi.fn(async () => undefined),
     isReady: () => true,
     size: () => h.chunks.length,
-    findChunks: (predicate: (chunk: (typeof h.chunks)[number]) => boolean, limit = 10) =>
-      h.chunks.filter(predicate).slice(0, limit),
+    findChunks: (predicate: (chunk: (typeof h.chunks)[number]) => boolean, limit = 10) => {
+      if (h.keywordChunksFailOnce) {
+        h.keywordChunksFailOnce = false;
+        return [];
+      }
+      return h.chunks.filter(predicate).slice(0, limit);
+    },
   }),
 }));
-vi.mock('../storage/document-store', () => ({
-  loadDocuments: async () => {
+vi.mock('../storage/document-store', () => {
+  const loadOrThrow = async () => {
+    if (h.documentLoadFailures > 0) {
+      h.documentLoadFailures -= 1;
+      throw new Error('document database unavailable');
+    }
     // A concurrent writer adds an entry for the SAME document during the
     // repair's own await - the window the document-wide removal used to
     // sweep (R1). The repair loads the documents at four points: the
@@ -223,6 +265,13 @@ vi.mock('../storage/document-store', () => ({
     // insertion. The THIRD call is the one inside the window between the
     // snapshot and the removal, so the insertion lands there.
     h.loadCalls += 1;
+    if (h.authorityFlipOnSecondLoad && h.loadCalls === 2) h.authority = false;
+    if (h.authorityEventOnSecondLoad && h.loadCalls === 2) {
+      h.authority = true;
+      h.authorityListeners.forEach((listener) => listener(true));
+      h.failNextAdd = true;
+      return h.docs.map((doc) => ({ ...doc, status: doc.status ?? 'ready' }));
+    }
     if (h.concurrentDuringLoad && h.concurrentDocId !== null && h.loadCalls === 3) {
       const live = h.entries.get(h.concurrentDocId) ?? [];
       live.push({ id: 'concurrent-during-load', chunkIndex: h.foreignChunkIndex });
@@ -230,8 +279,18 @@ vi.mock('../storage/document-store', () => ({
       h.concurrentDocId = null;
     }
     return h.docs.map((doc) => ({ ...doc, status: doc.status ?? 'ready' }));
-  },
-}));
+  };
+  return {
+    loadDocuments: async () => {
+      try {
+        return await loadOrThrow();
+      } catch {
+        return [];
+      }
+    },
+    loadDocumentsOrThrow: loadOrThrow,
+  };
+});
 vi.mock('../embeddings/embedding-service', () => ({
   getEmbeddingService: () => ({ encodeBatch: h.encode }),
 }));
@@ -291,7 +350,7 @@ describe('#407 user-document repair', () => {
   test('a disposed repair does not save or publish completion after stale-vector removal resumes', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
-    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0 }]);
+    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0, vector: new Float32Array(768) }]);
     h.removalGate = true;
     const subscriber = vi.fn();
     const unsubscribe = subscribeUserDocReembed(subscriber);
@@ -363,7 +422,7 @@ describe('#407 user-document repair', () => {
   test('authority loss during stale-vector removal remains a failed repair', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
-    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0 }]);
+    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0, vector: new Float32Array(768) }]);
     h.loseAuthorityOnRemove = true;
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
@@ -425,12 +484,12 @@ describe('#407 user-document repair', () => {
   test('resolves numeric IDs against the current mapping after embedding', async () => {
     h.docs = [{ id: 'repair' }, { id: 'other' }];
     h.chunks = chunks('repair', 2);
-    h.entries.set('repair', [{ id: '1', chunkIndex: 0 }]);
+    h.entries.set('repair', [{ id: '1', chunkIndex: 0, vector: new Float32Array(768) }]);
     h.encode.mockImplementationOnce(async (texts) => {
       // A completed merge carries another document at ID 1, and
       // reinserts the repair target at ID 2.
-      h.entries.set('other', [{ id: '1', chunkIndex: 0 }]);
-      h.entries.set('repair', [{ id: '2', chunkIndex: 0 }]);
+      h.entries.set('other', [{ id: '1', chunkIndex: 0, vector: new Float32Array(768) }]);
+      h.entries.set('repair', [{ id: '2', chunkIndex: 0, vector: new Float32Array(768) }]);
       return texts.map(() => new Float32Array(768));
     });
     await boot();
@@ -441,8 +500,57 @@ describe('#407 user-document repair', () => {
     expect(h.saves[0].repair).not.toContain('2');
   });
 
+  test('T1a: document-store failure is failed and a later recovered pass completes', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 1);
+    h.documentLoadFailures = 1;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/document database unavailable/);
+    await retryUserDocReembed();
+    expect(getUserDocReembedState().status).toBe('complete');
+    expect(liveCount('doc')).toBe(1);
+  });
+
+  test('T1b: ready stored documents with a failed keyword chunk load do not publish complete', async () => {
+    h.docs = [{ id: 'doc', chunkCount: 1 }];
+    h.chunks = chunks('doc', 1);
+    h.keywordChunksFailOnce = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/keyword index reported no chunks.*retry or reopen/i);
+    expect(h.ensure).not.toHaveBeenCalled();
+  });
+
+  test('T1c: authority loss during the locked pass fails and restoration event reruns it', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 1);
+    h.entries.set('doc', []);
+    h.authorityFlipOnSecondLoad = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/mapping authority changed during vector repair/i);
+    h.authorityFlipOnSecondLoad = false;
+    h.authority = true;
+    h.authorityListeners.forEach((listener) => listener(true));
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(liveCount('doc')).toBe(1);
+  });
+
+  test('T1d: authority restoration queued during a failing pass reruns without manual retry', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 1);
+    h.authorityEventOnSecondLoad = true;
+    h.suppressAuthorityReplay = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(liveCount('doc')).toBe(1);
+    expect(h.saves).toHaveLength(1);
+    expect(h.passStarts).toBe(2);
+  });
+
   test('does not initialize the model or publish progress when there is no candidate', async () => {
-    h.docs = [{ id: 'empty-library' }];
+    h.docs = [];
     h.chunks = [];
     const subscriber = vi.fn();
     const unsubscribe = subscribeUserDocReembed(subscriber);
@@ -458,8 +566,8 @@ describe('#407 user-document repair', () => {
     h.docs = [{ id: 'healthy-doc' }];
     h.chunks = chunks('healthy-doc', 2);
     h.entries.set('healthy-doc', [
-      { id: 'healthy-0', chunkIndex: 0 },
-      { id: 'healthy-1', chunkIndex: 1 },
+      { id: 'healthy-0', chunkIndex: 0, vector: new Float32Array(768) },
+      { id: 'healthy-1', chunkIndex: 1, vector: new Float32Array(768) },
     ]);
     await boot();
     expect(h.ensure).not.toHaveBeenCalled();
@@ -481,7 +589,7 @@ describe('#407 user-document repair', () => {
   test('checks exact per-document completeness and rolls back only its ids after partial insertion', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 3);
-    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0 }]);
+    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0, vector: new Float32Array(768) }]);
     h.authority = true;
     h.partial = true;
     h.concurrentInsertion = true;
@@ -505,7 +613,7 @@ describe('#407 user-document repair', () => {
     // no text for that chunk.
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
-    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0 }]);
+    h.entries.set('doc', [{ id: 'stale-0', chunkIndex: 0, vector: new Float32Array(768) }]);
     h.concurrentDuringLoad = true;
     h.concurrentDocId = 'doc';
     await boot();
@@ -531,8 +639,8 @@ describe('#407 user-document repair', () => {
     // The document's third chunk has no vector, so the repair runs.
     h.chunks = chunks('doc', 3);
     h.entries.set('doc', [
-      { id: 'stale-0', chunkIndex: 0 },
-      { id: 'stale-1', chunkIndex: 1 },
+      { id: 'stale-0', chunkIndex: 0, vector: new Float32Array(768) },
+      { id: 'stale-1', chunkIndex: 1, vector: new Float32Array(768) },
     ]);
     h.reuseRemovedIds = true;
     await boot();
@@ -546,6 +654,14 @@ describe('#407 user-document repair', () => {
     expect(getUserDocReembedState().error).toBeNull();
   });
 
+  test('a ready zero-chunk document can complete with no keyword chunks', async () => {
+    h.docs = [{ id: 'empty-doc', chunkCount: 0 }];
+    h.chunks = [];
+    await boot();
+    expect(getUserDocReembedState().status).toBe('complete');
+    expect(h.ensure).not.toHaveBeenCalled();
+  });
+
   test('a document whose chunks are all covered is not a repair candidate, even with a concurrent writer\'s extra entry', async () => {
     // The detection is COVERAGE, not the entry COUNT. A concurrent
     // writer's extra entry must not make the document look like it needs
@@ -554,8 +670,8 @@ describe('#407 user-document repair', () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 2);
     h.entries.set('doc', [
-      { id: 'live-0', chunkIndex: 0 },
-      { id: 'live-1', chunkIndex: 1 },
+      { id: 'live-0', chunkIndex: 0, vector: new Float32Array(768) },
+      { id: 'live-1', chunkIndex: 1, vector: new Float32Array(768) },
       { id: 'concurrent-extra', chunkIndex: h.foreignChunkIndex },
     ]);
     await boot();
@@ -564,6 +680,20 @@ describe('#407 user-document repair', () => {
     expect(h.saves).toEqual([]);
     // The writer's entry is untouched.
     expect(h.entries.get('doc')).toHaveLength(3);
+  });
+
+  test('restores stale live vector coverage when replacement insertion fails', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'old-vector', chunkIndex: 0, vector: new Float32Array(768).fill(17), text: 'old chunk', source: 'library.pdf', page: 1 }]);
+    const coverageBefore = (h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex);
+    h.failNextAdd = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toContain('replacement insertion failed');
+    expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex)).toEqual(coverageBefore);
+    expect(h.entries.get('doc')?.[0]).toMatchObject({ chunkIndex: 0, text: 'old chunk', source: 'library.pdf', page: 1 });
+    expect(Array.from(h.entries.get('doc')?.[0].vector ?? [])).toEqual(new Array(768).fill(17));
   });
 
   test('PC-81: the repair FAILS when a vector it embedded is not live', async () => {
@@ -737,13 +867,14 @@ describe('#407 user-document repair', () => {
   });
 
   test('PC-52: publishes no running progress before candidate detection', async () => {
-    h.docs = [{ id: 'empty' }];
+    h.docs = [];
     h.chunks = [];
     const snapshots: import('./user-doc-reembed').UserDocReembedState[] = [];
     const unsubscribe = subscribeUserDocReembed((snapshot) => snapshots.push(snapshot));
     await boot();
     expect(snapshots.some((snapshot) => snapshot.status === 'running' && snapshot.work !== null)).toBe(false);
     expect(h.ensure).not.toHaveBeenCalled();
+    expect(getUserDocReembedState().status).toBe('complete');
     unsubscribe();
   });
 

@@ -108,6 +108,32 @@ export async function loadDocuments(): Promise<DocumentEntry[]> {
   }
 }
 
+/** Load all documents, preserving storage failures for fail-closed consumers. */
+export async function loadDocumentsOrThrow(): Promise<DocumentEntry[]> {
+  try {
+    const db = await openDatabase();
+
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, 'readonly');
+      const store = transaction.objectStore(STORE_NAME);
+      const request = store.getAll();
+
+      request.onerror = () => {
+        reject(new Error(`Failed to load documents: ${request.error}`));
+      };
+
+      request.onsuccess = () => {
+        const results = request.result || [];
+        results.sort((a, b) => b.uploadedAt - a.uploadedAt);
+        resolve(results);
+      };
+    });
+  } catch (error) {
+    console.error('Error loading documents from IndexedDB:', error);
+    throw error;
+  }
+}
+
 /**
  * Save all documents to IndexedDB.
  *
