@@ -116,15 +116,15 @@ jobs:
           # is restored.
           npm_config_onnxruntime_node_install_cuda: skip
 
-      # Acceptance #1: `npx tsc --noEmit` (app source) exits 0.
+      # Acceptance #1: run the TypeScript 7 compiler directly (app source).
       - name: Typecheck (app source)
-        run: npx tsc --noEmit
+        run: node ./node_modules/typescript/bin/tsc --noEmit
 
       # Defense-in-depth: also type-check the test tree so test-only type drift
       # is caught early. Both configs are green as of this PR; sibling PRs must
       # keep them green.
       - name: Typecheck (tests)
-        run: npx tsc --noEmit -p tsconfig.test.json
+        run: node ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.test.json
 
       # Acceptance #2: `npm run build` succeeds and produces dist/.
       - name: Build
