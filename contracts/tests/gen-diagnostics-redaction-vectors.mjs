@@ -46,7 +46,80 @@ const clean = { desktop: 'raw', renderer: 'raw' };
 const sanitized = { desktop: 'sanitized', renderer: 'sanitized' };
 /** AC7 exception: the desktop pins this exact shape raw; the renderer's exception set is empty. */
 const pinnedDesktopRaw = { desktop: 'raw', renderer: 'sanitized' };
-const add = (name, input, consoleOutcome) => vectors.push({ name, input, persisted: persist(input), console: consoleOutcome });
+/**
+ * The expected persisted bytes for EVERY vector, pinned BEFORE the twins are
+ * consulted. The generator computes the twins' value and refuses to write a
+ * corpus that disagrees with the pin, so a twin drift can no longer bless
+ * itself by regenerating the corpus (issue #410 AC3).
+ *
+ * The pre-existing vectors' pins are the committed corpus's values at the
+ * base revision - they are exactly what must NOT change. The vectors added
+ * by this change carry hand-authored expectations (the round-4 and round-5
+ * critics' counterexamples).
+ */
+const PINNED_EXPECTATIONS = {
+  "ascii-secret-with-cyrillic-prose": "[redacted] \u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430",
+  "bearer-scheme-token": "request rejected: [redacted]",
+  "budget-parity-record-numeric": "[RAG] budget-parity {\"estimated\":true,\"reservedTokens\":608,\"contextBudgetChars\":30336,\"droppedForBudget\":1}",
+  "classification-failure-guard-json-nested-secrets": "{\"session_id\":\"[redacted]\",\"nested\":{\"Authorization\":\"[redacted]\"}}",
+  "clean-backend-status-line": "[trainingapp-backend] sidecar exited; restarting (attempt 2 after 4321ms backoff)",
+  "confusable-key-with-unicode-prefix": "\u043f[redacted] password=[redacted]",
+  "content-bearing-object-denylist": "[RAG] content-gap {\"query\":\"[redacted-field]\",\"droppedByFloor\":2,\"floor\":0.12}",
+  "denylist-prefixed-keys": "[RAG] gap {\"userText\":\"[redacted-field]\",\"answer\":\"[redacted-field]\",\"response\":\"[redacted-field]\",\"context\":\"[redacted-field]\",\"message\":\"[redacted-field]\"}",
+  "dotted-non-secret-clean": "loaded {\"release.version\": \"1.2.3\"} from config",
+  "email-address": "profile owner [redacted-email] re-ran setup",
+  "homoglyph-cyrillic-key": "auth ok password=[redacted]",
+  "homoglyph-cyrillic-o-key": "auth ok password=[redacted]",
+  "homoglyph-greek-key": "auth ok password=[redacted]",
+  "hyphenated-secret-keys": "store {\"external-api-key\": \"[redacted]\"} external-api-key-origin=binding; api-key=[redacted]",
+  "jwt-token": "handoff failed for [redacted]",
+  "kv-bare-value-is-rest-of-line": "auth ok password=[redacted]",
+  "kv-compound-keys": "oauth client_secret=[redacted]\nrefresh_token=[redacted]\nopenai_api_key=[redacted]\nsecrets: [redacted]",
+  "kv-prose-not-mangled": "the secret of the universe remains unknown; tokenizer loaded vocab 51206",
+  "kv-secret-shapes": "connect host=db.internal password=[redacted] token: [redacted] api_key=[redacted]",
+  "long-hex-run": "doc hash [redacted-hex] computed",
+  "macos-home-path": "cache miss for <user-dir>/Library/Application Support/trainingapp/x.bin",
+  "mixed-ascii-and-confusable-email": "[redacted] [redacted-email]",
+  "mixed-ascii-and-confusable-hex-run": "[redacted] [redacted-hex]",
+  "mixed-ascii-and-confusable-home-path": "[redacted] <user-dir>/private.txt",
+  "mixed-ascii-and-homoglyph-first-letter-key": "[redacted] password=[redacted]",
+  "mixed-ascii-and-confusable-namespace-key": "[redacted] {\"external.password\":\"[redacted]\"}",
+  "mixed-ascii-and-confusable-json-object-key": "[redacted] {\"password\": \"[redacted]\"}",
+  "mixed-ascii-and-confusable-jwt-payload": "[redacted] [redacted]",
+  "mixed-ascii-and-confusable-provider-suffix": "[redacted] [redacted]",
+  "shipped-json-with-prefix-is-redacted": "x\"password\":\"[redacted]\"",
+  "shipped-lookalike-only-line": "[redacted] [redacted-hex]",
+  "shipped-bare-key-span-preserves-prefix": "пpassword=[redacted]",
+  "mixed-ascii-and-homoglyph-bearer": "[redacted] [redacted]",
+  "mixed-ascii-and-homoglyph-json-key": "[redacted] \"password\": \"[redacted]\"",
+  "mixed-ascii-and-homoglyph-secret": "auth [redacted] password=[redacted]",
+  "multiline-with-secret": "ingest failed\nrow 2: session_id=[redacted]\nrow 3 skipped",
+  "namespaced-json-external-key": "\"external.apiKey\": \"[redacted]\"",
+  "namespaced-json-other-namespace-key": "\"db.password\": \"[redacted]\"",
+  "non-english-prose-unchanged": "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0435\u0442\u0438 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0430 \u0443\u0441\u043f\u0435\u0448\u043d\u043e",
+  "pinned-corpus-shape-manifest-unparseable (AC7 exception)": "[pack-manager] demo-pack@1.2.3: managed manifest unparseable at <user-dir>\\AppData\\Roaming\\trainingapp\\packs\\demo-pack\\1.2.3\\pack.json; treating as no docs",
+  "pinned-corpus-shape-manifest-unreadable (AC7 exception)": "[pack-manager] demo-pack@1.2.3: managed manifest unreadable at <user-dir>\\AppData\\Roaming\\trainingapp\\packs\\demo-pack\\1.2.3\\pack.json; treating as no docs",
+  "pinned-corpus-shape-no-live-chunks (AC7 exception)": "[pack-manager] demo-pack@1.2.3: no live chunks for doc [redacted-hex]; row deactivated",
+  "posix-home-path": "model load failed at <user-dir>/models/quality/model.gguf after 3 tries",
+  "secret-straddling-truncation-boundary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[reda\u2026[truncated]",
+  "sk-provider-key": "provider rejected key [redacted] for model x",
+  "split-across-console-args": "handoff failed session_id=[redacted]",
+  "token-budget-record-numeric": "[RAG] token-budget {\"profile\":\"quality\",\"estimatedPromptTokens\":142,\"promptChars\":568,\"realPromptTokens\":112233}",
+  "uppercase-jwt-prefix-stays-clean": "EYJhbGciOiJIUzI1NiJ9.e30.sig",
+  "uppercase-provider-prefix-stays-clean": "SK-abcdefgh",
+  "user-home-path": "model load failed at <user-dir>/models/quality/model.gguf after 3 tries",
+  "zero-width-split-key": "auth scheme token=[redacted]",
+};
+const add = (name, input, consoleOutcome) => {
+  const persisted = persist(input);
+  const expected = PINNED_EXPECTATIONS[name];
+  if (expected !== undefined && persisted !== expected) {
+    throw new Error(
+      `vector ${name} drifted: the twins produce ${JSON.stringify(persisted)} but the pinned expectation is ${JSON.stringify(expected)}`,
+    );
+  }
+  vectors.push({ name, input, persisted, console: consoleOutcome });
+};
 
 add('clean-backend-status-line', '[trainingapp-backend] sidecar exited; restarting (attempt 2 after 4321ms backoff)', clean);
 add('long-hex-run', 'doc hash deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef computed', sanitized);
@@ -148,6 +221,88 @@ add('budget-parity-record-numeric', {
   args: ['[RAG] budget-parity', { estimated: true, reservedTokens: 608, contextBudgetChars: 30336, droppedForBudget: 1 }],
 }, clean);
 
+// #410 AC3: a homoglyph secret that shares a line with an ASCII secret. The
+// shipped short-circuit skips the confusables-fold fallback as soon as any
+// ASCII class matches, so every one of these leaked; every class's
+// identifying token is now confusable-aware.
+add(
+  "mixed-ascii-and-homoglyph-secret",
+  'auth bearer sk-test-AbCdAbCdAbCdAbCdAbCd passw\u043erd=synthetic-value-one',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-homoglyph-json-key",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd "passw\u043erd": "synthetic-value-two"',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-homoglyph-bearer",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd bear\u0435r sk-test-ZyXwVuTsZyXwVuTs',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-email",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd op01@ex\u043emple.com',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-home-path",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd /h\u043eme/op01/private.txt',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-homoglyph-first-letter-key",
+  'bearer abc123tok \u043f\u0430ssword=hunter2',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-hex-run",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd d\u0435adbeefdeadbeef',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-namespace-key",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd {"extern\u0430l.password":"synthetic-value-seven"}',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-json-object-key",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd {"passw\u043erd": "synthetic-value-eight"}',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-jwt-payload",
+  'bearer abc123tok eyJhbGciOiJIUzI1N\u04569.e30.sig',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-provider-suffix",
+  'bearer abc123tok sk-abcdefgh\u0430',
+  sanitized,
+);
+add("shipped-json-with-prefix-is-redacted", 'x"password":"value"', sanitized);
+add("shipped-lookalike-only-line", 'bear\u0435r abc123tok \u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430', sanitized);
+add("shipped-bare-key-span-preserves-prefix", '\u043fpassword=value', sanitized);
+add(
+  "ascii-secret-with-cyrillic-prose",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd \u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430\u0430',
+  sanitized,
+);
+add(
+  "confusable-key-with-unicode-prefix",
+  '\u043fbearer sk-test-AbCdAbCdAbCdAbCdAbCd passw\u043erd=synthetic-value-nine',
+  sanitized,
+);
+add(
+  "uppercase-jwt-prefix-stays-clean",
+  'EYJhbGciOiJIUzI1NiJ9.e30.sig',
+  clean,
+);
+add(
+  "uppercase-provider-prefix-stays-clean",
+  'SK-abcdefgh',
+  clean,
+);
 const doc = {
   _comment:
     'Shared diagnostics-redaction corpus (issue #248, AC5). Regenerate with node contracts/tests/gen-diagnostics-redaction-vectors.mjs — persisted is computed from the real twins (desktop/main/logging-redact.ts and web_ui/src/lib/logging/redact.ts), which must agree. Consumers: desktop diagnostics-redact-parity.test.ts, web_ui web-logging.test.ts. input is a line or {args}; persisted is the twin-computed gated form; console is the per-platform console outcome (raw | sanitized). Secret-shaped literals are deliberately synthetic (sk-test- prefix, example.com, username op01).',
