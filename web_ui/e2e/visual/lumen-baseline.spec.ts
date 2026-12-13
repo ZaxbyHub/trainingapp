@@ -290,14 +290,15 @@ async function seedPopulated(page: Page): Promise<void> {
           r.onerror = () => rej(r.error);
         });
       const docs = await openDocuments(`${prefix}-doc-qa-documents`);
-      // Ready documents carry an EXPLICIT zero chunk count. The visual lane
-      // builds with no staged weights, so the boot repair cannot re-embed;
-      // the fail-closed guard treats a ready document WITH chunks and no
-      // keyword index as an unreadable index and shows the failure banner.
-      // Zero is the permitted silent-completion state (the desktop path
-      // really does produce zero-chunk rows), so the seeded corpus boots
-      // clean. Disclosed consequence: the row meta "N chunks" (DocumentList)
-      // is absent from the documents-populated baselines.
+      // Ready documents carry an EXPLICIT zero chunk count, and the errored
+      // d4 carries an explicit NON-ZERO one (12). The visual lane builds with
+      // no staged weights, so the boot repair cannot re-embed — but the
+      // repair's candidate and guard logic only considers READY documents
+      // (user-doc-reembed.ts: storedIds, candidates, guard), so the zero
+      // ready docs are the permitted silent-completion state and the errored
+      // d4 is never a repair candidate. The seeded corpus boots clean while
+      // the baselines still render the "N chunks" row meta, so non-zero chunk
+      // metadata keeps visual regression coverage (reviewer R3).
       const doc = (id: string, fileName: string, status: string, extra: object = {}) => ({
         id,
         fileName,
@@ -315,6 +316,15 @@ async function seedPopulated(page: Page): Promise<void> {
         docs,
         'documents',
         doc('d3', 'Broken.pdf', 'error', { errorMessage: 'Could not extract text', progress: 0, chunkCount: 0 })
+      );
+      await put(
+        docs,
+        'documents',
+        doc('d4', 'Legacy-Notes.pdf', 'error', {
+          errorMessage: 'Could not index the extracted text',
+          progress: 0,
+          chunkCount: 12,
+        })
       );
       docs.close();
       const conv = await openConversations();
