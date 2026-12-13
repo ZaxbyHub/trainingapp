@@ -292,7 +292,7 @@ export async function guardedRequest(init: GuardedRequestInit): Promise<GuardedR
 }
 
 /**
- * Pinned lookup: the socket connects ONLY to the validated address. Handles
+ * Pinned lookup: the socket connects only to validated addresses. Handles
  * every callback shape net.connect / tls.connect use: `(host, {all:true}, cb)`
  * (autoSelectFamily, an address list), `(host, options, cb)` and `(host, cb)`
  * (one address + family).
@@ -300,10 +300,22 @@ export async function guardedRequest(init: GuardedRequestInit): Promise<GuardedR
 export function pinnedLookupFor(target: { addresses: Array<{ address: string; family: 4 | 6 }> }): net.LookupFunction {
   return ((_host: string, options: unknown, callback: (...args: unknown[]) => void): void => {
     const cb = typeof options === 'function' ? (options as (...args: unknown[]) => void) : callback;
-    const all = typeof options === 'object' && options !== null && (options as { all?: boolean }).all === true;
-    const first = target.addresses[0] as { address: string; family: 4 | 6 };
-    if (all) cb(null, target.addresses);
-    else cb(null, first.address, first.family);
+    const lookupOptions = typeof options === 'object' && options !== null
+      ? options as { all?: boolean; family?: unknown }
+      : undefined;
+    const requestedFamily = typeof options === 'number' ? options : lookupOptions?.family;
+    const family = requestedFamily === 'IPv4' ? 4 : requestedFamily === 'IPv6' ? 6 : requestedFamily;
+    const addresses = family === 4 || family === 6
+      ? target.addresses.filter((entry) => entry.family === family)
+      : target.addresses;
+    const first = addresses[0];
+    if (first === undefined) {
+      cb(Object.assign(new Error('No validated address for the requested IP family'), { code: 'ENOTFOUND' }));
+    } else if (lookupOptions?.all === true) {
+      cb(null, addresses);
+    } else {
+      cb(null, first.address, first.family);
+    }
   }) as unknown as net.LookupFunction;
 }
 

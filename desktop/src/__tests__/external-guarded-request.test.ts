@@ -303,7 +303,7 @@ describe('guarded outbound client', () => {
   });
 
   // The pinned lookup returns the whole validated set for autoSelectFamily and
-  // the first validated address for the single-address callback shapes.
+  // the first validated address matching the requested family for single-address lookups.
   describe('pinned lookup (every callback shape)', () => {
     const target4 = { address: '10.1.2.3', family: 4 as const };
     const target6 = { address: 'fd12::7', family: 6 as const };
@@ -323,6 +323,30 @@ describe('guarded outbound client', () => {
       expect(call(pinnedLookupFor({ addresses: [target4] }), 'gpu-box.lan', { family: 0 })).toEqual([null, '10.1.2.3', 4]);
       expect(call(pinnedLookupFor({ addresses: [target6] }), 'gpu-box.lan', { all: false })).toEqual([null, 'fd12::7', 6]);
       expect(call(pinnedLookupFor(targetSet), 'gpu-box.lan', { family: 0 })).toEqual([null, 'fd12::7', 6]);
+    });
+    it('selects the first validated address in the requested family', () => {
+      const lookup4 = pinnedLookupFor(targetSet);
+      const lookup6 = pinnedLookupFor({ addresses: [target4, target6] });
+      for (const options of [4, { family: 4 }, { family: 'IPv4' }]) {
+        expect(call(lookup4, 'gpu-box.lan', options)).toEqual([null, target4.address, 4]);
+      }
+      for (const options of [6, { family: 6 }, { family: 'IPv6' }]) {
+        expect(call(lookup6, 'gpu-box.lan', options)).toEqual([null, target6.address, 6]);
+      }
+    });
+    it('filters the validated list by family and retains its order when all is true', () => {
+      const another4 = { address: '10.1.2.4', family: 4 as const };
+      const lookup = pinnedLookupFor({ addresses: [target4, target6, another4] });
+      expect(call(lookup, 'gpu-box.lan', { family: 4, all: true })).toEqual([null, [target4, another4]]);
+      expect(call(lookup, 'gpu-box.lan', { family: 6, all: true })).toEqual([null, [target6]]);
+    });
+    it('reports ENOTFOUND if the validated list has no matching address', () => {
+      const lookup = pinnedLookupFor({ addresses: [target4] });
+      for (const options of [6, { family: 6, all: true }]) {
+        expect(call(lookup, 'gpu-box.lan', options)).toEqual([
+          expect.objectContaining({ code: 'ENOTFOUND' }),
+        ]);
+      }
     });
     it('(host, cb) yields the validated address and family (no options)', () => {
       let got: unknown[] = [];
