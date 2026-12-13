@@ -42,7 +42,7 @@ vi.mock('../storage/cross-tab-channel', () => ({
   }),
 }));
 
-import { VectorIndex } from './vector-index';
+import { VECTOR_INDEX_VERSION, VectorIndex } from './vector-index';
 
 let indexedDBDescriptor: PropertyDescriptor | undefined;
 let consoleErrorSpy: ReturnType<typeof vi.spyOn> | null = null;
@@ -144,7 +144,7 @@ function installMappingIdb(rows: Map<string, unknown>, onMappingWriteComplete?: 
 }
 
 function seedAuthoritativeRows(rows: Map<string, unknown>, entries: Array<{ id: number; docId: string; chunkIndex: number }> = []) {
-  rows.set('version', { key: 'version', version: 4 });
+  rows.set('version', { key: 'version', version: VECTOR_INDEX_VERSION });
   rows.set('idMapping', { key: 'idMapping', data: entries });
 }
 
