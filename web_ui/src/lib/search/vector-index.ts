@@ -834,7 +834,7 @@ export class VectorIndex {
    * Remove exactly the vector entries returned by addBatch, without marking
    * whole documents for removal or disturbing concurrent insertions.
    */
-  async removeEntriesByIds(ids: string[]): Promise<void> {
+  async removeEntriesByIds(ids: string[], docId?: string): Promise<void> {
     if (!this.isReady()) {
       throw new Error('VectorIndex not initialized. Call initialize() first.');
     }
@@ -842,7 +842,7 @@ export class VectorIndex {
       const internalId = Number(id);
       if (!Number.isSafeInteger(internalId)) continue;
       const metadata = this.idMapping.get(internalId);
-      if (!metadata) continue;
+      if (!metadata || (docId !== undefined && metadata.docId !== docId)) continue;
       try {
         this.index!.softDelete(internalId);
       } catch (error) {
@@ -985,7 +985,20 @@ export class VectorIndex {
   /**
    * Persist the index to IndexedDB using EdgeVec's native save.
    */
-  async save(): Promise<void> {
+  save(): Promise<void> {
+    return this.saveImpl((work) => withStoreLock(`${DB_NAME}-save`, work));
+  }
+
+  /**
+   * Freeze the native index and its numeric IDs against save and load.
+   * Acquire the document operation first. The supplied save runs under the
+   * lock this operation holds, so it must be used inside the callback.
+   */
+  withStableMapping<T>(operation: (save: () => Promise<void>) => Promise<T>): Promise<T> {
+    return withStoreLock(`${DB_NAME}-save`, () => operation(() => this.saveImpl((work) => work())));
+  }
+
+  private async saveImpl(runMerge: (work: () => Promise<void>) => Promise<void>): Promise<void> {
     if (!this.isReady()) {
       throw new Error('VectorIndex not initialized. Call initialize() first.');
     }
@@ -999,7 +1012,7 @@ export class VectorIndex {
     try {
       // #402: the generation this merge starts from (see load()).
       const generation = this.remoteGeneration;
-      await withStoreLock(`${DB_NAME}-save`, async () => {
+      await runMerge(async () => {
         // #270 snapshot-rebuild merge. EdgeVec exposes no vector export, so a
         // merge loads the FRESH persisted baseline as a second instance and
         // re-inserts this tab's unsaved raw vectors into it. Steps:
@@ -1718,7 +1731,11 @@ export class VectorIndex {
       });
   }
 
-  async load(): Promise<boolean> {
+  load(): Promise<boolean> {
+    return withStoreLock(`${DB_NAME}-save`, () => this.loadWithLockHeld());
+  }
+
+  private async loadWithLockHeld(): Promise<boolean> {
     if (this.index === null) {
       throw new Error('VectorIndex not initialized');
     }

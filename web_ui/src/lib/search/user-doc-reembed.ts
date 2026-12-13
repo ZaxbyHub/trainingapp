@@ -1,5 +1,5 @@
 import type { DocumentEntry } from '../../types/document';
-import type { EmbeddingEntry } from '../../types/embedding';
+import type { EmbeddingEntry, EmbeddingVector } from '../../types/embedding';
 import { loadDocuments } from '../storage/document-store';
 import { withDocumentOperation } from '../storage/document-operation-lock';
 import { getKeywordIndex } from './keyword-index';
@@ -36,15 +36,8 @@ function publish(next: Partial<UserDocReembedState>): void {
   for (const listener of listeners) listener({ ...state });
 }
 
-function chunksForDocument(docId: string): ReturnType<ReturnType<typeof getKeywordIndex>['findChunks']> {
-  const keyword = getKeywordIndex();
-  let limit = 10;
-  for (;;) {
-    const page = keyword.findChunks((meta) => meta.docId === docId, limit);
-    if (page.length < limit) return page;
-    limit *= 2;
-  }
-}
+// Bound each request against the embedding worker's deadline.
+const REPAIR_EMBED_BATCH_SIZE = 8;
 
 async function runPass(runGeneration: number): Promise<void> {
   const current = () => runGeneration === generation && deps !== null;
@@ -60,16 +53,22 @@ async function runPass(runGeneration: number): Promise<void> {
     }
   };
 
-  const allChunks = keyword.findChunks(() => true, keyword.size());
-  const docIds = [...new Set(allChunks.filter((chunk) => !chunk.packId && chunk.docId !== undefined).map((chunk) => chunk.docId))];
   const storedDocs: DocumentEntry[] = await loadDocuments();
   if (!current()) return;
   requireVector();
   const storedIds = new Set(storedDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id));
-  const candidates = docIds.flatMap((docId) => {
-    if (!storedIds.has(docId)) return [];
-    const chunks = chunksForDocument(docId).filter((chunk) => !chunk.packId);
-    if (chunks.length === 0) return [];
+  const userChunks = keyword.findChunks(
+    (chunk) => !chunk.packId && chunk.docId !== undefined && storedIds.has(chunk.docId),
+    keyword.size(),
+  );
+  const chunksByDocument = new Map<string, typeof userChunks>();
+  for (const chunk of userChunks) {
+    if (chunk.docId === undefined) continue;
+    const chunks = chunksByDocument.get(chunk.docId) ?? [];
+    chunks.push(chunk);
+    chunksByDocument.set(chunk.docId, chunks);
+  }
+  const candidates = [...chunksByDocument].flatMap(([docId, chunks]) => {
     const chunkIndexes = new Set(chunks.map((chunk) => chunk.chunkIndex));
     const entries = vector.docEntries(docId);
     // R1: the repair replaces the vectors of the chunks the KEYWORD INDEX
@@ -84,7 +83,7 @@ async function runPass(runGeneration: number): Promise<void> {
     // extra entry must not make the document look like it needs repair
     // again, or every pass would re-embed it for ever.
     if (chunks.every((chunk) => covered.has(chunk.chunkIndex))) return [];
-    return [{ docId, chunks, chunkIndexes, staleIds: replaced.map((entry) => entry.id) }];
+    return [{ docId, chunks, chunkIndexes }];
   });
   if (candidates.length === 0) {
     publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
@@ -108,96 +107,109 @@ async function runPass(runGeneration: number): Promise<void> {
   const totalChunks = candidates.reduce((sum, candidate) => sum + candidate.chunks.length, 0);
   let completedChunks = 0;
   for (let candidateIndex = 0; candidateIndex < candidateCount; candidateIndex += 1) {
-    const { docId, chunks, chunkIndexes, staleIds } = candidates[candidateIndex];
+    const { docId, chunks, chunkIndexes } = candidates[candidateIndex];
     publish({ status: 'running', progress: Math.round((completedChunks / totalChunks) * 100), message: `Restoring search vectors for ${docId}`, error: null, work: { done: completedChunks, total: totalChunks, docId } });
-    const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number) => {
-      if (!current() || !ownsVector()) return;
-      const cumulativeDone = completedChunks + done;
-      const percentage = Math.round((cumulativeDone / totalChunks) * 100);
-      publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done: cumulativeDone, total: totalChunks, docId } });
-    });
+    const vectors: EmbeddingVector[] = [];
+    for (let offset = 0; offset < chunks.length; offset += REPAIR_EMBED_BATCH_SIZE) {
+      const batch = chunks.slice(offset, offset + REPAIR_EMBED_BATCH_SIZE);
+      const encoded = await embeddingService.encodeBatch(batch.map((chunk) => chunk.text ?? ''), (done: number) => {
+        if (!current() || !ownsVector()) return;
+        const cumulativeDone = completedChunks + offset + Math.min(done, batch.length);
+        const percentage = Math.round((cumulativeDone / totalChunks) * 100);
+        publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done: cumulativeDone, total: totalChunks, docId } });
+      });
+      if (!current()) return;
+      requireVector();
+      if (encoded.length !== batch.length) throw new Error('Incomplete embedding batch during vector repair.');
+      vectors.push(...encoded);
+    }
     completedChunks += chunks.length;
     if (runGeneration !== generation) return;
     requireVector();
     // Re-check both the durable row and authority immediately before any write:
     // a remote deletion or refresh during embedding must not resurrect stale data.
-    await withDocumentOperation(docId, async () => {
-    if (!current() || !ownsVector()) return;
-    const latestDocs = await loadDocuments();
-    if (!current() || !ownsVector()) return;
-    if (!latestDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) return;
-    const entries: EmbeddingEntry[] = chunks.map((chunk, index) => ({
-      docId,
-      chunkIndex: chunk.chunkIndex,
-      vector: vectors[index],
-      text: chunk.text,
-      source: chunk.source,
-      page: chunk.page,
-    }));
-    let insertedIds: string[] = [];
-    try {
-      if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId && doc.status === 'ready') || !current() || !ownsVector()) return;
-      // Remove EXACTLY the entries that cover the chunks this repair
-      // re-embeds (R1): a document-wide removal would also delete a
-      // concurrent writer's vector for a chunk this document does NOT
-      // have - and the repair has no text for that chunk, so it could
-      // never put that vector back.
-      if (staleIds.length > 0) {
-        await vector.removeEntriesByIds(staleIds);
-        if (!current() || !ownsVector()) return;
-        if (!vector.isMappingAuthoritative()) {
-          throw new Error('Mapping authority changed during vector repair.');
+    await withDocumentOperation(docId, () => vector.withStableMapping(async (save) => {
+      if (!current() || !ownsVector()) return;
+      const latestDocs = await loadDocuments();
+      if (!current() || !ownsVector()) return;
+      if (!latestDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) return;
+      const entries: EmbeddingEntry[] = chunks.map((chunk, index) => ({
+        docId,
+        chunkIndex: chunk.chunkIndex,
+        vector: vectors[index],
+        text: chunk.text,
+        source: chunk.source,
+        page: chunk.page,
+      }));
+      let insertedIds: string[] = [];
+      try {
+        if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId && doc.status === 'ready') || !current() || !ownsVector()) return;
+        // Resolve IDs under both locks. A merge during embedding can move
+        // these chunks to other numeric IDs and reassign their former IDs.
+        const staleIds = vector.docEntries(docId)
+          .filter((entry) => chunkIndexes.has(entry.chunkIndex))
+          .map((entry) => entry.id);
+        // Remove EXACTLY the entries that cover the chunks this repair
+        // re-embeds (R1): a document-wide removal would also delete a
+        // concurrent writer's vector for a chunk this document does NOT
+        // have - and the repair has no text for that chunk, so it could
+        // never put that vector back.
+        if (staleIds.length > 0) {
+          await vector.removeEntriesByIds(staleIds, docId);
+          if (!current() || !ownsVector()) return;
+          if (!vector.isMappingAuthoritative()) {
+            throw new Error('Mapping authority changed during vector repair.');
+          }
         }
-      }
-      insertedIds = await vector.addBatch(entries);
-      const beforeSaveDocs = await loadDocuments();
-      if (!current() || !ownsVector() || !beforeSaveDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) {
-        if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
-        insertedIds = [];
-        return;
-      }
-      // The COMPLETENESS of the re-embedded set (the approved algorithm's
-      // success assertion), in the FOUR directions that matter:
-      //
-      //   1. one vector was embedded per chunk;
-      //   2. every embedded vector is STILL LIVE - the insertions were
-      //      not lost (the old count-based assertion caught this too);
-      //   3. every chunk of the document is covered by a live entry - the
-      //      re-embedded set really is complete (this is what the old
-      //      count-based assertion expressed, per chunk rather than as a
-      //      total, so a concurrent writer's extra entry cannot fail it);
-      //   4. the removal removed what it set out to remove - no live
-      //      entry is one of the removed ids, UNLESS it is one of THIS
-      //      repair's own insertions. The shipped native does NOT hand
-      //      back a freed slot (its ids come from its own cursor and
-      //      continue upward), so that exclusion is a TOLERANCE for an
-      //      allocator that does, not a production case.
-      //
-      // A concurrent writer's entry that lands after the removal is an
-      // ARRIVAL: it is neither embedded nor removed, and constraining it
-      // would fail a correct repair and roll back its work.
-      const live = vector.docEntries(docId);
-      const liveIds = new Set(live.map((entry) => entry.id));
-      const inserted = new Set(insertedIds);
-      const covered = new Set(
-        live.filter((entry) => chunkIndexes.has(entry.chunkIndex)).map((entry) => entry.chunkIndex),
-      );
-      const missingChunk = chunks.find((chunk) => !covered.has(chunk.chunkIndex));
-      const leftover = staleIds.some((id) => liveIds.has(id) && !inserted.has(id));
-      const insertedLost = insertedIds.some((id) => !liveIds.has(id));
-      if (insertedIds.length !== chunks.length || missingChunk !== undefined || leftover || insertedLost) {
-        throw new Error(
-          `Incomplete vector repair for ${docId}: expected ${chunks.length}, inserted ${insertedIds.length}, live ${live.length}`
-          + ` | missingChunk=${missingChunk === undefined ? 'none' : missingChunk.chunkIndex}`
-          + ` leftover=${leftover} insertedLost=${insertedLost}`,
+        insertedIds = await vector.addBatch(entries);
+        const beforeSaveDocs = await loadDocuments();
+        if (!current() || !ownsVector() || !beforeSaveDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) {
+          if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds, docId);
+          insertedIds = [];
+          return;
+        }
+        // The COMPLETENESS of the re-embedded set (the approved algorithm's
+        // success assertion), in the FOUR directions that matter:
+        //
+        //   1. one vector was embedded per chunk;
+        //   2. every embedded vector is STILL LIVE - the insertions were
+        //      not lost (the old count-based assertion caught this too);
+        //   3. every chunk of the document is covered by a live entry - the
+        //      re-embedded set really is complete (this is what the old
+        //      count-based assertion expressed, per chunk rather than as a
+        //      total, so a concurrent writer's extra entry cannot fail it);
+        //   4. the removal removed what it set out to remove - no live
+        //      entry is one of the removed ids, UNLESS it is one of THIS
+        //      repair's own insertions. The shipped native does NOT hand
+        //      back a freed slot (its ids come from its own cursor and
+        //      continue upward), so that exclusion is a TOLERANCE for an
+        //      allocator that does, not a production case.
+        //
+        // A concurrent writer's entry that lands after the removal is an
+        // ARRIVAL: it is neither embedded nor removed, and constraining it
+        // would fail a correct repair and roll back its work.
+        const live = vector.docEntries(docId);
+        const liveIds = new Set(live.map((entry) => entry.id));
+        const inserted = new Set(insertedIds);
+        const covered = new Set(
+          live.filter((entry) => chunkIndexes.has(entry.chunkIndex)).map((entry) => entry.chunkIndex),
         );
+        const missingChunk = chunks.find((chunk) => !covered.has(chunk.chunkIndex));
+        const leftover = staleIds.some((id) => liveIds.has(id) && !inserted.has(id));
+        const insertedLost = insertedIds.some((id) => !liveIds.has(id));
+        if (insertedIds.length !== chunks.length || missingChunk !== undefined || leftover || insertedLost) {
+          throw new Error(
+            `Incomplete vector repair for ${docId}: expected ${chunks.length}, inserted ${insertedIds.length}, live ${live.length}`
+            + ` | missingChunk=${missingChunk === undefined ? 'none' : missingChunk.chunkIndex}`
+            + ` leftover=${leftover} insertedLost=${insertedLost}`,
+          );
+        }
+        await save();
+      } catch (error) {
+        if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds, docId);
+        throw error;
       }
-      await vector.save();
-    } catch (error) {
-      if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
-      throw error;
-    }
-    }, true);
+    }), true);
     if (!current()) return;
     requireVector();
   }

@@ -192,6 +192,9 @@ vi.mock('./vector-index', () => ({
       }
       if (h.loseAuthorityOnRemove) h.authority = false;
     }),
+    withStableMapping<T>(operation: (save: () => Promise<void>) => Promise<T>): Promise<T> {
+      return operation(this.save);
+    },
     save: vi.fn(async () => {
       // The live set at each save: the moment a repair's replacement is
       // complete and durable.
@@ -414,8 +417,28 @@ describe('#407 user-document repair', () => {
     await boot();
     await vi.waitFor(() => expect(liveCount('large-doc')).toBe(25));
     expect(liveCount('pack-doc')).toBe(0);
-    expect(h.encode).toHaveBeenCalledTimes(1);
-    expect(h.encode.mock.calls[0][0]).toHaveLength(25);
+    expect(h.encode.mock.calls.map(([texts]) => texts.length)).toEqual([8, 8, 8, 1]);
+    expect(h.encode.mock.calls.flatMap(([texts]) => texts)).toEqual(h.chunks.slice(0, 25).map((chunk) => chunk.text));
+    expect(h.saves).toHaveLength(1);
+  });
+
+  test('resolves numeric IDs against the current mapping after embedding', async () => {
+    h.docs = [{ id: 'repair' }, { id: 'other' }];
+    h.chunks = chunks('repair', 2);
+    h.entries.set('repair', [{ id: '1', chunkIndex: 0 }]);
+    h.encode.mockImplementationOnce(async (texts) => {
+      // A completed merge carries another document at ID 1, and
+      // reinserts the repair target at ID 2.
+      h.entries.set('other', [{ id: '1', chunkIndex: 0 }]);
+      h.entries.set('repair', [{ id: '2', chunkIndex: 0 }]);
+      return texts.map(() => new Float32Array(768));
+    });
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0].other).toEqual(['1']);
+    expect(h.saves[0].repair).toHaveLength(2);
+    expect(h.saves[0].repair).not.toContain('2');
   });
 
   test('does not initialize the model or publish progress when there is no candidate', async () => {
