@@ -70,6 +70,8 @@ class TestCancelButtonShowHideRouting:
         """
         app_gui = _import_app_gui()
         tk, _saved = _force_real_tkinter()
+        root = None
+        double = None
         try:
             # Real withdrawn Tk root — provides the widget geometry system
             root = tk.Tk()
@@ -77,7 +79,10 @@ class TestCancelButtonShowHideRouting:
 
             # SimpleNamespace or minimal class as the test double
             class Double:
-                pass
+                def after(self, delay, callback):
+                    # Capture the first callback and drive it without the Tk event loop.
+                    if self._captured_after_callback is None:
+                        self._captured_after_callback = callback
 
             double = Double()
 
@@ -90,17 +95,7 @@ class TestCancelButtonShowHideRouting:
                 return True
             double.winfo_exists = winfo_exists
 
-            # `after` — capture the `process` closure the first time it's called,
-            # otherwise no-op (we drive it manually, not via the Tk event loop)
             double._captured_after_callback = None
-
-            def after(delay, callback):
-                if double._captured_after_callback is None:
-                    double._captured_after_callback = callback
-                # On subsequent calls (re-schedule), also capture
-                # (each call to process() re-schedules itself)
-
-            double.after = after
 
             # Real tk.Button so pack()/pack_forget()/winfo_manager() work for assertions
             double.cancel_button = tk.Button(root)
@@ -111,16 +106,24 @@ class TestCancelButtonShowHideRouting:
             double.Spacing = Spacing
 
             yield double, root
-
-            # Cleanup
-            double._message_processor_shutdown = True
-            try:
-                root.destroy()
-            except Exception:
-                # Already destroyed or not connected
-                pass
         finally:
-            _restore_tkinter(_saved)
+            try:
+                if double is not None:
+                    double._message_processor_shutdown = True
+                    # The recurring callback closes over the double. Detach its widget
+                    # so later cyclic GC on another thread cannot release the Tcl app.
+                    double._captured_after_callback = None
+                    double.cancel_button = None
+                if root is not None:
+                    try:
+                        root.destroy()
+                    except Exception:
+                        # Preserve a setup failure if Tk is already disconnected.
+                        pass
+                    finally:
+                        root = None
+            finally:
+                _restore_tkinter(_saved)
 
     def test_cancel_button_show_then_hide(self, tk_root_and_double):
         """
