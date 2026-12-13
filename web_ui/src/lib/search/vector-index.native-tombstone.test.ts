@@ -392,27 +392,45 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
         return originalCreate();
       });
 
-    const rebuilding = index.addBatch([entry('docI', 0, 'i chunk')]);
+    const rebuilding = index.addBatch([entry('docI', 0, 'i chunk'), entry('docI', 1, 'i chunk 2')]);
     await reachedPromise;
     // The round-15 R7 sequence: dispose AND reinitialize THE SAME instance
     // while the rebuild is held - the disposed flag alone resets to false,
     // so a flag-only check admits the old operation into the new lifecycle.
     index.dispose();
     await index.initialize();
+    // The NEW lifecycle then successfully re-adds docI: its pending state
+    // flips from the setup's 'remove' to 'put' and its vectors are live.
+    // This makes the old batch's stale snapshot restore OBSERVABLE: the
+    // unguarded catch would overwrite 'put' with the pre-disposal 'remove'
+    // while docI's vectors sit live in the new graph - the next save would
+    // treat docI as removed and drop them (round-16 R7).
+    const newLifecycle = [entry('docI', 0, 'new i0'), entry('docI', 1, 'new i1')];
+    const newIds = await index.addBatch(newLifecycle);
+    expect(newIds).toHaveLength(2);
     release();
-    // The old operation must reject and must NOT have inserted into the
-    // freshly reinitialized lifecycle.
+    // The old operation must reject and must NOT have touched the new
+    // lifecycle's pending state.
     await expect(rebuilding).rejects.toThrow(/lifecycle changed/);
     vi.restoreAllMocks();
-    expect(nativeOf(index).liveCount()).toBe(0);
-    const survivors = await index.search(docs[0].vector, { k: 8 });
-    expect(survivors.find((r) => r.docId === 'docI')).toBeUndefined();
-    // The rejected old-lifecycle batch restored NOTHING: its stale
-    // pendingOps snapshot must not land in the reinitialized lifecycle
-    // (round-16 R7 - a stale 'put'/'remove' here would corrupt the next
-    // save's scope).
     const pendingOps = (index as unknown as { pendingOps: Map<string, string> }).pendingOps;
-    expect(pendingOps.get('docI')).toBeUndefined();
+    expect(pendingOps.get('docI'), 'the rejected old-lifecycle batch must not overwrite the new lifecycle pending state').toBe('put');
+    expect(nativeOf(index).liveCount()).toBe(2);
+    for (const chunk of newLifecycle) {
+      await expectSearchHit(index, chunk.vector, 'docI', chunk.text);
+    }
+    // Durability: the next save persists the NEW lifecycle's corpus.
+    await index.save();
+    activeIndex?.dispose();
+    activeIndex = null;
+    modules!.vectorIndex.VectorIndex['instance'] = null;
+    const reloaded = vectorIndex.VectorIndex.getInstance();
+    activeIndex = reloaded;
+    await reloaded.initialize();
+    expect(reloaded.docEntries('docI')).toHaveLength(2);
+    for (const chunk of newLifecycle) {
+      await expectSearchHit(reloaded, chunk.vector, 'docI', chunk.text);
+    }
   });
 
   it('R9: two concurrent batches that individually fit but jointly exceed maxElements cannot both insert', async () => {
