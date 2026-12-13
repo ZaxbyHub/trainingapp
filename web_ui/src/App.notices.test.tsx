@@ -21,15 +21,18 @@ const state = vi.hoisted(() => ({
     repairSubscribers: [] as Array<(repair: { status: string; progress: number; message: string | null; error: string | null; work: null | { done: number; total: number; docId: string } }) => void>,
   useActualRepair: false,
   repairEnsureReady: vi.fn(async () => true),
-  repairDocs: [] as Array<{ id: string }>,
+  repairDocs: [] as Array<{ id: string; status: string }>,
   repairChunks: [] as Array<{ docId: string; chunkIndex: number; text: string }>,
   repairVectorCount: new Map<string, number>(),
   // The repair snapshots a document's entry IDS and removes exactly those,
   // so the mock models ids (the count is derived from them).
   repairEntries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
+  repairLifecycleGeneration: 0,
   encodeBatch: vi.fn(),
   repairRegistered: false,
 }));
+
+const originalNavigatorLocks = Object.getOwnPropertyDescriptor(window.navigator, 'locks');
 
 vi.mock('./hooks/useConversations', () => ({
   useConversations: () => ({
@@ -79,6 +82,7 @@ vi.mock('./lib/search/user-doc-reembed', async () => {
 });
 vi.mock('./lib/search/vector-index', () => ({
   getVectorIndex: () => ({
+    getLifecycleGeneration: () => state.repairLifecycleGeneration,
     initialize: vi.fn(async () => undefined),
     isReady: () => true,
     isMappingAuthoritative: () => true,
@@ -246,10 +250,13 @@ beforeEach(() => {
   state.repairChunks = [];
   state.repairVectorCount = new Map();
   state.repairEntries = new Map();
+  state.repairLifecycleGeneration = 0;
   state.encodeBatch.mockReset().mockImplementation(async (texts: string[]) => texts.map(() => new Float32Array(768)));
 });
 afterEach(() => {
   cleanup();
+  if (originalNavigatorLocks === undefined) Reflect.deleteProperty(window.navigator, 'locks');
+  else Object.defineProperty(window.navigator, 'locks', originalNavigatorLocks);
   // PRR-151-061: undo stubGlobal here so a failing assertion can never leak the
   // `location` stub into the next test.
   vi.unstubAllGlobals();
@@ -311,10 +318,20 @@ describe('App notices (Lumen phase 7)', () => {
   });
 
   it('PC-52: renders monotonic progress from the real deferred multi-document repair service', async () => {
+    Object.defineProperty(window.navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: async (_name: string, optionsOrCallback: unknown, callback?: () => unknown) => {
+          const work = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
+          if (!work) throw new Error('navigator.locks.request requires a callback');
+          return work();
+        },
+      },
+    });
     const { disposeUserDocReembedBoot, registerUserDocReembedBoot, subscribeUserDocReembed } = await import('./lib/search/user-doc-reembed');
     state.useActualRepair = true;
     state.repairEnsureReady.mockResolvedValue(true);
-    state.repairDocs = [{ id: 'doc-a' }, { id: 'doc-b' }];
+    state.repairDocs = [{ id: 'doc-a', status: 'ready' }, { id: 'doc-b', status: 'ready' }];
     state.repairChunks = [
       { docId: 'doc-a', chunkIndex: 0, text: 'first document' },
       { docId: 'doc-b', chunkIndex: 0, text: 'second document' },

@@ -1,6 +1,7 @@
 import type { DocumentEntry } from '../../types/document';
 import type { EmbeddingEntry } from '../../types/embedding';
 import { loadDocuments } from '../storage/document-store';
+import { withDocumentOperation } from '../storage/document-operation-lock';
 import { getKeywordIndex } from './keyword-index';
 import { getVectorIndex } from './vector-index';
 
@@ -46,15 +47,19 @@ function chunksForDocument(docId: string): ReturnType<ReturnType<typeof getKeywo
 }
 
 async function runPass(runGeneration: number): Promise<void> {
+  const current = () => runGeneration === generation && deps !== null;
   const vector = getVectorIndex();
   const keyword = getKeywordIndex();
   await Promise.all([vector.initialize(), keyword.initialize()]);
   if (runGeneration !== generation || !vector.isReady() || !keyword.isReady() || !vector.isMappingAuthoritative()) return;
+  const vectorGeneration = vector.getLifecycleGeneration();
+  const ownsVector = () => vector.getLifecycleGeneration() === vectorGeneration;
 
   const allChunks = keyword.findChunks(() => true, keyword.size());
   const docIds = [...new Set(allChunks.filter((chunk) => !chunk.packId && chunk.docId !== undefined).map((chunk) => chunk.docId))];
   const storedDocs: DocumentEntry[] = await loadDocuments();
-  const storedIds = new Set(storedDocs.map((doc) => doc.id));
+  if (!current()) return;
+  const storedIds = new Set(storedDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id));
   const candidates = docIds.flatMap((docId) => {
     if (!storedIds.has(docId)) return [];
     const chunks = chunksForDocument(docId).filter((chunk) => !chunk.packId);
@@ -79,11 +84,17 @@ async function runPass(runGeneration: number): Promise<void> {
     publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
     return;
   }
+  if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
+    throw new Error('Automatic search repair requires cross-tab browser locks. Reopen this app in a browser that supports Web Locks, then retry.');
+  }
   publish({ status: 'running', progress: 0, message: null, error: null, work: null });
   if (deps === null || !(await deps.ensureEmbeddingReady())) {
+    if (!current()) return;
     throw new Error('Could not initialize the embedding search model. User document vectors were not restored.');
   }
+  if (!current()) return;
   const embeddingService = (await import('../embeddings/embedding-service')).getEmbeddingService();
+  if (!current()) return;
   const candidateCount = candidates.length;
   const totalChunks = candidates.reduce((sum, candidate) => sum + candidate.chunks.length, 0);
   let completedChunks = 0;
@@ -91,6 +102,7 @@ async function runPass(runGeneration: number): Promise<void> {
     const { docId, chunks, chunkIndexes, staleIds } = candidates[candidateIndex];
     publish({ status: 'running', progress: Math.round((completedChunks / totalChunks) * 100), message: `Restoring search vectors for ${docId}`, error: null, work: { done: completedChunks, total: totalChunks, docId } });
     const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number) => {
+      if (!current()) return;
       const cumulativeDone = completedChunks + done;
       const percentage = Math.round((cumulativeDone / totalChunks) * 100);
       publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done: cumulativeDone, total: totalChunks, docId } });
@@ -99,8 +111,11 @@ async function runPass(runGeneration: number): Promise<void> {
     if (runGeneration !== generation) return;
     // Re-check both the durable row and authority immediately before any write:
     // a remote deletion or refresh during embedding must not resurrect stale data.
+    await withDocumentOperation(docId, async () => {
+    if (!current() || !ownsVector()) return;
     const latestDocs = await loadDocuments();
-    if (!latestDocs.some((doc) => doc.id === docId) || !vector.isMappingAuthoritative()) continue;
+    if (!current() || !ownsVector()) return;
+    if (!latestDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) return;
     const entries: EmbeddingEntry[] = chunks.map((chunk, index) => ({
       docId,
       chunkIndex: chunk.chunkIndex,
@@ -111,7 +126,7 @@ async function runPass(runGeneration: number): Promise<void> {
     }));
     let insertedIds: string[] = [];
     try {
-      if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId)) continue;
+      if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId && doc.status === 'ready') || !current() || !ownsVector()) return;
       // Remove EXACTLY the entries that cover the chunks this repair
       // re-embeds (R1): a document-wide removal would also delete a
       // concurrent writer's vector for a chunk this document does NOT
@@ -119,17 +134,17 @@ async function runPass(runGeneration: number): Promise<void> {
       // never put that vector back.
       if (staleIds.length > 0) {
         await vector.removeEntriesByIds(staleIds);
+        if (!current() || !ownsVector()) return;
         if (!vector.isMappingAuthoritative()) {
-          publish({ status: 'failed', progress: 0, message: null, error: 'Mapping authority changed during vector repair.', work: null });
-          return;
+          throw new Error('Mapping authority changed during vector repair.');
         }
       }
       insertedIds = await vector.addBatch(entries);
       const beforeSaveDocs = await loadDocuments();
-      if (!beforeSaveDocs.some((doc) => doc.id === docId) || !vector.isMappingAuthoritative()) {
-        if (insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
+      if (!current() || !ownsVector() || !beforeSaveDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) {
+        if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
         insertedIds = [];
-        continue;
+        return;
       }
       // The COMPLETENESS of the re-embedded set (the approved algorithm's
       // success assertion), in the FOUR directions that matter:
@@ -169,11 +184,13 @@ async function runPass(runGeneration: number): Promise<void> {
       }
       await vector.save();
     } catch (error) {
-      if (insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
+      if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds);
       throw error;
     }
+    }, true);
+    if (!current()) return;
   }
-  publish({ status: 'complete', progress: candidateCount > 0 ? 100 : 0, message: null, error: null, work: null });
+  if (current()) publish({ status: 'complete', progress: candidateCount > 0 ? 100 : 0, message: null, error: null, work: null });
 }
 
 function requestPass(): Promise<void> {
@@ -188,6 +205,7 @@ function requestPass(): Promise<void> {
       try {
         await runPass(runGeneration);
       } catch (error) {
+        if (runGeneration !== generation) return;
         publish({
           status: 'failed', progress: 0, message: null, work: null,
           error: error instanceof Error ? error.message : String(error),
@@ -196,7 +214,13 @@ function requestPass(): Promise<void> {
       }
     } while (rerunRequested && runGeneration === generation);
   })().finally(() => {
-    if (inFlight === run) inFlight = null;
+    if (inFlight === run) {
+      inFlight = null;
+      if (rerunRequested && deps !== null && runGeneration !== generation) {
+        rerunRequested = false;
+        void requestPass();
+      }
+    }
   });
   inFlight = run;
   return run;
@@ -247,6 +271,5 @@ export function disposeUserDocReembedBoot(): void {
   readyEventHandler = null;
   deps = null;
   rerunRequested = false;
-  inFlight = null;
   publish({ status: 'idle', progress: 0, message: null, error: null, work: null });
 }

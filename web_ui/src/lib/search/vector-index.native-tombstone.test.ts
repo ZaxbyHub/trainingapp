@@ -33,8 +33,10 @@ type LoadedModules = {
   indexName: string;
 };
 
+type TestVectorIndex = import('./vector-index').VectorIndex;
+
 let modules: LoadedModules | null = null;
-let activeIndex: InstanceType<typeof import('./vector-index').VectorIndex> | null = null;
+let activeIndex: TestVectorIndex | null = null;
 
 function unitVector(axis: number): Float32Array {
   // Production-like vectors: deterministic pseudo-random L2-normalized
@@ -56,7 +58,11 @@ function unitVector(axis: number): Float32Array {
   return vector;
 }
 
-function entry(docId: string, axis: number, text: string) {
+function entry(
+  docId: string,
+  axis: number,
+  text: string,
+): import('../../types/embedding').EmbeddingEntry & { docId: string; text: string } {
   return { docId, chunkIndex: axis, vector: unitVector(axis), text };
 }
 
@@ -65,12 +71,12 @@ type NativeProbe = { liveCount(): number; deletedCount(): number };
 /** Runtime read of the live native instance for immediate-state assertions
  * (the round-34 falsifiers demand the post-fault state BEFORE any save -
  * the old save-merge rebuild masks leaks in persisted counts). */
-function nativeOf(index: InstanceType<typeof import('./vector-index').VectorIndex>): NativeProbe {
+function nativeOf(index: TestVectorIndex): NativeProbe {
   return (index as unknown as { index: NativeProbe }).index;
 }
 
 async function expectSearchHit(
-  index: InstanceType<typeof import('./vector-index').VectorIndex>,
+  index: TestVectorIndex,
   vector: Float32Array,
   docId: string,
   text: string,

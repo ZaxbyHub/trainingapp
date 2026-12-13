@@ -215,6 +215,11 @@ export class VectorIndex {
    * admits the old operation into the new lifecycle).
    */
   private lifecycleGeneration = 0;
+
+  /** Identifies the active index lifecycle for coordinating async callers. */
+  getLifecycleGeneration(): number {
+    return this.lifecycleGeneration;
+  }
   /**
    * True when the native stores L2 distances instead of cosine similarities
    * (the createEdgeVec metric switch, executed-probe driven). The search
@@ -1792,7 +1797,7 @@ export class VectorIndex {
       this.flagReindexRequired();
       return false;
     }
-    let loadedIndex = null;
+    let loadedIndex: EdgeVec | null = null;
     let ownsLoadedIndex = false;
     const disposeTemporaryIndex = (): void => {
       if (loadedIndex && ownsLoadedIndex) {

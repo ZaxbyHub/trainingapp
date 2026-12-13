@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 
 const h = vi.hoisted(() => ({
   chunks: [] as Array<{ docId: string; chunkIndex: number; text: string; source?: string; packId?: string; packVersion?: string }>,
-  docs: [] as Array<{ id: string }>,
+  docs: [] as Array<{ id: string; status?: string }>,
   vectorCount: new Map<string, number>(),
   // The document's live ENTRIES: the id and the CHUNK INDEX the entry
   // covers. The repair replaces the entries that cover the chunks it
@@ -23,6 +23,8 @@ const h = vi.hoisted(() => ({
   reuseRemovedIds: false,
   lastRemovedIds: [] as string[],
   authority: true,
+  vectorEpoch: 0,
+  loseAuthorityOnRemove: false,
   authorityListeners: [] as Array<(value: boolean) => void>,
   calls: 0,
   activeAdds: 0,
@@ -70,6 +72,8 @@ const h = vi.hoisted(() => ({
     this.reuseRemovedIds = false;
     this.lastRemovedIds = [];
     this.authority = true;
+    this.vectorEpoch = 0;
+    this.loseAuthorityOnRemove = false;
     this.authorityListeners = [];
     this.calls = 0;
     this.activeAdds = 0;
@@ -105,6 +109,7 @@ vi.mock('./vector-index', () => ({
   getVectorIndex: () => ({
     resetVectorIndexForTests: () => undefined,
     initialize: vi.fn(async () => { h.passStarts += 1; }),
+    getLifecycleGeneration: () => h.vectorEpoch,
     isReady: () => true,
     isMappingAuthoritative: () => h.authority,
     onMappingAuthority: (listener: (value: boolean) => void) => {
@@ -178,6 +183,7 @@ vi.mock('./vector-index', () => ({
         const kept = live.filter((entry) => !removing.has(entry.id));
         if (kept.length !== live.length) h.entries.set(docId, kept);
       }
+      if (h.loseAuthorityOnRemove) h.authority = false;
     }),
     save: vi.fn(async () => {
       // The live set at each save: the moment a repair's replacement is
@@ -213,7 +219,7 @@ vi.mock('../storage/document-store', () => ({
       h.entries.set(h.concurrentDocId, live);
       h.concurrentDocId = null;
     }
-    return h.docs;
+    return h.docs.map((doc) => ({ ...doc, status: doc.status ?? 'ready' }));
   },
 }));
 vi.mock('../embeddings/embedding-service', () => ({
@@ -232,9 +238,28 @@ import {
   retryUserDocReembed,
   subscribeUserDocReembed,
 } from './user-doc-reembed';
+import { withDocumentOperation } from '../storage/document-operation-lock';
 
-beforeEach(() => h.reset());
-afterEach(() => { cleanup(); disposeUserDocReembedBoot(); });
+beforeEach(() => {
+  h.reset();
+  const chains = new Map<string, Promise<unknown>>();
+  Object.defineProperty(navigator, 'locks', {
+    configurable: true,
+    value: {
+      request: <T>(name: string, _options: unknown, callback: () => Promise<T>): Promise<T> => {
+        const previous = chains.get(name) ?? Promise.resolve();
+        const run = previous.then(callback, callback);
+        chains.set(name, run.catch(() => undefined));
+        return run;
+      },
+    },
+  });
+});
+afterEach(() => {
+  cleanup();
+  disposeUserDocReembedBoot();
+  Reflect.deleteProperty(navigator, 'locks');
+});
 
 /** The number of live entries a document has (the id list is the only truth). */
 function liveCount(docId: string): number {
@@ -253,6 +278,90 @@ async function boot(): Promise<void> {
 }
 
 describe('#407 user-document repair', () => {
+  test('does not roll back returned identifiers in a successor vector lifecycle', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 1);
+    h.insertGate = true;
+    await boot();
+    await vi.waitFor(() => expect(h.insertWaiters).toHaveLength(1));
+    h.vectorEpoch += 1;
+    h.insertGate = false;
+    h.insertWaiters.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(h.activeAdds).toBe(0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.rollbackIds).toEqual([]);
+    expect(h.saves).toHaveLength(0);
+  });
+  test('fails visibly without cross-tab locks before embedding or changing vectors', async () => {
+    Reflect.deleteProperty(navigator, 'locks');
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 1);
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/cross-tab browser locks/i);
+    expect(h.ensure).not.toHaveBeenCalled();
+    expect(h.encode).not.toHaveBeenCalled();
+    expect(liveCount('doc')).toBe(0);
+  });
+  test('does not repair documents in a durable terminal error state', async () => {
+    h.docs = [{ id: 'doc', status: 'error' }];
+    h.chunks = chunks('doc', 1);
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(h.encode).not.toHaveBeenCalled();
+    expect(liveCount('doc')).toBe(0);
+  });
+  test('authority loss during stale-vector removal remains a failed repair', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0 }]);
+    h.loseAuthorityOnRemove = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/authority changed/i);
+    expect(h.saves).toHaveLength(0);
+  });
+  test('a deletion waits for an in-flight repair before purging and removing the durable row', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.insertGate = true;
+    await boot();
+    await vi.waitFor(() => expect(h.insertWaiters).toHaveLength(1));
+    let deleted = false;
+    const deletion = withDocumentOperation('doc', async () => {
+      h.entries.set('doc', []);
+      h.docs = [];
+      deleted = true;
+    });
+    await Promise.resolve();
+    expect(deleted).toBe(false);
+    h.insertGate = false;
+    h.insertWaiters.splice(0).forEach((release) => release());
+    await deletion;
+    expect(deleted).toBe(true);
+    expect(liveCount('doc')).toBe(0);
+    expect(h.docs).toEqual([]);
+  });
+  test('a disposed in-flight repair settles before its successor and cannot publish stale progress', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.insertGate = true;
+    const subscriber = vi.fn();
+    const unsubscribe = subscribeUserDocReembed(subscriber);
+    await boot();
+    await vi.waitFor(() => expect(h.insertWaiters).toHaveLength(1));
+    disposeUserDocReembedBoot();
+    registerUserDocReembedBoot({ ensureEmbeddingReady: h.ensure });
+    const mark = subscriber.mock.calls.length;
+    h.insertGate = false;
+    h.insertWaiters.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(liveCount('doc')).toBe(2));
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(h.maxActiveAdds).toBe(1);
+    expect(h.encode).toHaveBeenCalledTimes(2);
+    expect(subscriber.mock.calls.slice(mark).flat().some((snapshot) => snapshot.status === 'failed')).toBe(false);
+    unsubscribe();
+  });
   test('repairs from a fresh boot without mounting DocumentsPage, enumerates more than ten chunks, and excludes packs', async () => {
     h.docs = [{ id: 'large-doc' }, { id: 'pack-doc' }];
     h.chunks = [...chunks('large-doc', 25), ...chunks('pack-doc', 3, { packId: 'pack-1' })];
