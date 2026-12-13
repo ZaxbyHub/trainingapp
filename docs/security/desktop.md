@@ -61,9 +61,14 @@ gating) has its own threat model in `docs/security/packs.md` (#75).
     (theme bootstrap in `web_ui/index.html`) is hash-pinned, and the pin is
     CI-verified against the tracked file (`b2-csp-pin.test.ts`). Relaxations
     and their consumers are documented inline in `desktop/main/security/csp.ts`.
-  - Navigation lockdown (`main/index.ts`): `will-navigate` denies everything
-    except `app://` (plus the dev-server origin in dev mode);
-    `setWindowOpenHandler` denies every `window.open` (C3 spec).
+  - Navigation lockdown (`main/index.ts`): the main-frame `will-navigate`
+    handler refuses `app://training/` routes because that namespace serves pack
+    HTML the app does not control. It checks the decoded route segments shared
+    with the protocol handler, so percent-encoded spellings of the namespace
+    are refused too. Other valid `app://` targets are allowed, as is the
+    dev-server origin in dev mode; the course frame is unaffected because its
+    navigation stays inside its own iframe. `setWindowOpenHandler` denies every
+    `window.open` (C3 spec).
   - COOP/COEP/CORP on every response (same discipline as `start.ps1`), which
     also enables cross-origin isolation for multithreaded WASM.
 - **Residual risk (renderer-directed repointing of the external endpoint):**

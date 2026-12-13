@@ -24,11 +24,11 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@playwright/test": "^1.65.1",
-    "@types/node": "^26.6.6",
-    "concurrently": "^10.0.7",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.12",
+    "concurrently": "^10.1.0",
     "electron": "^45.5.0",
-    "electron-builder": "^26.15.3",
+    "electron-builder": "27.0.0-alpha.17",
     "typescript": "^5.7.2",
     "vitest": "^5.1.2"
   },
@@ -43,5 +43,9 @@
     "pdfjs-dist": "^4.10.38",
     "sqlite-vec": "0.1.9",
     "xlsx": "file:../vendor/sheetjs/xlsx-0.20.3.tgz"
+  },
+  "overrides": {
+    "node-gyp": "13.2.0",
+    "cmake-js": "9.0.0"
   }
 }

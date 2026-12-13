@@ -18,7 +18,6 @@ import { VectorIndex, VECTOR_INDEX_VERSION } from './vector-index';
 // Create a mock instance that can be configured by tests - initialize at module level
 const mockEdgeVecInstance: {
   insert: ReturnType<typeof vi.fn>;
-  insertBatchWithProgress: ReturnType<typeof vi.fn>;
   search: ReturnType<typeof vi.fn>;
   softDelete: ReturnType<typeof vi.fn>;
   save: ReturnType<typeof vi.fn>;
@@ -27,7 +26,6 @@ const mockEdgeVecInstance: {
   free: ReturnType<typeof vi.fn>;
 } = {
   insert: vi.fn<(_vector: Float32Array) => number>(),
-  insertBatchWithProgress: vi.fn<(_vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => { ids: BigUint64Array; inserted: number; total: number; free: () => void }>(),
   search: vi.fn<(_query: Float32Array, k: number) => Array<{ id: number; score: number }>>(),
   softDelete: vi.fn<(id: number) => void>(),
   save: vi.fn<(_name: string) => Promise<void>>(),
@@ -127,16 +125,10 @@ function makeStatefulIdb(seed: Record<string, unknown>) {
  * disposeEdgeVec, free as the fallback).
  */
 function makeTempInstance() {
+  let nextId = 0;
   return {
     softDelete: vi.fn<(id: number) => void>(),
-    insertBatchWithProgress: vi.fn(
-      (vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => ({
-        ids: new BigUint64Array(vectors.map((_v, i) => BigInt(i))),
-        inserted: vectors.length,
-        total: vectors.length,
-        free: vi.fn(),
-      })
-    ),
+    insert: vi.fn((_vector: Float32Array) => nextId++),
     save: vi.fn(async () => {}),
     liveCount: vi.fn(() => 0),
     canInsert: vi.fn(() => true),
@@ -167,13 +159,6 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
 
     mockEdgeVecInstance.insert.mockReset();
     mockEdgeVecInstance.insert.mockReturnValue(0);
-    mockEdgeVecInstance.insertBatchWithProgress.mockReset();
-    mockEdgeVecInstance.insertBatchWithProgress.mockReturnValue({
-      ids: new BigUint64Array([0n, 1n]),
-      inserted: 2,
-      total: 2,
-      free: vi.fn(),
-    });
     mockEdgeVecInstance.search.mockReset();
     mockEdgeVecInstance.search.mockReturnValue([]);
     mockEdgeVecInstance.softDelete.mockReset();
@@ -286,12 +271,12 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
     mockEdgeVecInstance.insert.mockReturnValueOnce(11);
     await instance.addVector(new Float32Array(768), 'doc-ins', 0);
 
-    temp.insertBatchWithProgress.mockImplementationOnce(() => {
+    temp.insert.mockImplementationOnce(() => {
       throw new Error('insert failed');
     });
 
     await expect(instance.save()).rejects.toThrow('Save failed');
-    expect(temp.insertBatchWithProgress).toHaveBeenCalled();
+    expect(temp.insert).toHaveBeenCalled();
 
     const disposeCalls = (temp[Symbol.dispose] as ReturnType<typeof vi.fn>).mock.calls.length;
     expect(disposeCalls + temp.free.mock.calls.length).toBe(1);
@@ -313,12 +298,16 @@ describe('VectorIndex temp-instance disposal on save failures (C4)', () => {
 
     // Inject the failure at the write stage: mapping+version write rejects
     // (both the primary write and the catch's best-effort baseline rewrite).
-    vi.spyOn(
+    const saveMapping = vi.spyOn(
       instance as unknown as { saveMapping: () => Promise<void> },
       'saveMapping'
     ).mockRejectedValue(new Error('mapping write failed'));
 
-    await expect(instance.save()).rejects.toThrow('Save failed');
+    // The public 'Save failed' wrapper invariant is frozen: the rejection must
+    // carry BOTH the wrapper and the injected underlying error text, so an
+    // unwrapped rejection cannot satisfy this check.
+    await expect(instance.save()).rejects.toThrow('Save failed: mapping write failed');
+    expect(saveMapping).toHaveBeenCalledTimes(2);
 
     const disposeCalls = (temp[Symbol.dispose] as ReturnType<typeof vi.fn>).mock.calls.length;
     expect(disposeCalls + temp.free.mock.calls.length).toBe(1);
