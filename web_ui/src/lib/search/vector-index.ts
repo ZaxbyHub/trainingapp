@@ -666,6 +666,15 @@ export class VectorIndex {
     const affectedDocIds = new Set(entries.map((entry) => entry.docId).filter((docId): docId is string => typeof docId === 'string'));
     const pendingOpsBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOps.get(docId)]));
     const pendingOpsSeqBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOpsSeq.get(docId)]));
+    // R7/R10 (impl-review round 16): the entry generation and the set of
+    // pending-operation docs THIS batch actually writes. The catch below
+    // may only restore what the batch itself changed, and only while the
+    // lifecycle it began in is still current - a generation-rejected batch
+    // (disposed/reinitialized mid-await) must make NO writes to the later
+    // lifecycle, and a capacity-rejected concurrent batch must not erase a
+    // same-document winner's pending state.
+    const entryGeneration = this.lifecycleGeneration;
+    const pendingOpsTouched = new Set<string>();
     const total = entries.length;
 
     try {
@@ -770,6 +779,7 @@ export class VectorIndex {
         });
         this.vectorsById.set(internalId, vectors[j]);
         this.pendingOps.set(entry.docId!, 'put');
+        pendingOpsTouched.add(entry.docId!);
         this.bumpOpSeq(entry.docId!);
         insertedIds.push(String(internalId));
         this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
@@ -789,13 +799,24 @@ export class VectorIndex {
         this.idMapping.delete(internalId);
         this.vectorsById.delete(internalId);
       }
-      for (const docId of affectedDocIds) {
-        const previousOp = pendingOpsBefore.get(docId);
-        if (previousOp === undefined) this.pendingOps.delete(docId);
-        else this.pendingOps.set(docId, previousOp);
-        const previousSeq = pendingOpsSeqBefore.get(docId);
-        if (previousSeq === undefined) this.pendingOpsSeq.delete(docId);
-        else this.pendingOpsSeq.set(docId, previousSeq);
+      if (this.lifecycleGeneration !== entryGeneration) {
+        // The lifecycle this batch began in is gone: restore NOTHING. A
+        // stale snapshot write here would corrupt the later lifecycle's
+        // pending state (round-16 R7).
+      } else {
+        for (const docId of affectedDocIds) {
+          // R10: restore only documents THIS batch actually wrote pending
+          // state for - a capacity-rejected concurrent batch must not erase
+          // a same-document winner's pending put (a later save would omit
+          // the winner's vectors).
+          if (!pendingOpsTouched.has(docId)) continue;
+          const previousOp = pendingOpsBefore.get(docId);
+          if (previousOp === undefined) this.pendingOps.delete(docId);
+          else this.pendingOps.set(docId, previousOp);
+          const previousSeq = pendingOpsSeqBefore.get(docId);
+          if (previousSeq === undefined) this.pendingOpsSeq.delete(docId);
+          else this.pendingOpsSeq.set(docId, previousSeq);
+        }
       }
       throw new Error(
         `Batch add failed: ${error instanceof Error ? error.message : String(error)}`,

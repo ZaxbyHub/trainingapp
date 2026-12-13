@@ -407,6 +407,12 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     expect(nativeOf(index).liveCount()).toBe(0);
     const survivors = await index.search(docs[0].vector, { k: 8 });
     expect(survivors.find((r) => r.docId === 'docI')).toBeUndefined();
+    // The rejected old-lifecycle batch restored NOTHING: its stale
+    // pendingOps snapshot must not land in the reinitialized lifecycle
+    // (round-16 R7 - a stale 'put'/'remove' here would corrupt the next
+    // save's scope).
+    const pendingOps = (index as unknown as { pendingOps: Map<string, string> }).pendingOps;
+    expect(pendingOps.get('docI')).toBeUndefined();
   });
 
   it('R9: two concurrent batches that individually fit but jointly exceed maxElements cannot both insert', async () => {
@@ -438,6 +444,47 @@ describe('VectorIndex real-WASM tombstone hardening (PC-85/PC-88)', () => {
     const winner = fulfilled[0] === resA ? batchA : batchB;
     for (const chunk of winner) {
       await expectSearchHit(index, chunk.vector, chunk.docId, chunk.text);
+    }
+  });
+
+  it('R10: a capacity-rejected same-document batch must not erase the winner\'s pending state through a save', async () => {
+    const { vectorIndex } = modules!;
+    const index = vectorIndex.VectorIndex.getInstance();
+    activeIndex = index;
+    await index.initialize();
+    (index as unknown as { config: { maxElements: number } }).config.maxElements = 8;
+
+    // Same document for BOTH batches: the loser's rollback snapshot names
+    // exactly the document whose pending state the winner just wrote - the
+    // precise R10 collision.
+    const batchA = Array.from({ length: 5 }, (_, i) => entry('docM', i, `m${i}`));
+    const batchB = Array.from({ length: 5 }, (_, i) => entry('docM', i + 5, `m${i + 5}`));
+    const [resA, resB] = await Promise.allSettled([
+      index.addBatch(batchA),
+      index.addBatch(batchB),
+    ]);
+    const fulfilled = [resA, resB].filter((r) => r.status === 'fulfilled');
+    expect(fulfilled).toHaveLength(1);
+    expect(nativeOf(index).liveCount()).toBe(5);
+
+    // The winner's pending 'put' SURVIVES the loser's rejection - the
+    // unguarded snapshot restore deleted it, and the next save would then
+    // omit the winner's vectors.
+    const pendingOps = (index as unknown as { pendingOps: Map<string, string> }).pendingOps;
+    expect(pendingOps.get('docM')).toBe('put');
+
+    // And the durability consequence: the save carries the winner's corpus
+    // through a fresh reload - all five chunks, exactly once each.
+    await index.save();
+    activeIndex?.dispose();
+    activeIndex = null;
+    modules!.vectorIndex.VectorIndex['instance'] = null;
+    const reloaded = vectorIndex.VectorIndex.getInstance();
+    activeIndex = reloaded;
+    await reloaded.initialize();
+    expect(reloaded.docEntries('docM')).toHaveLength(5);
+    for (const chunk of batchA) {
+      await expectSearchHit(reloaded, chunk.vector, 'docM', chunk.text);
     }
   });
 
