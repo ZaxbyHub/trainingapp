@@ -243,14 +243,27 @@ async function runPass(runGeneration: number): Promise<void> {
       } catch (error) {
         // Restore the captured stale coverage for EVERY failed post-removal
         // replacement - an addBatch throw, a completeness throw, a rejected
-        // save, or an authority loss - not only the insertion throw (the
-        // adjudicated Shape 2: on addBatch/completeness/save failure the
-        // doc's old vectors are gone from the live index, so they are
-        // re-added best-effort in the catch before rethrowing). staleEntries
-        // is non-empty only once the removal was attempted, so the capture
-        // itself is the gate; a restore failure is logged and never masks
-        // the original error, and the repair's own insertions are still
-        // rolled back below.
+        // save, or an authority loss (the adjudicated Shape 2: on any such
+        // failure the doc's old vectors are gone from the live index, so
+        // they are re-added best-effort before rethrowing). ROLL THE
+        // REPAIR'S OWN INSERTIONS BACK FIRST: the real addBatch preflights
+        // capacity ("Index is full"), so on a near-full index the
+        // replacement occupies the very capacity the stale entries need -
+        // a restore attempted before the rollback would be rejected, the
+        // rollback would then delete the replacement, and NEITHER coverage
+        // would survive. Both legs are best-effort: a failure on either is
+        // logged and never masks the original error, a failed rollback still
+        // leaves the restore worth attempting (over-coverage beats
+        // under-coverage - the next successful pass reconciles), and each
+        // leg re-checks the generation (ownsVector) so a lifecycle change
+        // mid-catch never writes into a dead generation.
+        if (ownsVector() && insertedIds.length > 0) {
+          try {
+            await vector.removeEntriesByIds(insertedIds, docId);
+          } catch (rollbackError) {
+            console.error(`Failed to roll back repair insertions for ${docId}:`, rollbackError);
+          }
+        }
         if (ownsVector() && staleEntries.length > 0) {
           try {
             await vector.addBatch(staleEntries);
@@ -258,7 +271,6 @@ async function runPass(runGeneration: number): Promise<void> {
             console.error(`Failed to restore stale vectors for ${docId}:`, restoreError);
           }
         }
-        if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds, docId);
         throw error;
       }
     }), true);

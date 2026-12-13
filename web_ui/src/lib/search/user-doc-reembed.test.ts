@@ -62,6 +62,10 @@ const h = vi.hoisted(() => ({
   loadCalls: 0,
   saves: [] as Array<Record<string, string[]>>,
   partial: false,
+  // The mock's mirror of the real index's capacity bound (vector-index.ts
+  // "Index is full"): Infinity = unbounded (the default for every test
+  // except the capacity-discriminating leg).
+  maxElements: Infinity,
   // The single-flight seam: while the gate is CLOSED, every `addBatch`
   // waits at it BEFORE it inserts, so a repair pass's work can be held
   // PENDING (the document is still unrepaired) while an overlapping
@@ -118,6 +122,7 @@ const h = vi.hoisted(() => ({
     this.loadCalls = 0;
     this.saves = [];
     this.partial = false;
+    this.maxElements = Infinity;
     this.insertGate = false;
     this.insertWaiters = [];
     this.removalGate = false;
@@ -177,7 +182,21 @@ vi.mock('./vector-index', () => ({
       if (h.insertGate) {
         await new Promise<void>((resolve) => { h.insertWaiters.push(resolve); });
       }
-      const count = h.partial ? Math.max(0, entries.length - 2) : entries.length;
+      // The real addBatch preflights capacity against the whole live
+      // population (vector-index.ts "Index is full") - model it so the
+      // rollback-before-restore ordering has a discriminating test.
+      if (h.maxElements !== Infinity) {
+        const totalLive = [...h.entries.values()].reduce((sum, live) => sum + live.length, 0);
+        if (totalLive + entries.length > h.maxElements) {
+          throw new Error(`Index is full: ${totalLive} live + ${entries.length} new > ${h.maxElements} maxElements`);
+        }
+      }
+      // One-shot: `partial` models ONE short landing; the restore's own
+      // addBatch is a full batch (the real index does not remember a
+      // previous short landing).
+      const partialThisCall = h.partial;
+      h.partial = false;
+      const count = partialThisCall ? Math.max(0, entries.length - 2) : entries.length;
       // The ids are unique PER DOCUMENT, as the real index's internal ids
       // are unique across the whole index - UNLESS the index reuses the
       // slot the removal just freed, which it does: its ids come from a
@@ -623,9 +642,16 @@ describe('#407 user-document repair', () => {
     h.concurrentInsertion = true;
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
-    expect(liveCount('doc')).toBe(1);
+    expect(getUserDocReembedState().error).toContain('Incomplete vector repair');
+    // The rollback removed ONLY the repair's own landed id, and the
+    // concurrent writer's arrival survived it. `partial` is one-shot, so
+    // the completeness-failure leg's restore runs a FULL batch: the old
+    // chunk's vector is back beside the arrival - the restore invariant
+    // exercised, not a silently short restore passing on a technicality.
+    expect(liveCount('doc')).toBe(2);
     expect(h.rollbackIds).toEqual(['repair-0']);
-    expect(h.insertedIds).toEqual(['concurrent-doc']);
+    expect(h.insertedIds).toEqual(['concurrent-doc', 'repair-1']);
+    expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex).sort((a, b) => a - b)).toEqual([0, 99]);
   });
 
   test('R1: a concurrent writer\'s entry for the same document SURVIVES the repair\'s replacement', async () => {
@@ -762,6 +788,33 @@ describe('#407 user-document repair', () => {
     h.chunks = chunks('doc', 2);
     h.entries.set('doc', [{ id: 'old-vector', chunkIndex: 0, vector: new Float32Array(768).fill(17), text: 'old chunk', source: 'library.pdf', page: 1 }]);
     const coverageBefore = (h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex);
+    h.failSaveOnce = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toContain('save rejected');
+    expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex)).toEqual(coverageBefore);
+    expect(h.entries.get('doc')?.[0]).toMatchObject({ chunkIndex: 0, text: 'old chunk', source: 'library.pdf', page: 1 });
+    expect(Array.from(h.entries.get('doc')?.[0].vector ?? [])).toEqual(new Array(768).fill(17));
+  });
+
+  test('R1 capacity: a near-full index restores the stale coverage because the rollback frees capacity first', async () => {
+    // The reviewer's R1: the real addBatch preflights capacity
+    // (vector-index.ts "Index is full"). On a near-full index the
+    // replacement occupies the capacity the stale entries need, so the
+    // rollback MUST run before the restore - otherwise the restore is
+    // rejected, the rollback then deletes the replacement, and neither
+    // coverage survives. DISCRIMINATING: under a restore-first ordering
+    // this leg loses the old coverage (the restore would need 2 live + 1
+    // stale > 2 and be rejected).
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'old-vector', chunkIndex: 0, vector: new Float32Array(768).fill(17), text: 'old chunk', source: 'library.pdf', page: 1 }]);
+    const coverageBefore = (h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex);
+    // Capacity arithmetic: the removal frees the stale entry (live 0), the
+    // 2-vector replacement fits exactly (0 + 2 <= 2), and with the
+    // replacement still live a restore would need 2 + 1 > 2 - rejected.
+    // After the rollback (live 0) the restore fits (0 + 1 <= 2).
+    h.maxElements = 2;
     h.failSaveOnce = true;
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
