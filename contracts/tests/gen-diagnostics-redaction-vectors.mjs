@@ -85,6 +85,7 @@ const PINNED_EXPECTATIONS = {
   "mixed-ascii-and-homoglyph-first-letter-key": "[redacted] password=[redacted]",
   "mixed-ascii-and-confusable-namespace-key": "[redacted] {\"external.password\":\"[redacted]\"}",
   "mixed-ascii-and-confusable-json-object-key": "[redacted] {\"password\": \"[redacted]\"}",
+  "mixed-ascii-and-confusable-second-prefix-key": "[redacted] {\"client_secret\":\"[redacted]\"}",
   "mixed-ascii-and-confusable-jwt-payload": "[redacted] [redacted]",
   "mixed-ascii-and-confusable-provider-suffix": "[redacted] [redacted]",
   "shipped-json-with-prefix-is-redacted": "x\"password\":\"[redacted]\"",
@@ -268,6 +269,11 @@ add(
 add(
   "mixed-ascii-and-confusable-json-object-key",
   'bearer sk-test-AbCdAbCdAbCdAbCdAbCd {"passw\u043erd": "synthetic-value-eight"}',
+  sanitized,
+);
+add(
+  "mixed-ascii-and-confusable-second-prefix-key",
+  'bearer sk-test-AbCdAbCdAbCdAbCdAbCd {"cl\u0456ent_secret":"synthetic-value-ten"}',
   sanitized,
 );
 add(
