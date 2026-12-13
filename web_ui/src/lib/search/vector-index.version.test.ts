@@ -18,7 +18,7 @@
  * of that contract:
  *
  *  - the content version is 5, and
- *  - a corpus persisted with version 4 is discarded - the native EdgeVec blob
+ *  - corpora persisted with versions 3 and 4 are discarded - the native EdgeVec blob
  *    is never read - and the re-index flag is set so the UI can tell the user
  *    to re-add their documents.
  *
@@ -133,9 +133,9 @@ describe('vector index content version (issue #400)', () => {
     expect(VECTOR_INDEX_VERSION).toBe(5);
   });
 
-  it('discards a version-4 corpus without reading the native blob, and flags a re-index', async () => {
-    (globalThis as { indexedDB?: unknown }).indexedDB = makeVersionedIdb({ key: 'version', version: 4 }, {
-      idMapping: { key: 'idMapping', data: [{ id: 1, docId: 'v3-doc', chunkIndex: 0 }] },
+  it.each([3, 4])('discards a version-%i corpus without reading the native blob, and flags a re-index', async (version) => {
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeVersionedIdb({ key: 'version', version }, {
+      idMapping: { key: 'idMapping', data: [{ id: 1, docId: `v${version}-doc`, chunkIndex: 0 }] },
     });
 
     const instance = VectorIndex.getInstance();
@@ -146,7 +146,7 @@ describe('vector index content version (issue #400)', () => {
 
     const loaded = await instance.load();
 
-    expect(loaded, 'a version-4 corpus is not loaded').toBe(false);
+    expect(loaded, `a version-${version} corpus is not loaded`).toBe(false);
     expect(loadMock, 'the native EdgeVec blob is never read for an incompatible corpus').not.toHaveBeenCalled();
     expect(
       (globalThis as { localStorage?: Storage }).localStorage?.getItem(REINDEX_FLAG_KEY),
