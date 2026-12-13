@@ -70,7 +70,8 @@
   CI) and in unpacked Electron layouts. **Packaged Electron uses a different
   Node ABI and asar packing — shipping the addon inside the installer is
   owned by #84 (E1)** (`desktop/electron-builder.yml` keeps
-  `npmRebuild: false`; do not promise packaged-store behavior from B5).
+  `nativeModules.npmRebuild: false`; do not promise packaged-store behavior
+  from B5).
 - **Python side:** `sqlite-vec` ships a platform DLL loaded via
   `sqlite_vec.load(conn)` after `conn.enable_load_extension(True)`; CPython
   Windows builds (python.org) support extension loading. Python's bundled

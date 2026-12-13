@@ -37,7 +37,7 @@
     "dexie": "^4.4.7",
     "edgevec": "^0.6.0",
     "flexsearch": "^0.8.0",
-    "jszip": "^3.10.1",
+    "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^4.10.38",
     "react": "^19.3.1",
