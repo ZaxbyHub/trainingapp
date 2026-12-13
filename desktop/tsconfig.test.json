@@ -21,6 +21,10 @@
     "src/__tests__/e174-stager-negatives.test.ts",
     "src/__tests__/diagnostics-logging.test.ts",
     "src/__tests__/diagnostics-redact-parity.test.ts",
-    "src/__tests__/diagnostics-console-composition.test.ts"
+    "src/__tests__/diagnostics-console-composition.test.ts",
+    "src/__tests__/settings-put-no-fallthrough.test.ts",
+    "src/__tests__/desktop-security-hotfixes.test.ts",
+    "src/__tests__/protocol-range-bounded-read.test.ts",
+    "src/__tests__/desktop-minor-hotfixes.test.ts"
   ]
 }

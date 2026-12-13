@@ -16,6 +16,9 @@ const mockEdgeVecInstance: {
   canInsert: ReturnType<typeof vi.fn>;
   free: ReturnType<typeof vi.fn>;
 } = {
+  // The native's single insert returns the id it allocated - the mapping is
+  // keyed by it, so the mock must report one (the batch call it used to
+  // stand in for never delivered every vector).
   insert: vi.fn<(_vector: Float32Array) => number>(),
   insertBatchWithProgress: vi.fn<(_vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => { ids: BigUint64Array; inserted: number; total: number; free: () => void }>(),
   search: vi.fn<(_query: Float32Array, k: number) => Array<{ id: number; score: number }>>(),
@@ -77,7 +80,9 @@ describe('VectorIndex', () => {
     // Reset methods on the EXISTING mock instance (don't replace the object!)
     // This ensures this.index still references the same mock object
     mockEdgeVecInstance.insert.mockReset();
-    mockEdgeVecInstance.insert.mockReturnValue(0);
+    // The native hands out a SEQUENCE of ids, one per insert.
+    let nextInsertId = 0;
+    mockEdgeVecInstance.insert.mockImplementation(() => nextInsertId++);
     mockEdgeVecInstance.insertBatchWithProgress.mockReset();
     mockEdgeVecInstance.insertBatchWithProgress.mockReturnValue({
       ids: new BigUint64Array([0n, 1n]),
@@ -292,8 +297,8 @@ describe('VectorIndex', () => {
     });
   });
 
-  describe('addBatch - KEY: uses startId = liveCount()', () => {
-    it('captures startId = liveCount() before batch insert for correct ID mapping', async () => {
+  describe('addBatch - KEY: the ids the native returns are the ids the mapping uses', () => {
+    it('checks the index capacity before it inserts anything', async () => {
       const instance = VectorIndex.getInstance();
       await instance.initialize();
 
@@ -338,13 +343,10 @@ describe('VectorIndex', () => {
       const instance = VectorIndex.getInstance();
       await instance.initialize();
 
-      // Set up canInsert to return false - this should cause the add to throw
-      mockEdgeVecInstance.liveCount.mockReturnValue(99999);
+      // The class refuses a full index in its capacity preflight, so the
+      // mock reports an index that is already at the ceiling.
+      mockEdgeVecInstance.liveCount.mockReturnValue(100000);
       mockEdgeVecInstance.canInsert.mockReturnValue(false);
-      // Make insertBatchWithProgress throw synchronously when index is full
-      mockEdgeVecInstance.insertBatchWithProgress = vi.fn().mockImplementation(() => {
-        throw new Error('Index is full');
-      });
 
       const entries = [
         { docId: 'doc1', chunkIndex: 0, vector: new Float32Array(768) },
