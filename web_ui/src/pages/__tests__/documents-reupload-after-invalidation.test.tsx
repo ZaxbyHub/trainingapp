@@ -197,10 +197,18 @@ vi.mock('../../lib/packs/pack-client', () => ({
 
 const DOCUMENT_FILE_INPUT = 'input[type="file"]:not([data-testid="pack-install-input"])';
 
+function readyDocumentFileInput(container: HTMLElement): Promise<HTMLInputElement> {
+  return waitFor(() => {
+    const input = container.querySelector<HTMLInputElement>(DOCUMENT_FILE_INPUT);
+    if (input === null) throw new Error('The document upload input has not rendered yet.');
+    return input;
+  });
+}
+
 /** Drop a file into the document input and wait for the page to settle. */
 async function dropFile(container: HTMLElement, name: string, size: number): Promise<void> {
   const file = new File(['x'.repeat(size)], name, { type: 'text/plain' });
-  const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+  const input = await readyDocumentFileInput(container);
   await act(async () => {
     Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
     input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -216,7 +224,7 @@ async function dropFile(container: HTMLElement, name: string, size: number): Pro
  */
 async function dropFileExpectingSkip(container: HTMLElement, name: string, size: number): Promise<void> {
   const file = new File(['x'.repeat(size)], name, { type: 'text/plain' });
-  const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+  const input = await readyDocumentFileInput(container);
   await act(async () => {
     Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
     input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -370,7 +378,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -461,7 +469,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     // Drop both files in one batch.
     const fileA = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
     const fileB = new File(['y'.repeat(100)], 'other.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', {
         value: [fileA, fileB],
@@ -557,7 +565,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
 
     const fileA = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
     const fileB = new File(['y'.repeat(100)], 'other.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', {
         value: [fileA, fileB],
@@ -685,7 +693,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     );
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     const dispatch = (file: File) => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -753,7 +761,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
 
     // The purge fails, so the replacement is NEVER ingested: dispatch and wait
     // for the failure report instead of for an embedding call.
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', {
         value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
@@ -819,7 +827,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     // The second purge fails, so the replacement is never ingested.
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', {
         value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
@@ -885,7 +893,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     );
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     const dispatch = (file: File) => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -960,7 +968,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     );
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     const dispatch = (file: File) => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1065,8 +1073,8 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const dispatch = async () => {
+      const input = await readyDocumentFileInput(container);
       await act(async () => {
-        const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
         Object.defineProperty(input, 'files', {
           value: [new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' })],
           writable: false,
@@ -1158,7 +1166,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1260,8 +1268,8 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
 
     // The batch: two files with the SAME name and different sizes. Only the
     // 100-byte one matches the surviving row.
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
-      const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
       Object.defineProperty(input, 'files', {
         value: [
           new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' }),
@@ -1313,7 +1321,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1362,7 +1370,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1412,7 +1420,7 @@ describe('DocumentsPage re-add after a vector-index invalidation (#402)', () => 
     await waitFor(() => expect(mockLoadDocuments).toHaveBeenCalled());
 
     const file = new File(['x'.repeat(100)], 'dup.txt', { type: 'text/plain' });
-    const input = document.querySelector(DOCUMENT_FILE_INPUT) as HTMLInputElement;
+    const input = await readyDocumentFileInput(container);
     await act(async () => {
       Object.defineProperty(input, 'files', { value: [file], writable: false, configurable: true });
       input.dispatchEvent(new Event('change', { bubbles: true }));

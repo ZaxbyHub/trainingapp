@@ -54,8 +54,12 @@ whatever URL `ELECTRON_START_URL` points at. Production: `app://index.html`
 served from `<resourcesPath>/web_ui`. Note the packaged binary does not start a
 vite server — `--dev` on an installed app shows nothing; use `desktop:dev`.
 In dev mode the `app://` protocol handler is intentionally not registered (the
-vite server serves the renderer), so an `app://` navigation — allowed by the
-navigation policy — fails to load; that combination is production-only.
+vite server serves the renderer), so an otherwise-allowed `app://` navigation
+fails to load; that combination is production-only. In both modes the main
+frame refuses navigation into `app://training/`, the namespace used for pack
+HTML outside the app's control. The check uses decoded route segments, so
+percent-encoded spellings are refused too; course navigation inside its own
+frame is unaffected.
 
 ## Security posture (baseline, per issue #59)
 
@@ -188,7 +192,7 @@ profile auto-selection.
   `session_options` at all). Default OFF.
 - **Packaged installs**: `electron-builder.yml` pins
   `@node-llama-cpp/win-x64-vulkan` and `@node-llama-cpp/win-x64` in
-  `asarUnpack`, so the compute backends are always on disk rather than
+  `asar.unpack`, so the compute backends are always on disk rather than
   depending on electron-builder's implicit native-module heuristic. The CUDA
   backend packages are excluded from the installer and no code path selects
   them. Dev runs and the headless dev-server are unaffected.
@@ -421,7 +425,7 @@ every dev-mode suite; pinned by the `desktop-build` packaged-boot smoke):
   `app.asar`. `unpackAsarPath` (`main/backend/store/sqlite-store.ts`)
   rewrites such paths to their `app.asar.unpacked` twin before
   `loadExtension` — wired at BOTH consumers (the live store and the
-  pack-manager's prebuilt-index reads). `electron-builder.yml` `asarUnpack`
+  pack-manager's prebuilt-index reads). `electron-builder.yml` `asar.unpack`
   pins `sqlite-vec*`/`better-sqlite3` so the twin always exists.
 - **Contracts inside the asar**: `openStore`/`PackManager` find
   `contracts/store.schema.sql` + `contracts/pack.schema.json` by walking up
