@@ -326,9 +326,17 @@ describe('#407 user-document repair', () => {
     h.insertGate = false;
     h.insertWaiters.splice(0).forEach((release) => release());
     await vi.waitFor(() => expect(h.activeAdds).toBe(0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/index restarted.*retry/i);
     expect(h.rollbackIds).toEqual([]);
     expect(h.saves).toHaveLength(0);
+    // Model the replacement index starting empty, then verify the visible
+    // retry performs the repair using its current lifecycle.
+    h.entries.set('doc', []);
+    await retryUserDocReembed();
+    expect(getUserDocReembedState().status).toBe('complete');
+    expect(liveCount('doc')).toBe(1);
+    expect(h.saves).toHaveLength(1);
   });
   test('fails visibly without cross-tab locks before embedding or changing vectors', async () => {
     Reflect.deleteProperty(navigator, 'locks');

@@ -1626,8 +1626,6 @@ export function DocumentsPage() {
         return;
       }
 
-      // Remove from IndexedDB (announces the change to other tabs).
-
       // #402: tombstone the id before the row leaves state, so a save that
       // fires between here and the removal commits cannot re-create it
       // (saveDocuments is an addition-only upsert — the same hazard the

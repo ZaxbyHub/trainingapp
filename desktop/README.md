@@ -192,7 +192,7 @@ profile auto-selection.
   `session_options` at all). Default OFF.
 - **Packaged installs**: `electron-builder.yml` pins
   `@node-llama-cpp/win-x64-vulkan` and `@node-llama-cpp/win-x64` in
-  `asarUnpack`, so the compute backends are always on disk rather than
+  `asar.unpack`, so the compute backends are always on disk rather than
   depending on electron-builder's implicit native-module heuristic. The CUDA
   backend packages are excluded from the installer and no code path selects
   them. Dev runs and the headless dev-server are unaffected.
@@ -425,7 +425,7 @@ every dev-mode suite; pinned by the `desktop-build` packaged-boot smoke):
   `app.asar`. `unpackAsarPath` (`main/backend/store/sqlite-store.ts`)
   rewrites such paths to their `app.asar.unpacked` twin before
   `loadExtension` — wired at BOTH consumers (the live store and the
-  pack-manager's prebuilt-index reads). `electron-builder.yml` `asarUnpack`
+  pack-manager's prebuilt-index reads). `electron-builder.yml` `asar.unpack`
   pins `sqlite-vec*`/`better-sqlite3` so the twin always exists.
 - **Contracts inside the asar**: `openStore`/`PackManager` find
   `contracts/store.schema.sql` + `contracts/pack.schema.json` by walking up

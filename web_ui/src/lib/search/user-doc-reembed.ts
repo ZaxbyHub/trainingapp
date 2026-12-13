@@ -54,11 +54,17 @@ async function runPass(runGeneration: number): Promise<void> {
   if (runGeneration !== generation || !vector.isReady() || !keyword.isReady() || !vector.isMappingAuthoritative()) return;
   const vectorGeneration = vector.getLifecycleGeneration();
   const ownsVector = () => vector.getLifecycleGeneration() === vectorGeneration;
+  const requireVector = () => {
+    if (!ownsVector()) {
+      throw new Error('Search index restarted during repair. Retry restoring document search.');
+    }
+  };
 
   const allChunks = keyword.findChunks(() => true, keyword.size());
   const docIds = [...new Set(allChunks.filter((chunk) => !chunk.packId && chunk.docId !== undefined).map((chunk) => chunk.docId))];
   const storedDocs: DocumentEntry[] = await loadDocuments();
   if (!current()) return;
+  requireVector();
   const storedIds = new Set(storedDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id));
   const candidates = docIds.flatMap((docId) => {
     if (!storedIds.has(docId)) return [];
@@ -90,11 +96,14 @@ async function runPass(runGeneration: number): Promise<void> {
   publish({ status: 'running', progress: 0, message: null, error: null, work: null });
   if (deps === null || !(await deps.ensureEmbeddingReady())) {
     if (!current()) return;
+    requireVector();
     throw new Error('Could not initialize the embedding search model. User document vectors were not restored.');
   }
   if (!current()) return;
+  requireVector();
   const embeddingService = (await import('../embeddings/embedding-service')).getEmbeddingService();
   if (!current()) return;
+  requireVector();
   const candidateCount = candidates.length;
   const totalChunks = candidates.reduce((sum, candidate) => sum + candidate.chunks.length, 0);
   let completedChunks = 0;
@@ -102,13 +111,14 @@ async function runPass(runGeneration: number): Promise<void> {
     const { docId, chunks, chunkIndexes, staleIds } = candidates[candidateIndex];
     publish({ status: 'running', progress: Math.round((completedChunks / totalChunks) * 100), message: `Restoring search vectors for ${docId}`, error: null, work: { done: completedChunks, total: totalChunks, docId } });
     const vectors = await embeddingService.encodeBatch(chunks.map((chunk) => chunk.text ?? ''), (done: number) => {
-      if (!current()) return;
+      if (!current() || !ownsVector()) return;
       const cumulativeDone = completedChunks + done;
       const percentage = Math.round((cumulativeDone / totalChunks) * 100);
       publish({ status: 'running', progress: Math.max(state.progress, percentage), message: `Restoring search vectors for ${docId}`, error: null, work: { done: cumulativeDone, total: totalChunks, docId } });
     });
     completedChunks += chunks.length;
     if (runGeneration !== generation) return;
+    requireVector();
     // Re-check both the durable row and authority immediately before any write:
     // a remote deletion or refresh during embedding must not resurrect stale data.
     await withDocumentOperation(docId, async () => {
@@ -189,6 +199,7 @@ async function runPass(runGeneration: number): Promise<void> {
     }
     }, true);
     if (!current()) return;
+    requireVector();
   }
   if (current()) publish({ status: 'complete', progress: candidateCount > 0 ? 100 : 0, message: null, error: null, work: null });
 }
