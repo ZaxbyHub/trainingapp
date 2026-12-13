@@ -54,6 +54,8 @@ const h = vi.hoisted(() => ({
   // request is issued. One release function per parked call.
   insertGate: false,
   insertWaiters: [] as Array<() => void>,
+  removalGate: false,
+  removalWaiters: [] as Array<() => void>,
   // The number of repair passes that STARTED: every pass initializes the
   // vector index exactly once, before it enumerates any candidate.
   passStarts: 0,
@@ -96,6 +98,8 @@ const h = vi.hoisted(() => ({
     this.partial = false;
     this.insertGate = false;
     this.insertWaiters = [];
+    this.removalGate = false;
+    this.removalWaiters = [];
     this.passStarts = 0;
     this.packEmbedCalls = 0;
     this.packAuthorityListeners = [];
@@ -175,6 +179,9 @@ vi.mock('./vector-index', () => ({
       return ids;
     },
     removeEntriesByIds: vi.fn(async (ids: string[]) => {
+      if (h.removalGate) {
+        await new Promise<void>((resolve) => { h.removalWaiters.push(resolve); });
+      }
       h.rollbackIds = ids;
       h.lastRemovedIds = [...ids];
       const removing = new Set(ids);
@@ -278,6 +285,37 @@ async function boot(): Promise<void> {
 }
 
 describe('#407 user-document repair', () => {
+  test('a disposed repair does not save or publish completion after stale-vector removal resumes', async () => {
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'stale', chunkIndex: 0 }]);
+    h.removalGate = true;
+    const subscriber = vi.fn();
+    const unsubscribe = subscribeUserDocReembed(subscriber);
+    await boot();
+    await vi.waitFor(() => expect(h.removalWaiters).toHaveLength(1));
+
+    // The successor is held separately so the old pass's status and saves
+    // remain observable after its pending removal returns.
+    disposeUserDocReembedBoot();
+    const afterDispose = subscriber.mock.calls.length;
+    h.removalGate = false;
+    h.insertGate = true;
+    registerUserDocReembedBoot({ ensureEmbeddingReady: h.ensure });
+    h.removalWaiters.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(h.insertWaiters).toHaveLength(1));
+    expect(h.saves).toHaveLength(0);
+    expect(subscriber.mock.calls.slice(afterDispose).flat().some((snapshot) => snapshot.status === 'complete')).toBe(false);
+    expect(h.encode).toHaveBeenCalledTimes(2);
+
+    h.insertGate = false;
+    h.insertWaiters.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('complete'));
+    expect(liveCount('doc')).toBe(2);
+    expect(h.saves).toHaveLength(1);
+    expect(h.maxActiveAdds).toBe(1);
+    unsubscribe();
+  });
   test('does not roll back returned identifiers in a successor vector lifecycle', async () => {
     h.docs = [{ id: 'doc' }];
     h.chunks = chunks('doc', 1);
