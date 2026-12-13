@@ -56,8 +56,11 @@ boot discovery, and their deliberate limitations are documented in
 claims the single-instance lock (a second launch focuses the existing
 window), creates the one window with `contextIsolation`/`sandbox` on and
 `nodeIntegration`/`webviewTag` off, denies all renderer-initiated
-`window.open`, and restricts `will-navigate` to `app://` targets plus the
-dev-server origin. `will-quit` holds the quit until the backend host's
+`window.open`, and restricts main-frame `will-navigate` to non-training
+`app://` targets plus the dev-server origin. The `app://training/` pack
+namespace is refused using the decoded route segments shared with the protocol
+handler, including percent-encoded spellings; course-frame navigation stays
+inside its iframe. `will-quit` holds the quit until the backend host's
 `stop()` completes. IPC surfaces: `desktop:get-token`,
 `desktop:get-backend`, `desktop:store-backup`, `desktop:updates:*` (status /
 opt-in / check-now / apply / allowlisted external open), and
