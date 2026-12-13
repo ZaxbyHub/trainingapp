@@ -10,12 +10,14 @@ import type { DocumentEntry } from '../types/document';
 import { extractDocument, SUPPORTED_EXTENSIONS } from '../lib/processing/extractor-factory';
 import { TextChunker } from '../lib/processing/text-chunker';
 import { loadDocuments, saveDocuments, upsertDocument, deleteDocument as deleteDocumentFromStore, onDocumentsRemoteChange } from '../lib/storage/document-store';
+import { withDocumentOperation } from '../lib/storage/document-operation-lock';
 import { classifyDuplicateUpload, type DuplicateGuardEntry } from '../lib/documents/duplicate-guard';
 import { REINDEX_FLAG_KEY } from '../lib/storage/persisted-keys';
 import { getEmbeddingService } from '../lib/embeddings/embedding-service';
 import { ensureEmbeddingServiceReady } from '../hooks/useServiceInitialization';
 import { getVectorIndex } from '../lib/search/vector-index';
 import { getKeywordIndex } from '../lib/search/keyword-index';
+import { getUserDocReembedState, retryUserDocReembed, subscribeUserDocReembed, type UserDocReembedState } from '../lib/search/user-doc-reembed';
 import { isElectron, useDesktopSession } from '../lib/desktop-session';
 import { PacksPanel } from '../components/PacksPanel';
 import { usePackClient } from '../lib/packs/pack-client';
@@ -121,6 +123,7 @@ async function purgeDocFromIndexes(docId: string): Promise<PurgeResult> {
  * leave orphan chunks under a row the user believes is gone.
  */
 async function purgeSupersededDocument(docId: string): Promise<PurgeResult> {
+  return withDocumentOperation(docId, async () => {
   const purge = await purgeDocFromIndexes(docId);
   if (!purge.ok) {
     return purge;
@@ -138,6 +141,7 @@ async function purgeSupersededDocument(docId: string): Promise<PurgeResult> {
     };
   }
   return { ...purge, removedRow: true };
+  });
 }
 
 /**
@@ -325,7 +329,9 @@ export function DocumentsPage() {
   // window are skipped so they cannot re-add documents after the clear lands.
   const clearInFlightRef = useRef(false);
   const [documents, setDocuments] = useState<DocumentEntry[]>([]);
+  const [repairState, setRepairState] = useState<UserDocReembedState>(() => getUserDocReembedState());
   const [isLoading, setIsLoading] = useState(true);
+  useEffect(() => subscribeUserDocReembed(setRepairState), []);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // PRR-017: docId of a fail-closed delete whose retained row should receive
   // focus. Carried as STATE (not a ref off deletingId) because act/React
@@ -1067,10 +1073,26 @@ export function DocumentsPage() {
       // Best-effort by contract: a purge failure is logged, never masks the
       // original error.
       try {
-        const purge = await purgeDocFromIndexes(docId);
-        if (!purge.ok) {
-          console.warn(`[DocumentsPage] terminal purge for ${docId} incomplete: ${purge.reason ?? 'unknown'}`);
-        }
+        await withDocumentOperation(docId, async () => {
+          try {
+            const purge = await purgeDocFromIndexes(docId);
+            if (!purge.ok) {
+              console.warn(`[DocumentsPage] terminal purge for ${docId} incomplete: ${purge.reason ?? 'unknown'}`);
+            }
+          } catch (purgeError) {
+            console.error('[DocumentsPage] terminal purge failed:', purgeError);
+          }
+          // The error row must become durable before repair may inspect this
+          // document again. Do not revive a superseded document.
+          const errorRow = supersededIdsRef.current.has(docId)
+            ? undefined
+            : latestDocumentsRef.current.find((doc) => doc.id === docId);
+          if (errorRow) {
+            await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
+              (persistError: unknown) => console.error('Failed to persist document row:', persistError)
+            );
+          }
+        });
       } catch (purgeError) {
         console.error('[DocumentsPage] terminal purge failed:', purgeError);
       }
@@ -1080,17 +1102,6 @@ export function DocumentsPage() {
       // it (its tombstone says the row must not come back) - otherwise a
       // retry's purge could delete the row and this late write could put it
       // back, leaving the old and the replacement rows in the store.
-      const errorRow = supersededIdsRef.current.has(docId)
-        ? undefined
-        : latestDocumentsRef.current.find((doc) => doc.id === docId);
-      if (errorRow) {
-        // Awaited (not fire-and-forget): the run's promise must cover this
-        // write, so a replacement that supersedes this row can wait for the
-        // complete terminal cleanup before it deletes the row.
-        await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
-          (persistError: unknown) => console.error('Failed to persist document row:', persistError)
-        );
-      }
       // U3b: surface indexing/quota/init failures as a toast. Cancellation is
       // user-initiated, so it stays silent here (the doc already shows the
       // terminal 'Indexing cancelled' state). The error-state map and the
@@ -1594,7 +1605,11 @@ export function DocumentsPage() {
       // fail closed — if a removal fails (or an index cannot be made ready)
       // the row stays visible so the user can retry, and no orphan chunks
       // are stranded under a deleted row.
-      const purge = await purgeDocFromIndexes(docId);
+      const purge = await withDocumentOperation(docId, async () => {
+        const result = await purgeDocFromIndexes(docId);
+        if (result.ok) await deleteDocumentFromStore(docId);
+        return result;
+      });
       if (!purge.ok) {
         const docName =
           latestDocumentsRef.current.find((doc) => doc.id === docId)?.fileName ??
@@ -1610,9 +1625,6 @@ export function DocumentsPage() {
         setFocusAfterDeleteId(docId);
         return;
       }
-
-      // Remove from IndexedDB (announces the change to other tabs).
-      await deleteDocumentFromStore(docId);
 
       // #402: tombstone the id before the row leaves state, so a save that
       // fires between here and the removal commits cannot re-create it
@@ -1783,6 +1795,21 @@ export function DocumentsPage() {
             action={<IconButton icon="x" size="sm" aria-label="Dismiss notice" onClick={dismissReindexNotice} />}
           >
             The search index was upgraded. Re-add your documents to rebuild the index and restore full retrieval quality.
+          </Banner>
+        )}
+
+        {repairState.status === 'running' && repairState.work && (
+          <Banner tone="info" className="app-docs__fixed">
+            Restoring search for {repairState.work.docId}: {repairState.work.done}/{repairState.work.total} chunks ({repairState.progress}%).
+          </Banner>
+        )}
+        {repairState.status === 'failed' && repairState.error && (
+          <Banner
+            tone="danger"
+            className="app-docs__fixed"
+            action={<Button size="sm" onClick={() => void retryUserDocReembed()}>Retry</Button>}
+          >
+            User document search repair failed: {repairState.error}
           </Banner>
         )}
 

@@ -4,7 +4,9 @@ import { getEmbeddingService } from '../lib/embeddings/embedding-service';
 import { noteEmbeddingInitFailure } from '../lib/rag/retrieval-health';
 import { getVectorIndex } from '../lib/search/vector-index';
 import { getKeywordIndex } from '../lib/search/keyword-index';
+import { disposeUserDocReembedBoot, registerUserDocReembedBoot } from '../lib/search/user-doc-reembed';
 import { getRerankerService } from '../lib/search/reranker';
+import { disposePackIndexHealth } from '../lib/packs/pack-index-health';
 import { type ModelReadinessGate, type ReadinessResult } from '../lib/llm/model-readiness';
 import { WebLLMService } from '../lib/llm/web-llm-service';
 import {
@@ -177,6 +179,7 @@ export const useServiceInitialization: UseServiceInitialization = ({
 
       await keywordIndex.initialize();
       if (!isMountedRef.current) return;
+      registerUserDocReembedBoot({ ensureEmbeddingReady: ensureEmbeddingServiceReady });
 
       // Fire-and-forget reranker init (Issue #37 R1a). The reranker is optional
       // at runtime: the orchestrator's `isReady()` gate gracefully falls back
@@ -363,6 +366,13 @@ export const useServiceInitialization: UseServiceInitialization = ({
           }
         } catch {
           // Service may not be initialized, ignore
+        }
+
+        try {
+          disposePackIndexHealth();
+          disposeUserDocReembedBoot();
+        } catch {
+          // The repair service may not have been registered.
         }
 
         try {

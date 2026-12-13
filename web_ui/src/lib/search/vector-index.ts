@@ -59,6 +59,7 @@ function disposeEdgeVec(instance: EdgeVec): void {
  *                        statement that the vectors are gone.
  */
 export type VectorLoadOutcome = 'unknown' | 'loaded' | 'fresh-empty' | 'version-discarded' | 'failed';
+type MappingAuthorityListener = (authoritative: boolean) => void;
 
 /** Mapping-row metadata shape shared by the merge helpers below. */
 interface VectorMappingMeta {
@@ -92,7 +93,12 @@ interface VectorMappingMeta {
 // lands at cosine 0.9854-0.9928 across the versions, while each version is
 // internally bit-deterministic - so a version-3 corpus lives in a different
 // embedding space and is discarded and re-indexed exactly like version 2 was.
-export const VECTOR_INDEX_VERSION = 4;
+export const VECTOR_INDEX_VERSION = 5;
+// 4 -> 5: the native metric kernel changes from cosine to l2 (see
+// createEdgeVec). Persisted version-4 snapshots were graphed with the broken
+// cosine kernel — vectors inserted at scale carry the unreachable-link state
+// — so they are discarded and re-indexed exactly like the version-3
+// embedding-space change was.
 /** localStorage flag set when a version mismatch invalidates the stored corpus,
  *  so the UI can show a one-time "re-add your documents" notice. */
 
@@ -145,6 +151,11 @@ export class VectorIndex {
    * IndexedDB error authorise DELETING a healthy document.
    */
   private loadOutcome: VectorLoadOutcome = 'unknown';
+  private readonly mappingAuthorityListeners = new Set<MappingAuthorityListener>();
+  private mappingAuthorityGeneration = 0;
+  private booting = false;
+  private bootGeneration = 0;
+  private bootSnapshotLoadFailed: unknown = null;
   /**
    * #402: what the LAST mapping read established, independently of the
    * snapshot. 'authoritative' = the mapping row was read and its data applied;
@@ -185,6 +196,84 @@ export class VectorIndex {
    * export. Disclosed memory cost: about 3KB per unsaved 768-dim vector.
    */
   private vectorsById: Map<number, Float32Array> = new Map();
+  /** Monotonic ID allocation cursor, including native tombstones, used to recover a post-mutation insert throw. */
+  private nextInternalId = 0;
+  /**
+   * True when the live instance is the real edgevec WASM: it allocates
+   * MONOTONIC ids starting at 1 (executed probe: first insert returns 1,
+   * softDelete(0) throws 'invalid vector id', no id reuse after deletes),
+   * while the repository's test mock allocates 0-based ids from liveCount().
+   * Every cursor derivation must know which allocator it mirrors (PC-88).
+   */
+  private allocatesFromOne = false;
+  /**
+   * Lifecycle generation: bumped on every dispose() and every initialize().
+   * Async operations capture it before an await and revalidate after — an
+   * operation begun in one lifecycle must never publish into or mutate a
+   * later one (impl-review round-15 R7: dispose-then-reinitialize during
+   * the empty-graph rebuild resets the disposed flag, so a flag-only check
+   * admits the old operation into the new lifecycle).
+   */
+  private lifecycleGeneration = 0;
+
+  /** Identifies the active index lifecycle for coordinating async callers. */
+  getLifecycleGeneration(): number {
+    return this.lifecycleGeneration;
+  }
+  /**
+   * True when the native stores L2 distances instead of cosine similarities
+   * (the createEdgeVec metric switch, executed-probe driven). The search
+   * boundary converts distances back to cosine similarity for unit vectors
+   * (similarity = 1 - d^2/2), so every downstream score consumer keeps its
+   * cosine semantics (learn-links thresholds, rag-orchestrator floors,
+   * learn-kernel's descending sort are all similarity-based).
+   */
+  private usesL2Kernel = false;
+
+  /**
+   * Harden a real edgevec instance for this class's contract:
+   * 1. edgevec 0.6's search degrades to unreachable results once
+   *    tombstoneRatio() reaches the compaction threshold (default 0.3):
+   *    newly inserted vectors stay live and mapped but native search can
+   *    never return them (executed probes: exact-vector searches return []
+   *    at ratio >= 0.3 on the shipped WASM, and compact() — the API's own
+   *    reclaim path — panics with a WASM 'unreachable' RuntimeError, and
+   *    save/load PRESERVES the poisoned state). Tombstones are unavoidable
+   *    here (rollback/replacement), so the ratio gate is disabled entirely;
+   *    searches stay exact and memory is reclaimed by the save-merge
+   *    rebuild instead. Tolerant of test mocks, which lack the method.
+   * 2. Marks the monotonic 1-based allocator so cursor math mirrors the
+   *    native's actual allocation.
+   */
+  private hardenNative(index: EdgeVec | null | undefined): EdgeVec {
+    // Test mocks legitimately return null from EdgeVec.load when no
+    // instance is queued - tolerate non-objects untouched.
+    if (
+      index === null ||
+      index === undefined ||
+      typeof (index as { setCompactionThreshold?: unknown }).setCompactionThreshold !== 'function'
+    ) {
+      return index as EdgeVec;
+    }
+    (index as unknown as { setCompactionThreshold(ratio: number): void }).setCompactionThreshold(1.0);
+    this.allocatesFromOne = true;
+    this.usesL2Kernel = true;
+    return index;
+  }
+
+  /**
+   * Reconstruct EdgeVec's next monotonic ID from its full native population,
+   * not only the live mapping (which omits tombstoned IDs). Mapping IDs remain
+   * a guard for sparse or partially mapped native snapshots. On the real WASM
+   * allocator (monotonic, 1-based, no reuse) the next id is population+1, not
+   * population: a fresh empty native hands out id 1 (PC-88).
+   */
+  private nativeIdHighWater(index: EdgeVec): number {
+    const deleted = typeof index.deletedCount === 'function' ? index.deletedCount() : 0;
+    const mappedHighWater = Math.max(0, ...Array.from(this.idMapping.keys(), (id) => id + 1));
+    const population = index.liveCount() + deleted + (this.allocatesFromOne ? 1 : 0);
+    return Math.max(mappedHighWater, this.nextInternalId, population);
+  }
   /** Remote-refresh serialization state (PRR-004): see KeywordIndex's twin. */
   private refreshRunning = false;
   private refreshQueued = false;
@@ -216,6 +305,10 @@ export class VectorIndex {
    * @throws Error if EdgeVec initialization fails
    */
   async initialize(): Promise<void> {
+    if (this.disposed) {
+      this.disposed = false;
+      this.lifecycleGeneration += 1;
+    }
     if (this.ready) {
       return;
     }
@@ -223,6 +316,7 @@ export class VectorIndex {
     if (this.initPromise !== null) {
       return this.initPromise;
     }
+    if (this.loadOutcome === 'failed') this.transitionMappingOutcome('unknown');
 
     this.initPromise = this.doInitialize();
     return this.initPromise;
@@ -242,7 +336,18 @@ export class VectorIndex {
     await initWasm();
 
     const config = new EdgeVecConfig(this.config.dimension);
-    config.metric = this.config.metric;
+    // edgevec 0.6.0's COSINE and DOT kernels are broken at scale: executed
+    // probes on the shipped WASM show self-search recall collapsing to 0
+    // beyond ~4 live vectors under cosine (scores degenerate to 0, links
+    // unreachable), while the L2 path returns 24/24 at the same sizes and
+    // tolerates tombstones at every ratio. All vectors entering this index
+    // are L2-normalized (embedding.worker passes normalize:true), and for
+    // L2-normalized inputs the L2 ordering is IDENTICAL to the cosine
+    // ordering (d_l2^2 = 2 - 2*cos), so storing L2 distances and converting
+    // them back at the search boundary preserves the exact cosine semantics
+    // every consumer relies on. VECTOR_INDEX_VERSION bumps to discard
+    // broken-kernel snapshots.
+    config.metric = 'l2';
     config.ef_construction = this.config.efConstruction;
     config.m = this.config.M;
     // ef_search controls HNSW search quality (higher = better recall, slower).
@@ -252,53 +357,77 @@ export class VectorIndex {
     // chunks the reranker is meant to consider. edgevec 0.6's search(query,k)
     // takes no per-call ef, so this is set once at construction.
     config.ef_search = 128;
-    const index = new EdgeVec(config);
+    const index = this.hardenNative(new EdgeVec(config));
     config.free();
     return index;
   }
 
   private async doInitialize(): Promise<void> {
+    let completed = false;
+    this.booting = true;
     try {
-      this.index = await this.createEdgeVec();
+      const created = await this.createEdgeVec();
+      if (this.disposed) {
+        disposeEdgeVec(created);
+        return;
+      }
+      this.index = created;
+      this.nextInternalId = 0;
+      this.bootGeneration = this.remoteGeneration;
+      this.bootSnapshotLoadFailed = null;
+      if (this.channelUnsub === null) {
+        this.channelUnsub = changeChannel.onRemoteChange(() => {
+          if (this.disposed) return;
+          this.remoteGeneration += 1;
+          this.markMappingStale();
+          if (this.booting || this.pendingOps.size > 0) return;
+          this.scheduleRefresh();
+        });
+      }
 
-      // Try to load persisted index from IndexedDB using native EdgeVec.load
       const loaded = await this.load();
+      if (this.disposed) return;
+      // A generation change makes this result unknown, not a failed boot. A
+      // genuine persisted-snapshot error is different: leave initialization
+      // retryable and do not publish readiness for it.
+      if (this.bootSnapshotLoadFailed !== null) {
+        throw new Error('Vector index boot snapshot load failed', { cause: this.bootSnapshotLoadFailed });
+      }
       if (loaded) {
         console.info(`[VectorIndex] Loaded ${this.size()} vectors from IndexedDB`);
       }
 
-      this.ready = true;
-      // PRR-004: refresh the live state on other tabs' saves — only when
-      // this tab has no unsaved local ops (a refresh replaces the mapping
-      // their metadata lives in; the next save merges them anyway).
-      this.channelUnsub = changeChannel.onRemoteChange(() => {
-        if (this.disposed) return;
-        // #402: a remote change means this tab's mapping is STALE - a document
-        // another tab has just added is not in it yet, and until the refresh
-        // completes an absent mapping would authorise replacing THAT healthy
-        // document. The authority is revoked here (not only when the refresh
-        // is skipped); the refresh that follows restores it.
-        //
-        // The generation is bumped FIRST: a refresh or a merge that is
-        // already in flight must not restore the authority from its
-        // pre-notification baseline.
-        this.remoteGeneration += 1;
-        this.markMappingStale();
-        if (this.pendingOps.size > 0) {
-          // The refresh is skipped (unsaved local work); the merge-save that
-          // follows restores the authority.
-          return;
-        }
+      this.booting = false;
+      if (
+        this.remoteGeneration !== this.bootGeneration &&
+        this.pendingOps.size === 0 &&
+        !this.disposed
+      ) {
         this.scheduleRefresh();
-      });
+      }
+      if (this.disposed) return;
+      this.ready = true;
+      completed = true;
     } catch (error) {
-      this.index = null;
-      this.ready = false;
-      this.initPromise = null;
+      if (!this.disposed) {
+        if (this.index !== null) disposeEdgeVec(this.index);
+        this.index = null;
+        this.ready = false;
+        this.transitionMappingOutcome('failed');
+      }
       throw new Error(
         `Failed to initialize VectorIndex: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error }
       );
+    } finally {
+      this.booting = false;
+      if (!completed) {
+        this.channelUnsub?.();
+        this.channelUnsub = null;
+        this.bootGeneration = 0;
+        this.bootSnapshotLoadFailed = null;
+        this.initPromise = null;
+      }
     }
   }
 
@@ -307,6 +436,150 @@ export class VectorIndex {
    */
   isReady(): boolean {
     return this.ready && this.index !== null && !this.disposed;
+  }
+
+  /**
+   * Insert a batch of vectors into an EdgeVec instance, ONE AT A TIME, and
+   * return the ids they landed, in the order of the inputs.
+   *
+   * The native BATCH insert cannot be used. edgevec 0.6.0's
+   * `insertBatchWithProgress` lands N-1 of N vectors and DROPS THE FIRST
+   * input (executed against the shipped WASM at the production dimension
+   * and configuration: a batch of 3 lands 2, and a search for each input
+   * shows the ids belong to the SECOND and THIRD inputs), so the ids it
+   * reports do not correspond to the inputs they are about to be mapped
+   * to: a document's last chunk would lose its vector, and every chunk's
+   * metadata would be attached to the NEXT chunk's vector.
+   *
+   * Rolling the shortfall back does not work either. A soft-delete of what
+   * the native landed leaves the native's SEARCH GRAPH broken: the
+   * vectors are live and mapped, and the index returns NOTHING for them
+   * (executed: three sequential inserts after a batch-and-soft-delete
+   * produce three live vectors and three EMPTY searches, while the same
+   * three sequential inserts on their own are all searchable).
+   *
+   * The native's single `insert` is therefore the only correct path: it
+   * lands every vector, gives it its own id, and leaves the graph
+   * searchable. It costs one WASM call per vector, which the embedding
+   * dominates.
+   *
+   * BOTH callers use this: the live index's `addBatch` and the save
+   * merge's baseline insert, which PERSISTS the index.
+   *
+   * The live instance's id CURSOR is maintained here: it is the id the
+   * native will hand out next, and a failed insert can consume one more
+   * (the native may advance its cursor and then throw), so the cursor
+   * must step over it - a cursor that lagged behind the native's would
+   * make a later failed insert roll back the wrong id.
+   */
+  private insertBatchOneByOne(target: EdgeVec, vectors: Float32Array[]): number[] {
+    const isLive = target === this.index;
+    const ids: number[] = [];
+    let pendingId = -1;
+    try {
+      for (const vector of vectors) {
+        // The id the native is about to hand out, for the live instance:
+        // its cursor and the class's are in step. On the real WASM the
+        // allocator is monotonic from 1, so a never-inserted native's first
+        // fault must roll back id 1, not 0 (PC-88: the 0-based assumption
+        // attempted softDelete(0) — which the native rejects — and left the
+        // leaked id 1 live and unmapped).
+        pendingId = isLive ? Math.max(this.nextInternalId, this.allocatesFromOne ? 1 : 0) : -1;
+        const id = target.insert(vector);
+        if (isLive) this.nextInternalId = Math.max(this.nextInternalId, id + 1);
+        ids.push(id);
+      }
+    } catch (error) {
+      // Roll back what this call landed before the throw propagates: a
+      // vector without a mapping row cannot be searched, but it would
+      // still occupy the index and dilute the k-window.
+      for (const id of ids) {
+        try {
+          target.softDelete(id);
+        } catch (rollbackError) {
+          console.warn(
+            `[VectorIndex] Failed to roll back the sequential insert's internal id ${id}.`,
+            rollbackError,
+          );
+        }
+      }
+      if (isLive && pendingId >= 0) {
+        // The failing insert may have allocated the id the cursor pointed
+        // at before the call (the repository's native mock models
+        // exactly that: it advances its cursor and records the id, then
+        // throws). Remove it and step the cursor past it, so no vector is
+        // left live and the cursor stays in step with the native's.
+        // Guard: if that id is ALREADY MAPPED it belongs to a live vector,
+        // not to the failed insert — a cursor that lagged the native must
+        // never soft-delete an unrelated live vector.
+        if (this.idMapping.has(pendingId)) {
+          console.warn(
+            `[VectorIndex] Skipping rollback of internal id ${pendingId}: it is already mapped to a live vector.`,
+          );
+        } else {
+          try {
+            target.softDelete(pendingId);
+          } catch (rollbackError) {
+            console.warn(
+              `[VectorIndex] Failed to roll back the failed insert's internal id ${pendingId}.`,
+              rollbackError,
+            );
+          }
+        }
+        this.nextInternalId = Math.max(this.nextInternalId, pendingId + 1);
+      }
+      throw error;
+    }
+    return ids;
+  }
+
+  /**
+   * PC-85 (executed probes T30-T32): inserting into a graph whose LIVE
+   * population is zero strands every new vector — the deleted entry point
+   * leaves the inserts reachable-by-nothing (both metrics). When the
+   * instance is fully emptied (live 0 + tombstones), swap in a fresh
+   * instance: the mapping is empty by construction (every removal path
+   * deletes its mapping rows), so the id cursor resets with it.
+   *
+   * Publication safety (impl-review round-14 R7): the replacement awaits
+   * WASM construction, so between capturing the current instance and
+   * publishing there is an async window. After the await the capture is
+   * revalidated — a concurrent operation's swap or a dispose() invalidates
+   * this replacement: a concurrently-installed fresh graph already
+   * satisfies this method's purpose (its insert proceeds into THAT graph),
+   * and a disposal must not be overwritten, so the newly built instance is
+   * freed and the caller's operation aborts cleanly. Callers must treat a
+   * thrown 'disposed' error as a voided operation.
+   */
+  private async ensureInsertableGraph(): Promise<void> {
+    if (!this.allocatesFromOne || this.index === null) return;
+    if (
+      typeof this.index.deletedCount !== 'function' ||
+      this.index.liveCount() !== 0 ||
+      this.index.deletedCount() === 0 ||
+      this.idMapping.size !== 0
+    ) {
+      return;
+    }
+    const capturedGeneration = this.lifecycleGeneration;
+    const captured = this.index;
+    const fresh = this.hardenNative(await this.createEdgeVec());
+    if (this.lifecycleGeneration !== capturedGeneration) {
+      // The lifecycle this operation began in is gone (disposed, or
+      // disposed AND reinitialized - the disposed flag alone resets on
+      // reinitialize). Never publish into or mutate a later lifecycle.
+      fresh.free();
+      throw new Error('VectorIndex lifecycle changed during batch initialization');
+    }
+    if (this.index !== captured) {
+      // Another operation in the SAME lifecycle already swapped in a fresh
+      // graph during the await — that graph serves this insert; discard ours.
+      fresh.free();
+      return;
+    }
+    this.index = fresh;
+    captured.free();
+    this.nextInternalId = this.allocatesFromOne ? 1 : 0;
   }
 
   /**
@@ -340,9 +613,23 @@ export class VectorIndex {
         throw new Error('Index is full, cannot insert more vectors');
       }
 
+      // PC-85: the single-vector path runs the same zero-live recovery as
+      // addBatch (impl-review round-14 R8) - a fully emptied graph would
+      // strand this vector exactly the same way.
+      await this.ensureInsertableGraph();
+
+      // R9 capacity re-validation after the helper's await (same reasoning
+      // as addBatch).
+      if (this.index!.liveCount() + 1 > this.config.maxElements) {
+        throw new Error(
+          `Index is full: ${this.index!.liveCount()} live + 1 new > ${this.config.maxElements} maxElements`
+        );
+      }
+
       // Insert vector to EdgeVec index - returns internal ID
       // EdgeVec.insert expects Float32Array, pass directly without conversion
       const internalId = this.index!.insert(vector as Float32Array);
+      this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
 
       // Store mapping from internal ID to document metadata + chunk text (F1/F7)
       this.idMapping.set(internalId, {
@@ -370,15 +657,29 @@ export class VectorIndex {
    *
    * @param entries - Array of embedding entries to add
    */
-  async addBatch(entries: EmbeddingEntry[]): Promise<void> {
+  async addBatch(entries: EmbeddingEntry[]): Promise<string[]> {
     if (!this.isReady()) {
       throw new Error('VectorIndex not initialized. Call initialize() first.');
     }
 
     if (!Array.isArray(entries) || entries.length === 0) {
-      return;
+      return [];
     }
 
+    const insertedIds: string[] = [];
+    const landedInternalIds: number[] = [];
+    const affectedDocIds = new Set(entries.map((entry) => entry.docId).filter((docId): docId is string => typeof docId === 'string'));
+    const pendingOpsBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOps.get(docId)]));
+    const pendingOpsSeqBefore = new Map([...affectedDocIds].map((docId) => [docId, this.pendingOpsSeq.get(docId)]));
+    // R7/R10 (impl-review round 16): the entry generation and the set of
+    // pending-operation docs THIS batch actually writes. The catch below
+    // may only restore what the batch itself changed, and only while the
+    // lifecycle it began in is still current - a generation-rejected batch
+    // (disposed/reinitialized mid-await) must make NO writes to the later
+    // lifecycle, and a capacity-rejected concurrent batch must not erase a
+    // same-document winner's pending state.
+    const entryGeneration = this.lifecycleGeneration;
+    const pendingOpsTouched = new Set<string>();
     const total = entries.length;
 
     try {
@@ -391,11 +692,31 @@ export class VectorIndex {
           console.warn(`[VectorIndex] Skipping entry ${i} with invalid vector dimension`);
           continue;
         }
+        // The native PANICS on a vector holding a NaN or an infinity
+        // ("RuntimeError: unreachable"), and the panic poisons the WASM
+        // instance: every later call on it fails, so the index is dead
+        // until the app reloads. A non-finite component is skipped here
+        // instead - and the caller sees a SHORT insert, which its own
+        // completeness assertion rejects.
+        let finite = true;
+        for (let k = 0; k < entry.vector.length; k++) {
+          if (!Number.isFinite(entry.vector[k])) {
+            finite = false;
+            break;
+          }
+        }
+        if (!finite) {
+          console.warn(`[VectorIndex] Skipping entry ${i} with a non-finite vector component`);
+          continue;
+        }
         vectors.push(entry.vector as Float32Array);
         entryIndices.push(i);
       }
 
-      // Check if index can accept the full batch (FIX #4)
+      // Preflight capacity, then let the NATIVE batch insert decide: its ids
+      // are allocated from the index's own cursor, which on a fresh index is
+      // liveCount() - the repository's KEY invariant, pinned by
+      // web_ui/src/lib/search/vector-index.test.ts.
       const currentCount = this.index!.liveCount();
       if (currentCount + vectors.length > this.config.maxElements) {
         throw new Error(
@@ -403,42 +724,138 @@ export class VectorIndex {
         );
       }
 
-      // Use EdgeVec's native batch insert with progress callback (synchronous)
-      const result = this.index!.insertBatchWithProgress(vectors, (done: number, _total: number) => {
-        // Log progress every 1000 items
-        if (done > 0 && done % 1000 === 0) {
-          console.info(`[VectorIndex] Indexed ${done}/${vectors.length} vectors`);
-        }
-      });
+      // PC-85 (executed probes T30-T32): inserting into a graph whose LIVE
+      // population is zero strands every new vector — the deleted entry
+      // point leaves the inserts reachable-by-nothing (both metrics).
+      await this.ensureInsertableGraph();
 
-      // Map inserted vectors to their IDs using returned BigUint64Array
-      for (let j = 0; j < result.inserted; j++) {
-        const internalId = Number(result.ids[j]);
-        const entryIndex = entryIndices[j];
-        const entry = entries[entryIndex];
+      // Capacity re-validation (impl-review round-15 R9): the helper await
+      // yields the microtask queue even when no rebuild runs, so two
+      // concurrent batches can both pass the preflight above; re-read the
+      // live population and re-apply the bound immediately before the
+      // synchronous insert.
+      if (this.index!.liveCount() + vectors.length > this.config.maxElements) {
+        throw new Error(
+          `Index is full: ${this.index!.liveCount()} live + ${vectors.length} new > ${this.config.maxElements} maxElements`
+        );
+      }
+
+      // The native call is ONE wasm call: it either returns the ids it landed
+      // or it throws. When it throws, the ids it may have landed are
+      // recovered from the live-count DELTA, because the native index
+      // allocates contiguously from the cursor this class mirrors.
+      const liveBeforeInsert = this.index!.liveCount();
+      const cursorBeforeInsert = this.nextInternalId;
+      let landedIds: number[];
+      try {
+        landedIds = this.insertBatchOneByOne(this.index!, vectors);
+      } catch (insertError) {
+        const landed = this.index!.liveCount() - liveBeforeInsert;
+        if (landed > 0) {
+          for (let i = 0; i < landed; i += 1) {
+            const internalId = cursorBeforeInsert + i;
+            try {
+              this.index!.softDelete(internalId);
+            } catch (rollbackError) {
+              console.warn(`[VectorIndex] Failed to roll back partially inserted internal id ${internalId}.`, rollbackError);
+            }
+            this.idMapping.delete(internalId);
+            this.vectorsById.delete(internalId);
+            landedInternalIds.push(internalId);
+          }
+          this.nextInternalId = Math.max(this.nextInternalId, cursorBeforeInsert + landed);
+        }
+        throw insertError;
+      }
+
+      for (const internalId of landedIds) landedInternalIds.push(internalId);
+
+      for (let j = 0; j < landedInternalIds.length; j += 1) {
+        const internalId = landedInternalIds[j];
+        const entry = entries[entryIndices[j]];
         this.idMapping.set(internalId, {
           docId: entry.docId!,
           chunkIndex: entry.chunkIndex,
-          text: entry.text,      // F1: real chunk text so search() returns it
-          source: entry.source,  // F7: filename for citations
-          page: entry.page,      // F7: page number for citations
+          text: entry.text,
+          source: entry.source,
+          page: entry.page,
           ...(entry.packId !== undefined ? { packId: entry.packId } : {}),
           ...(entry.packVersion !== undefined ? { packVersion: entry.packVersion } : {}),
         });
-        // #270: retain the raw float vector until the next successful save;
-        // the snapshot-rebuild merge re-inserts unsaved vectors into the
-        // freshly loaded baseline instance.
         this.vectorsById.set(internalId, vectors[j]);
         this.pendingOps.set(entry.docId!, 'put');
+        pendingOpsTouched.add(entry.docId!);
         this.bumpOpSeq(entry.docId!);
+        insertedIds.push(String(internalId));
+        this.nextInternalId = Math.max(this.nextInternalId, internalId + 1);
       }
-      console.info(`[VectorIndex] Batch indexed ${result.inserted} vectors`);
-      result.free();
+      console.info(`[VectorIndex] Batch indexed ${insertedIds.length} vectors`);
+      return insertedIds;
     } catch (error) {
+      // The exact rollback: remove EXACTLY the ids THIS call landed - never a
+      // concurrent ingest's - and restore the pending-operation state, then
+      // rethrow.
+      for (const internalId of landedInternalIds) {
+        try {
+          this.index!.softDelete(internalId);
+        } catch (rollbackError) {
+          console.warn(`[VectorIndex] Failed to roll back partially inserted internal id ${internalId}.`, rollbackError);
+        }
+        this.idMapping.delete(internalId);
+        this.vectorsById.delete(internalId);
+      }
+      if (this.lifecycleGeneration !== entryGeneration) {
+        // The lifecycle this batch began in is gone: restore NOTHING. A
+        // stale snapshot write here would corrupt the later lifecycle's
+        // pending state (round-16 R7).
+      } else {
+        for (const docId of affectedDocIds) {
+          // R10: restore only documents THIS batch actually wrote pending
+          // state for - a capacity-rejected concurrent batch must not erase
+          // a same-document winner's pending put (a later save would omit
+          // the winner's vectors).
+          if (!pendingOpsTouched.has(docId)) continue;
+          const previousOp = pendingOpsBefore.get(docId);
+          if (previousOp === undefined) this.pendingOps.delete(docId);
+          else this.pendingOps.set(docId, previousOp);
+          const previousSeq = pendingOpsSeqBefore.get(docId);
+          if (previousSeq === undefined) this.pendingOpsSeq.delete(docId);
+          else this.pendingOpsSeq.set(docId, previousSeq);
+        }
+      }
       throw new Error(
         `Batch add failed: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error }
       );
+    }
+  }
+
+  /**
+   * Remove exactly the vector entries returned by addBatch, without marking
+   * whole documents for removal or disturbing concurrent insertions.
+   */
+  async removeEntriesByIds(ids: string[], docId?: string): Promise<void> {
+    if (!this.isReady()) {
+      throw new Error('VectorIndex not initialized. Call initialize() first.');
+    }
+    for (const id of ids) {
+      const internalId = Number(id);
+      if (!Number.isSafeInteger(internalId)) continue;
+      const metadata = this.idMapping.get(internalId);
+      if (!metadata || (docId !== undefined && metadata.docId !== docId)) continue;
+      try {
+        this.index!.softDelete(internalId);
+      } catch (error) {
+        console.warn(`[VectorIndex] softDelete of internal id ${internalId} failed during exact rollback.`, error);
+      }
+      this.idMapping.delete(internalId);
+      this.vectorsById.delete(internalId);
+      if (!Array.from(this.idMapping.values()).some((entry) => entry.docId === metadata.docId)) {
+        this.pendingOps.set(metadata.docId, 'remove');
+      } else {
+        this.pendingOps.set(metadata.docId, 'put');
+      }
+      this.bumpOpSeq(metadata.docId);
     }
   }
 
@@ -481,7 +898,16 @@ export class VectorIndex {
         mapped.push({
           docId: metadata.docId,
           chunkIndex: metadata.chunkIndex,
-          score: result.score,
+          // The native stores SQUARED L2 distances (createEdgeVec metric
+          // switch; executed round-34 probe: the raw score equals the
+          // independently computed squared L2 to float precision). For
+          // L2-normalized vectors the cosine similarity is exactly
+          // 1 - d^2/2, so converting the RAW score directly keeps every
+          // downstream consumer's cosine semantics (learn-links thresholds,
+          // rag-orchestrator floors, learn-kernel's descending sort are
+          // similarity-based). A non-self pair discriminator in the
+          // committed native spec pins the units.
+          score: this.usesL2Kernel ? 1 - result.score / 2 : result.score,
           text: metadata.text,     // F1: real chunk text
           source: metadata.source, // F7: filename
           page: metadata.page,     // F7: page number
@@ -559,7 +985,20 @@ export class VectorIndex {
   /**
    * Persist the index to IndexedDB using EdgeVec's native save.
    */
-  async save(): Promise<void> {
+  save(): Promise<void> {
+    return this.saveImpl((work) => withStoreLock(`${DB_NAME}-save`, work));
+  }
+
+  /**
+   * Freeze the native index and its numeric IDs against save and load.
+   * Acquire the document operation first. The supplied save runs under the
+   * lock this operation holds, so it must be used inside the callback.
+   */
+  withStableMapping<T>(operation: (save: () => Promise<void>) => Promise<T>): Promise<T> {
+    return withStoreLock(`${DB_NAME}-save`, () => operation(() => this.saveImpl((work) => work())));
+  }
+
+  private async saveImpl(runMerge: (work: () => Promise<void>) => Promise<void>): Promise<void> {
     if (!this.isReady()) {
       throw new Error('VectorIndex not initialized. Call initialize() first.');
     }
@@ -573,7 +1012,7 @@ export class VectorIndex {
     try {
       // #402: the generation this merge starts from (see load()).
       const generation = this.remoteGeneration;
-      await withStoreLock(`${DB_NAME}-save`, async () => {
+      await runMerge(async () => {
         // #270 snapshot-rebuild merge. EdgeVec exposes no vector export, so a
         // merge loads the FRESH persisted baseline as a second instance and
         // re-inserts this tab's unsaved raw vectors into it. Steps:
@@ -608,7 +1047,7 @@ export class VectorIndex {
         if (persistedVersion === VECTOR_INDEX_VERSION) {
           let snapshotLoaded = false;
           try {
-            temp = await EdgeVec.load(INDEX_NAME);
+            temp = this.hardenNative(await EdgeVec.load(INDEX_NAME));
             snapshotLoaded = true;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -730,23 +1169,41 @@ export class VectorIndex {
         }
 
         if (toInsert.length > 0) {
-          let result: ReturnType<EdgeVec['insertBatchWithProgress']>;
+          // PC-85 (same executed probes as the live path): a fully-emptied
+          // baseline (live 0 + tombstones) strands new inserts too — swap in
+          // a fresh instance; newMapping is empty in that state by
+          // construction.
+          if (
+            typeof (temp as { setCompactionThreshold?: unknown }).setCompactionThreshold === 'function' &&
+            temp.liveCount() === 0 &&
+            typeof temp.deletedCount === 'function' &&
+            temp.deletedCount() > 0 &&
+            newMapping.size === 0
+          ) {
+            disposeEdgeVec(temp);
+            temp = this.hardenNative(await this.createEdgeVec());
+          }
+          let mergedIds: number[];
           try {
-            result = temp.insertBatchWithProgress(
+            // The SAME one-at-a-time insert the live path uses: the native
+            // batch insert under-delivers, and this path PERSISTS the
+            // index, so an under-delivery here would lose the vectors it
+            // was meant to save (and map the survivors to the wrong
+            // entries). The baseline is a temporary instance that is
+            // disposed when the merge throws, so no id-cursor bookkeeping
+            // is needed here.
+            mergedIds = this.insertBatchOneByOne(
+              temp,
               toInsert.map((e) => e.vector),
-              () => {
-                /* progress not surfaced through the merge path */
-              }
             );
           } catch (insertError) {
             // PRR-012: a mid-merge throw must not leak the baseline copy.
             disposeEdgeVec(temp);
             throw insertError;
           }
-          for (let j = 0; j < result.inserted; j++) {
-            newMapping.set(Number(result.ids[j]), toInsert[j].meta);
+          for (let j = 0; j < mergedIds.length; j++) {
+            newMapping.set(mergedIds[j], toInsert[j].meta);
           }
-          result.free();
         }
 
         // F11 order preserved: mapping+version FIRST, then the snapshot. If
@@ -857,6 +1314,7 @@ export class VectorIndex {
           }
         }
         this.index = temp;
+        this.nextInternalId = this.nativeIdHighWater(temp);
         // #402: both writes succeeded, so the merged mapping (which carries
         // the other tab's rows) is complete - the authority a skipped
         // refresh revoked is restored here. It is restored only AFTER the
@@ -867,8 +1325,9 @@ export class VectorIndex {
         // the merged mapping cannot resolve.
         // A remote change that arrived during this merge leaves the mapping
         // stale, so the authority is NOT restored from the older baseline.
-        this.loadOutcome =
-          baselineMappingAuthoritative && this.remoteGeneration === generation ? 'loaded' : 'failed';
+        this.transitionMappingOutcome(
+          baselineMappingAuthoritative && this.remoteGeneration === generation ? 'loaded' : 'failed'
+        );
 
         // Clear only the snapshotted ops/vectors; mutations made during the
         // async merge survive for the next save. U1: the clear is now
@@ -1037,6 +1496,10 @@ export class VectorIndex {
       const request = indexedDB.open(DB_NAME, 1);
 
       request.onerror = () => {
+        if (this.disposed) {
+          resolve(false);
+          return;
+        }
         // PRR-004: never wipe live state (unsaved local ops' metadata lives
         // only here) on a read failure during a refresh.
         if (this.pendingOps.size > 0) {
@@ -1268,7 +1731,11 @@ export class VectorIndex {
       });
   }
 
-  async load(): Promise<boolean> {
+  load(): Promise<boolean> {
+    return withStoreLock(`${DB_NAME}-save`, () => this.loadWithLockHeld());
+  }
+
+  private async loadWithLockHeld(): Promise<boolean> {
     if (this.index === null) {
       throw new Error('VectorIndex not initialized');
     }
@@ -1287,6 +1754,7 @@ export class VectorIndex {
     let persistedVersion: number | null;
     try {
       persistedVersion = await this.readPersistedVersion();
+      if (this.disposed) return false;
     } catch (error) {
       // A transient read failure must never fabricate a version decision:
       // log and treat the load as "no saved index" (the same outcome the
@@ -1295,7 +1763,7 @@ export class VectorIndex {
       // hold vectors, so this is 'failed' (unknown), not 'fresh-empty' — a
       // consumer that reads "no vectors for this doc" must not act on it.
       console.error('[VectorIndex] Failed to read the persisted version; not loading:', error);
-      this.loadOutcome = 'failed';
+      this.transitionMappingOutcome('failed');
       return false;
     }
     if (persistedVersion !== null && persistedVersion !== VECTOR_INDEX_VERSION) {
@@ -1319,6 +1787,7 @@ export class VectorIndex {
       //    read leaves it incomplete, and promoting an incomplete mapping
       //    would make a healthy document look vector-less).
       const liveVectors = this.index !== null && this.index.liveCount() > 0;
+      if (this.disposed) return false;
       if (liveVectors) {
         // #402: the STORED corpus is incompatible (it will be discarded on the
         // next load), so the re-index notice still applies - the base
@@ -1328,11 +1797,11 @@ export class VectorIndex {
         // failed mapping read leaves the previous snapshot live with an
         // incomplete mapping. The prior authority state is preserved - an
         // unknown mapping is never promoted because vectors exist.
-        this.loadOutcome = this.isMappingAuthoritative() ? 'loaded' : 'failed';
+        this.transitionMappingOutcome(this.isMappingAuthoritative() ? 'loaded' : 'failed');
         return false;
       }
       if (this.pendingOps.size > 0) {
-        this.loadOutcome = this.isMappingAuthoritative() ? 'loaded' : 'failed';
+        this.transitionMappingOutcome(this.isMappingAuthoritative() ? 'loaded' : 'failed');
         this.flagReindexRequired();
         return false;
       }
@@ -1341,15 +1810,27 @@ export class VectorIndex {
       // the authoritative answer: those vectors really are gone - UNLESS a
       // remote change arrived while the version was being read, in which case
       // this result predates that change and must not restore the authority.
-      this.loadOutcome = this.remoteGeneration === generation ? 'version-discarded' : 'failed';
+      this.transitionMappingOutcome(this.remoteGeneration === generation ? 'version-discarded' : 'failed');
       this.flagReindexRequired();
       return false;
     }
-    let loadedIndex = null;
+    let loadedIndex: EdgeVec | null = null;
+    let ownsLoadedIndex = false;
+    const disposeTemporaryIndex = (): void => {
+      if (loadedIndex && ownsLoadedIndex) {
+        ownsLoadedIndex = false;
+        disposeEdgeVec(loadedIndex);
+      }
+    };
 
     try {
       // Use EdgeVec's native static load method (FIX #1)
-      loadedIndex = await EdgeVec.load(INDEX_NAME);
+      loadedIndex = this.hardenNative(await EdgeVec.load(INDEX_NAME));
+      ownsLoadedIndex = Boolean(loadedIndex);
+      if (this.disposed) {
+        disposeTemporaryIndex();
+        return false;
+      }
 
       if (!loadedIndex) {
         console.info('[VectorIndex] No saved index found in IndexedDB');
@@ -1359,35 +1840,44 @@ export class VectorIndex {
         // never promoted to "authoritative, nothing there" (that would let a
         // healthy document look vector-less). At the FIRST load there is no
         // live corpus at all, so the empty mapping is the truthful answer.
-        if (this.loadOutcome === 'unknown') {
-          this.loadOutcome = 'fresh-empty';
-        } else if (!this.isMappingAuthoritative()) {
-          this.loadOutcome = 'failed';
+        if (this.loadOutcome === 'unknown' && this.remoteGeneration === generation) {
+          this.transitionMappingOutcome('fresh-empty');
+        } else if (!this.isMappingAuthoritative() || this.remoteGeneration !== generation) {
+          this.transitionMappingOutcome('failed');
         }
         return false;
       }
 
       // Load mapping FIRST — if this fails, we dispose loadedIndex and keep old index intact
       const mappingApplied = await this.loadMapping();
+      if (this.disposed) {
+        disposeTemporaryIndex();
+        return false;
+      }
       if (!mappingApplied) {
         // PRR-004: unsaved local ops arrived during the refresh read — abort
         // the swap so their metadata is not wiped; the next save merges.
-        disposeEdgeVec(loadedIndex);
+        disposeTemporaryIndex();
+        if (this.disposed) return false;
         // #402: the mapping was not applied, so the mapping's emptiness is
         // UNKNOWN, not a statement that the vectors were wiped.
-        this.loadOutcome = 'failed';
+        this.transitionMappingOutcome('failed');
         return false;
       }
 
+      // A disposal can happen while the mapping read is awaited. The loaded
+      // WASM instance belongs to this load until it is safely installed.
+      if (this.disposed) {
+        disposeTemporaryIndex();
+        return false;
+      }
       // Only assign index after mapping loads successfully
       if (this.index) {
-        if (typeof this.index[Symbol.dispose] === 'function') {
-          this.index[Symbol.dispose]();
-        } else if (typeof this.index.free === 'function') {
-          this.index.free();
-        }
+        disposeEdgeVec(this.index);
       }
       this.index = loadedIndex;
+      ownsLoadedIndex = false;
+      this.nextInternalId = this.nativeIdHighWater(loadedIndex);
       // #402: the snapshot loaded, but the MAPPING read decides whether the
       // mapping's emptiness is meaningful. 'authoritative' = the mapping row
       // was read and applied, so hasDocEntries() reflects the snapshot.
@@ -1396,20 +1886,29 @@ export class VectorIndex {
       // cannot be trusted -> 'failed' (unknown), never a wiped corpus.
       // A remote change that arrived during this read leaves the mapping
       // stale, so the authority is NOT restored from the older baseline.
-      this.loadOutcome =
+      this.transitionMappingOutcome(
         this.mappingOutcome === 'authoritative' && this.remoteGeneration === generation
           ? 'loaded'
-          : 'failed';
+          : 'failed'
+      );
+      if (this.disposed) return false;
 
       console.info(`[VectorIndex] Loaded ${this.size()} vectors from IndexedDB`);
       return true;
     } catch (error) {
+      if (this.disposed) {
+        disposeTemporaryIndex();
+        return false;
+      }
       // F17: a "not found" rejection is the expected fresh-boot case (no saved
       // index yet). The edgevec stub now rejects on miss (matching the real
       // backend), so log it at info level rather than error — a fresh boot with
       // no prior index must not produce an ERR_CORRUPTION console error. Any
       // other failure (genuine deserialization/corruption) still logs as error.
       const message = error instanceof Error ? error.message : String(error);
+      this.bootSnapshotLoadFailed = this.booting && !/not found/i.test(message)
+        ? error
+        : null;
       // m3: match case-insensitively so a future backend message variant
       // ("Not Found" / "NOT FOUND") still routes to the benign fresh-boot path.
       if (/not found/i.test(message)) {
@@ -1417,26 +1916,21 @@ export class VectorIndex {
         // #402: the stored snapshot genuinely does not exist - but on a
         // refresh the LIVE corpus is retained, so the prior outcome stands
         // (an incomplete live mapping is never promoted to authoritative).
-        if (this.loadOutcome === 'unknown') {
-          this.loadOutcome = 'fresh-empty';
-        } else if (!this.isMappingAuthoritative()) {
-          this.loadOutcome = 'failed';
+        if (this.loadOutcome === 'unknown' && this.remoteGeneration === generation) {
+          this.transitionMappingOutcome('fresh-empty');
+        } else if (!this.isMappingAuthoritative() || this.remoteGeneration !== generation) {
+          this.transitionMappingOutcome('failed');
         }
       } else {
         console.error('[VectorIndex] Load failed:', error);
         // #402: the snapshot could not be READ. The mapping is empty, but
         // that is UNKNOWN — a consumer reading "no vectors for this doc"
         // must not act on it.
-        this.loadOutcome = 'failed';
+        this.transitionMappingOutcome('failed');
       }
-      // Dispose loadedIndex to avoid WASM memory leak
-      if (loadedIndex) {
-        if (typeof loadedIndex[Symbol.dispose] === 'function') {
-          loadedIndex[Symbol.dispose]();
-        } else if (typeof loadedIndex.free === 'function') {
-          loadedIndex.free();
-        }
-      }
+      // A load may fail before installation; after publication, only this.index
+      // owns the instance and catch cleanup must not free it as a temporary.
+      disposeTemporaryIndex();
       // Return false on load failure - index remains empty but usable
       return false;
     }
@@ -1461,7 +1955,61 @@ export class VectorIndex {
    * mapping carries the other tab's rows) or by the next load.
    */
   markMappingStale(): void {
-    this.loadOutcome = 'failed';
+    this.transitionMappingOutcome('failed');
+  }
+
+  /**
+   * Central authority transition: all outcome writes and all authority
+   * notifications pass through this method.
+   */
+  private transitionMappingOutcome(outcome: VectorLoadOutcome, allowDisposed = false): void {
+    if (this.disposed && !allowDisposed) return;
+    const wasAuthoritative = this.isMappingAuthoritative();
+    this.loadOutcome = outcome;
+    const isAuthoritative = this.isMappingAuthoritative();
+    if (wasAuthoritative !== isAuthoritative) this.mappingAuthorityGeneration += 1;
+    if (this.disposed) return;
+    if (isAuthoritative && !wasAuthoritative) {
+      const transitionGeneration = this.mappingAuthorityGeneration;
+      for (const listener of this.mappingAuthorityListeners) {
+        if (
+          this.disposed ||
+          !this.isMappingAuthoritative() ||
+          this.mappingAuthorityGeneration !== transitionGeneration
+        ) {
+          return;
+        }
+        try {
+          listener(true);
+        } catch (error) {
+          console.warn('[VectorIndex] Mapping authority listener failed:', error);
+        }
+        // A callback may synchronously revoke authority and then restore it.
+        // In that case the nested transition delivered the new true event; do
+        // not continue this now-stale notification pass or emit duplicates.
+        if (
+          this.disposed ||
+          !this.isMappingAuthoritative() ||
+          this.mappingAuthorityGeneration !== transitionGeneration
+        ) {
+          return;
+        }
+      }
+    }
+  }
+
+  /** Subscribe to mapping authority transitions and replay the current state. */
+  onMappingAuthority(listener: MappingAuthorityListener): () => void {
+    if (this.disposed) return () => undefined;
+    this.mappingAuthorityListeners.add(listener);
+    try {
+      listener(this.isMappingAuthoritative());
+    } catch (error) {
+      // Keep the subscription active and return its disposer: a failed replay
+      // must neither escape to callers nor leave them without an unsubscribe.
+      console.warn('[VectorIndex] Mapping authority listener failed:', error);
+    }
+    return () => this.mappingAuthorityListeners.delete(listener);
   }
 
   /**
@@ -1512,6 +2060,34 @@ export class VectorIndex {
     return false;
   }
 
+  /** Count live mapping rows that belong to one document. */
+  docEntryCount(docId: string): number {
+    let count = 0;
+    for (const metadata of this.idMapping.values()) {
+      if (metadata.docId === docId) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * The live entries of one document, each with the chunk index it covers.
+   *
+   * The id is the internal id as the string `removeEntriesByIds` accepts.
+   * The CHUNK INDEX is what says which chunk an entry covers, so a caller
+   * can tell the entries it replaces (the chunks it re-embeds) from the
+   * entries it must leave alone (a concurrent writer's entry for a chunk
+   * this document does not have).
+   */
+  docEntries(docId: string): Array<{ id: string; chunkIndex: number }> {
+    const entries: Array<{ id: string; chunkIndex: number }> = [];
+    for (const [internalId, metadata] of this.idMapping) {
+      if (metadata.docId === docId) {
+        entries.push({ id: String(internalId), chunkIndex: metadata.chunkIndex });
+      }
+    }
+    return entries;
+  }
+
   /**
    * Get the number of vectors in the index.
    */
@@ -1524,6 +2100,7 @@ export class VectorIndex {
    */
   dispose(): void {
     this.disposed = true;
+    this.lifecycleGeneration += 1;
     this.channelUnsub?.();
     this.channelUnsub = null;
 
@@ -1538,12 +2115,14 @@ export class VectorIndex {
     }
 
     this.idMapping.clear();
+    this.nextInternalId = 0;
     this.ready = false;
     this.initPromise = null;
     // #402: the mapping is empty because the index was disposed, which says
     // nothing about the stored corpus.
-    this.loadOutcome = 'unknown';
+    this.transitionMappingOutcome('unknown', true);
     this.mappingOutcome = 'unknown';
+    this.mappingAuthorityListeners.clear();
 
     VectorIndex.instance = null;
   }

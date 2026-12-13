@@ -326,12 +326,13 @@ const MIN_RRF_SCORE = 0.005;
  * this cosine threshold removes low-quality matches before RRF fusion so the
  * context does not fill with irrelevant chunks on out-of-corpus questions.
  *
- * edgevec 0.6 with metric:'cosine' + L2-normalized embeddings returns a
- * similarity score where higher = more similar (verified via the BQRescored
- * docstring and the project's own "sorted by score descending" JSDoc). Empirical
- * range for arctic-embed-m-v1.5 normalized embeddings: in-corpus pairs typically
- * >0.5; unrelated pairs <0.35. 0.4 is a conservative floor that preserves
- * borderline hits while dropping clear non-matches.
+ * VectorIndex.search exposes cosine similarity scores (higher = more
+ * similar): the native index stores SQUARED L2 distances on the working L2
+ * kernel and VectorIndex converts them back (1 - d^2/2) for L2-normalized
+ * embeddings. Empirical range for arctic-embed-m-v1.5 normalized embeddings:
+ * in-corpus pairs typically >0.5; unrelated pairs <0.35. 0.4 is a
+ * conservative floor that preserves borderline hits while dropping clear
+ * non-matches.
  */
 const DEGRADED_VECTOR_COSINE_FLOOR = 0.4;
 
