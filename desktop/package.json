@@ -26,7 +26,7 @@
     "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.65.1",
     "@types/node": "^26.6.12",
-    "concurrently": "^10.0.7",
+    "concurrently": "^10.1.0",
     "electron": "^45.5.0",
     "electron-builder": "27.0.0-alpha.17",
     "typescript": "^5.7.2",
