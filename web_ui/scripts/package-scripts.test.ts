@@ -5,7 +5,8 @@
  * Reads web_ui/package.json and asserts the serve/start offline scripts
  * exist with the documented bodies, build:offline routes through the
  * flag-forwarding wrapper (the entry-point half of the AC1 binding), and
- * `build` itself is unchanged (test:e2e and test:visual chain on it).
+ * `build` invokes the project TypeScript compiler directly (test:e2e and
+ * test:visual chain on it).
  *
  * @vitest-environment node
  */
@@ -49,7 +50,18 @@ describe('offline serve/start npm wiring (issue #272 AC2)', () => {
     expect(PKG.scripts['build:offline']).toBe('node scripts/build-offline.mjs');
   });
 
-  test('the plain build script is unchanged (tsc -b && vite build)', () => {
-    expect(PKG.scripts['build']).toBe('tsc -b && vite build');
+  test('build uses the project TypeScript compiler before Vite', () => {
+    expect(PKG.scripts['build']).toBe('node ./node_modules/typescript/bin/tsc -b && vite build');
+    expect(PKG.scripts['build:desktop']).toBe(
+      'node ./node_modules/typescript/bin/tsc -b && vite build --mode desktop',
+    );
+  });
+
+  test('app and test typechecks use the project TypeScript compiler', () => {
+    expect(PKG.scripts['typecheck']).toBe('node ./node_modules/typescript/bin/tsc --noEmit');
+    expect(PKG.scripts['typecheck:test']).toBe(
+      'node ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.test.json',
+    );
+    expect(PKG.scripts['typecheck:all']).toBe('npm run typecheck && npm run typecheck:test');
   });
 });

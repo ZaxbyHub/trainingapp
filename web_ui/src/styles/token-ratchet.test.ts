@@ -38,7 +38,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-compiler-api';
 import { describe, expect, it } from 'vitest';
 import { COLOR_LITERAL_RE, findNamedColors } from './color-literals';
 import { RETIRED_TOKEN_RE } from './retired-tokens';

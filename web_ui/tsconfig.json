@@ -17,10 +17,9 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true,
-    "baseUrl": ".",
     "paths": {
-      "@/*": ["src/*"],
-      "@wllama/wllama": ["node_modules/@wllama/wllama/esm/index.d.ts"]
+      "@/*": ["./src/*"],
+      "@wllama/wllama": ["./node_modules/@wllama/wllama/esm/index.d.ts"]
     },
     "types": ["vite/client", "@webgpu/types"]
   },
