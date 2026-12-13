@@ -103,8 +103,8 @@ export const WLLAMA_WASM_FILE = `${WLLAMA_WASM_BASE}wasm/wllama.wasm`;
 
 /**
  * wllama "compat" runtime (@wllama/wllama-compat). wllama falls back to this when
- * the browser lacks JSPI/Memory64 — which is common on the target hardware. By
- * default it is fetched from jsdelivr (breaks offline!), so we package it locally
+ * the browser requires a compatibility build. By default it is fetched from
+ * jsdelivr (breaks offline!), so we package it locally
  * and pass these paths to `setCompat({ worker, wasm })`.
  */
 export const WLLAMA_COMPAT_BASE = `${WLLAMA_WASM_BASE}compat/`;

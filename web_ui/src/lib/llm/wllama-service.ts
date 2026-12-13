@@ -264,9 +264,9 @@ export class WllamaService implements LLMService {
           cacheManager: new CacheManager([new InMemoryStorageBackend()]) }
       );
 
-      // Point the offline-compat fallback (used when the browser lacks
-      // JSPI/Memory64) at locally packaged assets — otherwise wllama fetches
-      // them from jsdelivr and breaks the offline guarantee.
+      // Point the offline-compat fallback at locally packaged assets.
+      // wllama 4 uses compat when relaxed SIMD is unavailable, or when
+      // JSPI is unavailable outside Firefox.
       this.wllama.setCompat({ worker: WLLAMA_COMPAT_WORKER_URL, wasm: WLLAMA_COMPAT_WASM_URL });
 
       // LFM2-1.2B-RAG (issue #156): the model is loaded with its EMBEDDED

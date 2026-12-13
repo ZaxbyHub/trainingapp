@@ -9,16 +9,10 @@
  * (an async adapter probe would need an async cached resolution redesigned
  * into `initialize()`; not taken, plan A2).
  *
- * wllama 3.5.1 semantics (node_modules/@wllama/wllama/esm/index.js):
- *   - `isSupportWebGPU = () => !!navigator.gpu` (presence only, no adapter
- *     request — index.js:1194-1196);
- *   - `isSupportJSPI = () => !!WebAssembly.Suspending` (index.js:1191-1193);
- *   - `isFirefox = () => !!navigator.userAgent.match(/Firefox\/([0-9\.]+)(?:\s|$)/)`
- *     (index.js:1217-1219);
- *   - getWorkerResources (index.js:3358-3367): on Firefox WITHOUT JSPI and
- *     without compat mode, wllama logs 'WebGPU is disabled on Firefox due to
- *     missing JSPI support' — i.e. navigator.gpu presence alone does not make
- *     WebGPU usable there.
+ * wllama 4.0.0 checks navigator.gpu and WebAssembly.Suspending. Firefox
+ * without JSPI runs the main build on CPU, or the compat build on older
+ * versions without relaxed SIMD. A navigator.gpu interface alone therefore
+ * does not establish WebGPU eligibility on Firefox without JSPI.
  *
  * So wllama is WebGPU-eligible exactly when navigator.gpu is present AND the
  * browser is not Firefox-without-JSPI. Everything else — no WebGPU API at all
@@ -30,17 +24,17 @@ export type WllamaAccelerationState = 'cpu' | 'webgpu-eligible';
 
 const FIREFOX_UA = /Firefox\/([0-9.]+)(?:\s|$)/;
 
-/** @wllama/wllama 3.5.1 isFirefox (esm/index.js:1217-1219). */
+/** Match @wllama/wllama 4.0.0's Firefox user-agent detection. */
 export function isFirefoxUserAgent(userAgent: string): boolean {
   return FIREFOX_UA.test(userAgent);
 }
 
-/** @wllama/wllama 3.5.1 isSupportJSPI (esm/index.js:1191-1193). */
+/** Match @wllama/wllama 4.0.0's JSPI detection. */
 function supportsJSPI(): boolean {
   return typeof WebAssembly !== 'undefined' && !!(WebAssembly as { Suspending?: unknown }).Suspending;
 }
 
-/** @wllama/wllama 3.5.1 isSupportWebGPU (esm/index.js:1194-1196): presence. */
+/** Match @wllama/wllama 4.0.0's WebGPU interface detection. */
 function hasWebGPUInterface(): boolean {
   return typeof navigator !== 'undefined' && !!(navigator as { gpu?: unknown }).gpu;
 }

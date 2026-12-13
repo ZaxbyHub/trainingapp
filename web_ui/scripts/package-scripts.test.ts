@@ -18,7 +18,20 @@ import { dirname, join } from 'node:path';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf-8')) as {
   scripts: Record<string, string>;
+  dependencies: Record<string, string>;
 };
+const LOCK = JSON.parse(readFileSync(join(HERE, '..', 'package-lock.json'), 'utf-8')) as {
+  packages: Record<string, { version: string }>;
+};
+
+test('wllama and its compat runtime resolve to the same pinned version', () => {
+  const core = PKG.dependencies['@wllama/wllama'];
+  const compat = PKG.dependencies['@wllama/wllama-compat'];
+  expect(core).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(compat).toBe(core);
+  expect(LOCK.packages['node_modules/@wllama/wllama'].version).toBe(core);
+  expect(LOCK.packages['node_modules/@wllama/wllama-compat'].version).toBe(core);
+});
 
 describe('offline serve/start npm wiring (issue #272 AC2)', () => {
   test('serve:offline runs the standalone serve-offline.mjs script', () => {

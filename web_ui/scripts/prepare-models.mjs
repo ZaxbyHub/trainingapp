@@ -197,7 +197,7 @@ function prepareRerankerModel() {
 // 1c. wllama WASM runtime, staged at public/models/wllama/wasm/wllama.wasm
 //     (the path passed to wllama as AssetsPathConfig.default). PLUS the offline
 //     "compat" build (@wllama/wllama-compat) used when the browser lacks
-//     JSPI/Memory64 — without it locally, wllama fetches compat from jsdelivr.
+//     relaxed SIMD or JSPI — without it locally, wllama fetches compat from jsdelivr.
 //     Needed for the browser 'wllama' engine; warnings (not failures) if absent.
 // ---------------------------------------------------------------------------
 function prepareWllamaRuntime() {
@@ -222,7 +222,7 @@ function prepareWllamaRuntime() {
   const compatDest = join(PUBLIC_MODELS, 'wllama', 'compat');
   if (!compatDir) {
     warn(
-      '@wllama/wllama-compat not found. On browsers without JSPI/Memory64, wllama ' +
+      '@wllama/wllama-compat not found. On browsers requiring compat, wllama ' +
         'would fetch its runtime from jsdelivr (breaks offline). Run `npm install`.'
     );
     return;

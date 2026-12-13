@@ -87,7 +87,7 @@ describe('wllama-acceleration (#265 AC4)', () => {
     expect(getWllamaAccelerationState()).toBe('webgpu-eligible');
   });
 
-  it('matches wllama 3.5.1\'s own Firefox detection', () => {
+  it('matches wllama 4.0.0\'s own Firefox detection', () => {
     expect(isFirefoxUserAgent(FIREFOX_UA)).toBe(true);
     expect(isFirefoxUserAgent(CHROME_UA)).toBe(false);
   });
