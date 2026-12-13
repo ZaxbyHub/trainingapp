@@ -1,5 +1,6 @@
 /**
- * Vector index CONTENT version against the embedding runtime (issue #400).
+ * Vector index CONTENT version against the embedding runtime and native
+ * metric kernel (issue #400 and the follow-up L2 migration).
  *
  * PR #399 moved web_ui's embedding runtime from `@huggingface/transformers`
  * 3.8.1 to 4.3.2, which also moves the bundled `onnxruntime-web` WASM build.
@@ -7,15 +8,17 @@
  * runtimes do NOT produce the same vector for the same text: across the
  * versions no vector is bit-identical and the same text lands at cosine
  * 0.9854-0.9928, while each version is internally bit-deterministic. The
- * embedding space therefore moved.
+ * embedding space therefore moved. The subsequent EdgeVec metric change from
+ * cosine to L2 also invalidated persisted version-4 graphs, whose links were
+ * created by the broken cosine kernel.
  *
  * The repo's policy (web_ui/src/lib/embeddings/embedding.worker.ts) is that an
  * embedding-space change bumps VECTOR_INDEX_VERSION so a corpus persisted by
  * the previous runtime is discarded and re-indexed. This spec pins both halves
  * of that contract:
  *
- *  - the content version is 4, and
- *  - a corpus persisted with version 3 is discarded - the native EdgeVec blob
+ *  - the content version is 5, and
+ *  - corpora persisted with versions 3 and 4 are discarded - the native EdgeVec blob
  *    is never read - and the re-index flag is set so the UI can tell the user
  *    to re-add their documents.
  *
@@ -123,17 +126,16 @@ describe('vector index content version (issue #400)', () => {
     vi.clearAllMocks();
   });
 
-  it('is version 4: the corpus written by the pre-upgrade embedding runtime is incompatible', () => {
-    // Version 3 was the snowflake-arctic-embed-m-v1.5 swap (issue #37 R9). The
-    // transformers 3 -> 4 runtime move shifts the embedding space too (the
-    // executed probe in eval/embedding-parity-result.md), so a version-3 corpus
-    // must not be treated as compatible.
-    expect(VECTOR_INDEX_VERSION).toBe(4);
+  it('is version 5: the prior cosine-kernel graph is incompatible', () => {
+    // Version 4 already accounts for the embedding runtime migration. The L2
+    // kernel migration discards version-4 graphs built with the broken cosine
+    // kernel, even though the embedding vectors themselves are unchanged.
+    expect(VECTOR_INDEX_VERSION).toBe(5);
   });
 
-  it('discards a version-3 corpus without reading the native blob, and flags a re-index', async () => {
-    (globalThis as { indexedDB?: unknown }).indexedDB = makeVersionedIdb({ key: 'version', version: 3 }, {
-      idMapping: { key: 'idMapping', data: [{ id: 1, docId: 'v3-doc', chunkIndex: 0 }] },
+  it.each([3, 4])('discards a version-%i corpus without reading the native blob, and flags a re-index', async (version) => {
+    (globalThis as { indexedDB?: unknown }).indexedDB = makeVersionedIdb({ key: 'version', version }, {
+      idMapping: { key: 'idMapping', data: [{ id: 1, docId: `v${version}-doc`, chunkIndex: 0 }] },
     });
 
     const instance = VectorIndex.getInstance();
@@ -144,7 +146,7 @@ describe('vector index content version (issue #400)', () => {
 
     const loaded = await instance.load();
 
-    expect(loaded, 'a version-3 corpus is not loaded').toBe(false);
+    expect(loaded, `a version-${version} corpus is not loaded`).toBe(false);
     expect(loadMock, 'the native EdgeVec blob is never read for an incompatible corpus').not.toHaveBeenCalled();
     expect(
       (globalThis as { localStorage?: Storage }).localStorage?.getItem(REINDEX_FLAG_KEY),
