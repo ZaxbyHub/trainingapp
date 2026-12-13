@@ -290,6 +290,14 @@ async function seedPopulated(page: Page): Promise<void> {
           r.onerror = () => rej(r.error);
         });
       const docs = await openDocuments(`${prefix}-doc-qa-documents`);
+      // Ready documents carry an EXPLICIT zero chunk count. The visual lane
+      // builds with no staged weights, so the boot repair cannot re-embed;
+      // the fail-closed guard treats a ready document WITH chunks and no
+      // keyword index as an unreadable index and shows the failure banner.
+      // Zero is the permitted silent-completion state (the desktop path
+      // really does produce zero-chunk rows), so the seeded corpus boots
+      // clean. Disclosed consequence: the row meta "N chunks" (DocumentList)
+      // is absent from the documents-populated baselines.
       const doc = (id: string, fileName: string, status: string, extra: object = {}) => ({
         id,
         fileName,
@@ -297,12 +305,12 @@ async function seedPopulated(page: Page): Promise<void> {
         fileType: 'application/pdf',
         status,
         progress: 100,
-        chunkCount: 12,
+        chunkCount: 0,
         uploadedAt: now - 86_400_000,
         ...extra,
       });
       await put(docs, 'documents', doc('d1', 'Employee-Handbook.pdf', 'ready'));
-      await put(docs, 'documents', doc('d2', 'Safety-Procedures.docx', 'ready', { chunkCount: 40 }));
+      await put(docs, 'documents', doc('d2', 'Safety-Procedures.docx', 'ready', { chunkCount: 0 }));
       await put(
         docs,
         'documents',
