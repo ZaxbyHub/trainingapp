@@ -1072,6 +1072,18 @@ export function DocumentsPage() {
       // written so a failed/cancelled document never answers queries.
       // Best-effort by contract: a purge failure is logged, never masks the
       // original error.
+      let errorRowPersisted = false;
+      const persistTerminalErrorRow = async () => {
+        const errorRow = supersededIdsRef.current.has(docId)
+          ? undefined
+          : latestDocumentsRef.current.find((doc) => doc.id === docId);
+        if (errorRow) {
+          errorRowPersisted = true;
+          await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
+            (persistError: unknown) => console.error('Failed to persist document row:', persistError)
+          );
+        }
+      };
       try {
         await withDocumentOperation(docId, async () => {
           try {
@@ -1082,20 +1094,17 @@ export function DocumentsPage() {
           } catch (purgeError) {
             console.error('[DocumentsPage] terminal purge failed:', purgeError);
           }
-          // The error row must become durable before repair may inspect this
-          // document again. Do not revive a superseded document.
-          const errorRow = supersededIdsRef.current.has(docId)
-            ? undefined
-            : latestDocumentsRef.current.find((doc) => doc.id === docId);
-          if (errorRow) {
-            await upsertDocument({ ...errorRow, status: 'error', errorMessage: recordedMessage }).catch(
-              (persistError: unknown) => console.error('Failed to persist document row:', persistError)
-            );
-          }
+          // On the acquired-lock path, persist before releasing it so a
+          // subsequent repair cannot observe the stale ready row.
+          await persistTerminalErrorRow();
         });
       } catch (purgeError) {
         console.error('[DocumentsPage] terminal purge failed:', purgeError);
       }
+      // Lock rejection (or an earlier callback failure) must not suppress the
+      // durable terminal state. The flag prevents a second upsert on the path
+      // where the callback already attempted it.
+      if (!errorRowPersisted) await persistTerminalErrorRow();
       // PC-13: persist the terminal error row through the production path.
       //
       // #402: the row is NOT re-persisted when a replacement has superseded
