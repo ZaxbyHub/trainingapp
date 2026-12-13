@@ -87,12 +87,21 @@ async function runPass(runGeneration: number): Promise<void> {
     return [{ docId, chunks, chunkIndexes }];
   });
   if (candidates.length === 0) {
-    if (
-      storedIds.size > 0 &&
-      storedDocs.some((doc) => doc.status === 'ready' && (doc.chunkCount ?? 0) > 0) &&
-      userChunks.length === 0
-    ) {
-      throw new Error('Keyword index reported no chunks although stored documents exist; the index may be unreadable. Retry or reopen the app.');
+    if (storedIds.size > 0 && userChunks.length === 0) {
+      // Fail-closed positive evidence before publishing `complete` on zero
+      // candidates: chunkCount is OPTIONAL on the persisted row, so an
+      // absent count is UNKNOWN evidence, not evidence of an empty
+      // document - only an explicit zero count may complete with no
+      // keyword chunks. Any non-zero count with no keyword chunks means
+      // the index lost data it is known to hold.
+      const readyDocs = storedDocs.filter((doc) => doc.status === 'ready');
+      const unknownChunkCount = readyDocs.some((doc) => doc.chunkCount === undefined);
+      const nonZeroChunkCount = readyDocs.some((doc) => (doc.chunkCount ?? 0) > 0);
+      if (unknownChunkCount || nonZeroChunkCount) {
+        throw new Error(unknownChunkCount && !nonZeroChunkCount
+          ? 'Stored documents report no reliable chunk count and the keyword index reported no chunks; the repair cannot prove the corpus is empty. Retry or reopen the app.'
+          : 'Keyword index reported no chunks although stored documents exist; the index may be unreadable. Retry or reopen the app.');
+      }
     }
     publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
     return;
@@ -154,7 +163,6 @@ async function runPass(runGeneration: number): Promise<void> {
       }));
       let insertedIds: string[] = [];
       let staleEntries: EmbeddingEntry[] = [];
-      let insertionFailed = false;
       try {
         if (!vector.isMappingAuthoritative()) {
           throw new Error('Mapping authority changed during vector repair.');
@@ -182,12 +190,7 @@ async function runPass(runGeneration: number): Promise<void> {
             throw new Error('Mapping authority changed during vector repair.');
           }
         }
-        try {
-          insertedIds = await vector.addBatch(entries);
-        } catch (error) {
-          insertionFailed = true;
-          throw error;
-        }
+        insertedIds = await vector.addBatch(entries);
         if (!vector.isMappingAuthoritative()) {
           throw new Error('Mapping authority changed during vector repair.');
         }
@@ -238,7 +241,17 @@ async function runPass(runGeneration: number): Promise<void> {
         }
         await save();
       } catch (error) {
-        if (insertionFailed && ownsVector() && staleEntries.length > 0) {
+        // Restore the captured stale coverage for EVERY failed post-removal
+        // replacement - an addBatch throw, a completeness throw, a rejected
+        // save, or an authority loss - not only the insertion throw (the
+        // adjudicated Shape 2: on addBatch/completeness/save failure the
+        // doc's old vectors are gone from the live index, so they are
+        // re-added best-effort in the catch before rethrowing). staleEntries
+        // is non-empty only once the removal was attempted, so the capture
+        // itself is the gate; a restore failure is logged and never masks
+        // the original error, and the repair's own insertions are still
+        // rolled back below.
+        if (ownsVector() && staleEntries.length > 0) {
           try {
             await vector.addBatch(staleEntries);
           } catch (restoreError) {

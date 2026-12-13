@@ -21,6 +21,12 @@ const h = vi.hoisted(() => ({
   // so authority restoration is driven only through the queued-event path.
   suppressAuthorityReplay: false,
   failNextAdd: false,
+  // R1 delta (reviewer round): the two OTHER post-removal failure legs
+  // that must restore stale coverage - a lost insertion (completeness
+  // throw) and a rejected save. Both are one-shot, like
+  // concurrentAfterSnapshot: the restore's own addBatch must not re-fire.
+  loseOneInsertedOnce: false,
+  failSaveOnce: false,
   // The chunk index a concurrent writer's entry covers: one the keyword
   // index does NOT hold, because that is the vector the repair could
   // never re-create.
@@ -84,6 +90,8 @@ const h = vi.hoisted(() => ({
     this.authorityEventOnSecondLoad = false;
     this.suppressAuthorityReplay = false;
     this.failNextAdd = false;
+    this.loseOneInsertedOnce = false;
+    this.failSaveOnce = false;
     this.foreignChunkIndex = 99;
     this.reuseRemovedIds = false;
     this.lastRemovedIds = [];
@@ -183,9 +191,23 @@ vi.mock('./vector-index', () => ({
         live.push({ ...entry, id: ids[index] });
         h.entries.set(entry.docId, live);
       });
+      if (h.loseOneInsertedOnce) {
+        // R1 delta: one inserted entry does not stay live - the
+        // completeness assertion catches it as a lost insertion. One-shot:
+        // the restore's own addBatch must not pop again.
+        h.loseOneInsertedOnce = false;
+        const docId = entries[0].docId;
+        const live = h.entries.get(docId) ?? [];
+        live.pop();
+        h.entries.set(docId, live);
+      }
       if (h.concurrentInsertion) {
         // A concurrent writer's entry for the SAME document, landing
-        // DURING the repair's own addBatch (after its removal).
+        // DURING the repair's own addBatch (after its removal). It lands
+        // ONCE: an entry that has been added does not reappear on a later
+        // call (same discipline as concurrentAfterSnapshot), so the
+        // restore's addBatch cannot double-fire the writer.
+        h.concurrentInsertion = false;
         const docId = entries[0].docId;
         const live = h.entries.get(docId) ?? [];
         live.push({ id: `concurrent-${docId}`, chunkIndex: h.foreignChunkIndex });
@@ -229,6 +251,12 @@ vi.mock('./vector-index', () => ({
       return operation(this.save);
     },
     save: vi.fn(async () => {
+      // R1 delta: a rejected save is one of the post-removal failures that
+      // must restore stale coverage. One-shot.
+      if (h.failSaveOnce) {
+        h.failSaveOnce = false;
+        throw new Error('save rejected');
+      }
       // The live set at each save: the moment a repair's replacement is
       // complete and durable.
       h.saves.push(
@@ -662,6 +690,19 @@ describe('#407 user-document repair', () => {
     expect(h.ensure).not.toHaveBeenCalled();
   });
 
+  test('T1e: an absent chunk count is UNKNOWN evidence and fails closed with no keyword chunks', async () => {
+    // R2 delta: chunkCount is OPTIONAL on the persisted row, so an absent
+    // count is not evidence of an empty document. Only an explicit zero
+    // (the test above) may complete with no keyword chunks; an absent count
+    // cannot prove the corpus is empty and must fail retryably.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = [];
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toMatch(/cannot prove the corpus is empty/i);
+    expect(h.ensure).not.toHaveBeenCalled();
+  });
+
   test('a document whose chunks are all covered is not a repair candidate, even with a concurrent writer\'s extra entry', async () => {
     // The detection is COVERAGE, not the entry COUNT. A concurrent
     // writer's extra entry must not make the document look like it needs
@@ -691,6 +732,40 @@ describe('#407 user-document repair', () => {
     await boot();
     await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
     expect(getUserDocReembedState().error).toContain('replacement insertion failed');
+    expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex)).toEqual(coverageBefore);
+    expect(h.entries.get('doc')?.[0]).toMatchObject({ chunkIndex: 0, text: 'old chunk', source: 'library.pdf', page: 1 });
+    expect(Array.from(h.entries.get('doc')?.[0].vector ?? [])).toEqual(new Array(768).fill(17));
+  });
+
+  test('R1: a lost insertion (completeness failure) restores the stale coverage', async () => {
+    // Shape 2 delta: the completeness throw is a post-removal failure too -
+    // the old vectors are already gone from the live index, so the restore
+    // must fire here as well, not only on the insertion throw.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'old-vector', chunkIndex: 0, vector: new Float32Array(768).fill(17), text: 'old chunk', source: 'library.pdf', page: 1 }]);
+    const coverageBefore = (h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex);
+    h.loseOneInsertedOnce = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toContain('Incomplete vector repair');
+    expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex)).toEqual(coverageBefore);
+    expect(h.entries.get('doc')?.[0]).toMatchObject({ chunkIndex: 0, text: 'old chunk', source: 'library.pdf', page: 1 });
+    expect(Array.from(h.entries.get('doc')?.[0].vector ?? [])).toEqual(new Array(768).fill(17));
+  });
+
+  test('R1: a rejected save restores the stale coverage and rolls the insertions back', async () => {
+    // Shape 2 delta: a save that throws is the third post-removal failure
+    // leg. The restore re-adds the old vectors; the repair's own
+    // insertions are then rolled back, leaving exactly the stale coverage.
+    h.docs = [{ id: 'doc' }];
+    h.chunks = chunks('doc', 2);
+    h.entries.set('doc', [{ id: 'old-vector', chunkIndex: 0, vector: new Float32Array(768).fill(17), text: 'old chunk', source: 'library.pdf', page: 1 }]);
+    const coverageBefore = (h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex);
+    h.failSaveOnce = true;
+    await boot();
+    await vi.waitFor(() => expect(getUserDocReembedState().status).toBe('failed'));
+    expect(getUserDocReembedState().error).toContain('save rejected');
     expect((h.entries.get('doc') ?? []).map((entry) => entry.chunkIndex)).toEqual(coverageBefore);
     expect(h.entries.get('doc')?.[0]).toMatchObject({ chunkIndex: 0, text: 'old chunk', source: 'library.pdf', page: 1 });
     expect(Array.from(h.entries.get('doc')?.[0].vector ?? [])).toEqual(new Array(768).fill(17));
