@@ -9,60 +9,66 @@ directories:
   # makes electron-builder's cleanup unlink fail with EBUSY. Fresh dir = no
   # stale handles; CI artifact glob matches this path.
   output: desktop-release
-files:
-  - dist/**/*
-  - package.json
-  # issue #155: the CUDA backend packages are excluded from the installer.
-  # Nothing can select them: the GPU decision resolves to 'vulkan' or 'cpu' only,
-  # and the auto probe passes exclude: ['cuda'] because these packages are not
-  # shipped. They measured ~510 MB unpacked, so carrying them is pure weight.
-  # The exclusion is declared here rather than in npm config so `npm ci` still
-  # installs everything the dev tree and the vulkan path need.
-  - '!**/node_modules/@node-llama-cpp/win-x64-cuda/**'
-  - '!**/node_modules/@node-llama-cpp/win-x64-cuda-ext/**'
-  # PR #159 review PRR-033: win-arm64 is excluded for the SAME reason as the CUDA
-  # packages - nothing can select it. `win.target.arch` below is x64-only, and
-  # node-llama-cpp declares win-arm64 with `cpu: [arm64, x64]`, so `npm ci`
-  # installs it on an x64 machine and electron-builder ships it (measured 22 MB).
-  # Leaving it in while removing 510 MB of CUDA applied the weight rule unevenly.
-  - '!**/node_modules/@node-llama-cpp/win-arm64/**'
-  # issue #350 (trace 350-351-packaged-gpu-fuse-external-timeouts): the vendored
-  # testBindingBinary patch replaces the upstream file at its ORIGINAL dist path
-  # so getLlama's static import loads the patched module. The pristine upstream
-  # bytes are excluded and the patched copy (desktop/vendor/node-llama-cpp/,
-  # drift-pinned by PRISTINE.sha256 + desktop/src/__tests__/packaged-vulkan-
-  # binding.test.ts) is mapped in at package time. The FileSet remap is a
-  # DIRECTORY-level copy with a one-file filter: electron-builder WALKS each
-  # files[] FileSet's `from` (a single-file `from` yields an empty file set and
-  # is silently dropped — proven by the AC7 asar extraction on this trace),
-  # so `from` names the vendor dir and `filter` the one file. In-repo
-  # node_modules stays untouched (gitignored dev tree); AC7's packaged evidence
-  # extracts THIS file from app.asar and compares it byte-for-byte with the
-  # vendor copy.
-  - '!**/node_modules/node-llama-cpp/dist/bindings/utils/testBindingBinary.js'
-  - from: vendor/node-llama-cpp
-    to: node_modules/node-llama-cpp/dist/bindings/utils
-    filter:
-      - testBindingBinary.js
-# The desktop:build script copies web_ui/dist into renderer/ before packaging
-# (stage-installer-resources.mjs excludes the weight files duplicated into
-# installer-resources); the main process serves it from <resourcesPath>/web_ui
-# via the app:// protocol.
-# E1 (issue #84): the installer's staged resources land at the resources root —
-# <resourcesPath>/{manifest.json, models/<group>/<id>/…, packs/<classDir>/
-# <packId>-<version>/…, docs/licenses.md} — exactly what resolveManifestPath,
-# verifyManifest, packEntryDir, and licensesPath read.
-extraResources:
-  - from: renderer
-    to: web_ui
-  - from: installer-resources/models
-    to: models
-  - from: installer-resources/packs
-    to: packs
-  - from: installer-resources/docs
-    to: docs
-  - from: installer-resources/manifest.json
-    to: manifest.json
+fileOptions:
+  files:
+    - dist/**/*
+    - package.json
+    # issue #155: the CUDA backend packages are excluded from the installer.
+    # Nothing can select them: the GPU decision resolves to 'vulkan' or 'cpu' only,
+    # and the auto probe passes exclude: ['cuda'] because these packages are not
+    # shipped. They measured ~510 MB unpacked, so carrying them is pure weight.
+    # The exclusion is declared here rather than in npm config so `npm ci` still
+    # installs everything the dev tree and the vulkan path need.
+    - '!**/node_modules/@node-llama-cpp/win-x64-cuda/**'
+    - '!**/node_modules/@node-llama-cpp/win-x64-cuda-ext/**'
+    # PR #159 review PRR-033: win-arm64 is excluded for the SAME reason as the CUDA
+    # packages - nothing can select it. `win.target.arch` below is x64-only, and
+    # node-llama-cpp declares win-arm64 with `cpu: [arm64, x64]`, so `npm ci`
+    # installs it on an x64 machine and electron-builder ships it (measured 22 MB).
+    # Leaving it in while removing 510 MB of CUDA applied the weight rule unevenly.
+    - '!**/node_modules/@node-llama-cpp/win-arm64/**'
+    # issue #350 (trace 350-351-packaged-gpu-fuse-external-timeouts): the vendored
+    # testBindingBinary patch replaces the upstream file at its ORIGINAL dist path
+    # so getLlama's static import loads the patched module. The pristine upstream
+    # bytes are excluded and the patched copy (desktop/vendor/node-llama-cpp/,
+    # drift-pinned by PRISTINE.sha256 + desktop/src/__tests__/packaged-vulkan-
+    # binding.test.ts) is mapped in at package time. The FileSet remap is a
+    # DIRECTORY-level copy with a one-file filter: electron-builder WALKS each
+    # files[] FileSet's `from` (a single-file `from` yields an empty file set and
+    # is silently dropped — proven by the AC7 asar extraction on this trace),
+    # so `from` names the vendor dir and `filter` the one file. In-repo
+    # node_modules stays untouched (gitignored dev tree); AC7's packaged evidence
+    # extracts THIS file from app.asar and compares it byte-for-byte with the
+    # vendor copy.
+    - '!**/node_modules/node-llama-cpp/dist/bindings/utils/testBindingBinary.js'
+    - from: vendor/node-llama-cpp
+      to: node_modules/node-llama-cpp/dist/bindings/utils
+      filter:
+        - testBindingBinary.js
+    # Windows x64 packaging must drop unused foreign SQLite binaries.
+    # Keep the matching binding and leave native verification enabled.
+    - '!**/node_modules/better-sqlite3/prebuilds/darwin-*.node'
+    - '!**/node_modules/better-sqlite3/prebuilds/linux*.node'
+    - '!**/node_modules/better-sqlite3/prebuilds/win32-arm64.node'
+  # The desktop:build script copies web_ui/dist into renderer/ before packaging
+  # (stage-installer-resources.mjs excludes the weight files duplicated into
+  # installer-resources); the main process serves it from <resourcesPath>/web_ui
+  # via the app:// protocol.
+  # E1 (issue #84): the installer's staged resources land at the resources root —
+  # <resourcesPath>/{manifest.json, models/<group>/<id>/…, packs/<classDir>/
+  # <packId>-<version>/…, docs/licenses.md} — exactly what resolveManifestPath,
+  # verifyManifest, packEntryDir, and licensesPath read.
+  extraResources:
+    - from: renderer
+      to: web_ui
+    - from: installer-resources/models
+      to: models
+    - from: installer-resources/packs
+      to: packs
+    - from: installer-resources/docs
+      to: docs
+    - from: installer-resources/manifest.json
+      to: manifest.json
 win:
   target:
     - target: nsis
@@ -85,25 +91,27 @@ electronFuses:
   runAsNode: false
   enableNodeCliInspectArguments: false
   enableNodeOptionsEnvironmentVariable: false
-npmRebuild: false
+nativeModules:
+  npmRebuild: false
 compression: normal
 # Native addons and wasm/worker assets cannot load from inside the asar
 # archive: unpack the inference/embedding/extraction runtimes (B4/B6).
 # sqlite-vec*/better-sqlite3 are pinned explicitly (#133): vec0.dll's path
 # is resolved via require.resolve and handed to native loadExtension, so the
 # app.asar.unpacked twin must exist even if smart-unpack heuristics change.
-asarUnpack:
-  - '**/node_modules/@huggingface/transformers/**'
-  - '**/node_modules/onnxruntime*/**'
-  - '**/node_modules/pdfjs-dist/**'
-  - '**/node_modules/sqlite-vec*/**'
-  - '**/node_modules/better-sqlite3/**'
-  # issue #155: the llama.cpp compute backends are pinned explicitly for the
-  # same reason sqlite-vec is above. They used to reach disk only through
-  # electron-builder's implicit native-module heuristic; the Vulkan binary is
-  # now LOADED AT RUNTIME by the GPU probe, so relying on a heuristic that
-  # electron-builder may change would silently turn every packaged install
-  # back into CPU-only. The CPU backend is pinned alongside it because the
-  # probe's CPU fallback path must work even where no GPU binary exists.
-  - '**/node_modules/@node-llama-cpp/win-x64-vulkan/**'
-  - '**/node_modules/@node-llama-cpp/win-x64/**'
+asar:
+  unpack:
+    - '**/node_modules/@huggingface/transformers/**'
+    - '**/node_modules/onnxruntime*/**'
+    - '**/node_modules/pdfjs-dist/**'
+    - '**/node_modules/sqlite-vec*/**'
+    - '**/node_modules/better-sqlite3/**'
+    # issue #155: the llama.cpp compute backends are pinned explicitly for the
+    # same reason sqlite-vec is above. They used to reach disk only through
+    # electron-builder's implicit native-module heuristic; the Vulkan binary is
+    # now LOADED AT RUNTIME by the GPU probe, so relying on a heuristic that
+    # electron-builder may change would silently turn every packaged install
+    # back into CPU-only. The CPU backend is pinned alongside it because the
+    # probe's CPU fallback path must work even where no GPU binary exists.
+    - '**/node_modules/@node-llama-cpp/win-x64-vulkan/**'
+    - '**/node_modules/@node-llama-cpp/win-x64/**'
