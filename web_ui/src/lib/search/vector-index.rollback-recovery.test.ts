@@ -78,13 +78,11 @@ function makeTempInstance(opts?: { save?: () => Promise<void> }) {
   return {
     insertedIds,
     softDelete: vi.fn(),
-    insertBatchWithProgress: vi.fn(
-      (vectors: Float32Array[], _onProgress?: (done: number, total: number) => void) => {
-        const ids = new BigUint64Array(vectors.map(() => BigInt(nextTempVectorId++)));
-        for (const id of ids) insertedIds.add(Number(id));
-        return { ids, inserted: vectors.length, total: vectors.length, free: vi.fn() };
-      }
-    ),
+    insert: vi.fn((_vector: Float32Array) => {
+      const id = nextTempVectorId++;
+      insertedIds.add(id);
+      return id;
+    }),
     save: vi.fn(opts?.save ?? (async () => {})),
     liveCount: vi.fn(() => 0),
     canInsert: vi.fn(() => true),
@@ -224,7 +222,8 @@ describe('VectorIndex save-failure rollback recovery (U1 probe)', () => {
     const save1 = instance.save();
     await flushTasks();
     await flushTasks();
-    expect(temp1.insertBatchWithProgress).toHaveBeenCalled(); // merge consumed the snapshot
+    expect(temp1.insert).toHaveBeenCalled(); // sequential merge consumed the snapshot
+    expect(temp1.save).toHaveBeenCalled(); // save reached the parked write
 
     // Register a put WHILE the write is parked (post-swap: it lands in the
     // live map).
