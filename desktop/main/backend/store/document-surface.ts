@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { journalDestructiveTransition } from '../audit-outbox.js';
 import type { StoreHandle } from './sqlite-store.js';
-import { openStore } from './sqlite-store.js';
+import { openStore, StoreUnavailableError } from './sqlite-store.js';
 import {
   IngestPipeline,
   type BatchIngestResult,
@@ -79,6 +79,9 @@ export interface StoreDocumentSurfaceOptions {
 
 export class StoreDocumentSurface implements DocumentSurface {
   private pipeline: IngestPipeline | null = null;
+  private clearInFlight: Promise<void> | null = null;
+  private acceptsClears = true;
+  private resetTarget: Pick<StoreHandle, 'dbPath' | 'dims'> | null = null;
 
   constructor(private readonly opts: StoreDocumentSurfaceOptions) {}
 
@@ -115,6 +118,7 @@ export class StoreDocumentSurface implements DocumentSurface {
     if (this.pipeline === null) {
       this.pipeline = new IngestPipeline({
         store,
+        isStoreActive: () => this.opts.getStore() === store,
         embedder: this.opts.embedder,
         config: this.opts.config,
         ...(this.opts.limits ? { limits: this.opts.limits } : {}),
@@ -127,7 +131,10 @@ export class StoreDocumentSurface implements DocumentSurface {
 
   async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }> {
     const store = this.opts.getStore();
-    if (store === null) return { documents: [], total: 0 };
+    if (store === null) {
+      if (this.clearInFlight !== null || this.resetTarget !== null) throw new StoreUnavailableError();
+      return { documents: [], total: 0 };
+    }
     const rows = store.db
       .prepare(
         'SELECT d.path AS path, COUNT(c.id) AS chunk_count FROM docs d LEFT JOIN chunks c ON c.doc_id = d.id ' +
@@ -147,38 +154,81 @@ export class StoreDocumentSurface implements DocumentSurface {
    * sidecars, re-initialize an empty schema at the same path, and install the
    * fresh handle. The host keeps serving from the same path immediately.
    */
+  stopClears(): Promise<void> | null {
+    this.acceptsClears = false;
+    return this.clearInFlight;
+  }
+
   async clearDocuments(): Promise<void> {
+    if (!this.acceptsClears) throw new StoreUnavailableError();
+    if (this.clearInFlight !== null) return this.clearInFlight;
+    const clear = this.replaceStore();
+    this.clearInFlight = clear;
+    try {
+      await clear;
+    } finally {
+      this.clearInFlight = null;
+    }
+  }
+
+  private async replaceStore(): Promise<void> {
     const store = this.opts.getStore();
-    if (store === null) return;
-    // Persist pending governance events before the database bytes disappear.
-    // A failed journal write aborts the clear rather than silently losing them.
-    await journalDestructiveTransition(store, store.dbPath, {
-      eventId: randomUUID(),
-      event: 'clear_cache',
-      subject: 'documents',
-      occurredAt: Date.now(),
-    });
-    this.opts.setStore(null);
-    this.pipeline = null;
-    store.close();
-    for (const suffix of ['', '-wal', '-shm']) {
+    if (store !== null) {
+      this.opts.setStore(null);
       try {
-        fs.rmSync(`${store.dbPath}${suffix}`, { force: true });
+        // Persist pending governance events before any database bytes disappear.
+        await journalDestructiveTransition(store, store.dbPath, {
+          eventId: randomUUID(),
+          event: 'clear_cache',
+          subject: 'documents',
+          occurredAt: Date.now(),
+        });
       } catch (err) {
-        // openStore does NOT validate sidecar absence, so a failed removal
-        // here would leave stale bytes a reopened store could pick up —
-        // make it loud instead of silent (PRR-016).
+        this.opts.setStore(store);
+        throw err;
+      }
+      this.pipeline = null;
+      this.resetTarget = { dbPath: store.dbPath, dims: store.dims };
+      store.close();
+    }
+    const target = this.resetTarget;
+    if (target === null) return;
+
+    // If removal, opening or probing fails, retain the target for a later
+    // explicit clear. Do not reopen stale bytes or publish an unprobed handle.
+    for (const suffix of ['', '-wal', '-shm']) {
+      const targetPath = target.dbPath + suffix;
+      try {
+        fs.rmSync(targetPath, { force: true });
+      } catch (err) {
         console.error(
-          `[trainingapp-store] clear-cache: failed to remove ${store.dbPath}${suffix}: ${err instanceof Error ? err.message : String(err)}`,
+          `[trainingapp-store] clear-cache: failed to remove ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
         );
+        // A failed main database removal cannot be ignored. For sidecars,
+        // continue only when a fresh metadata lookup confirms the path is gone.
+        if (suffix === '') throw err;
+        try {
+          fs.lstatSync(targetPath);
+        } catch (statError) {
+          if (typeof statError === 'object' && statError !== null && 'code' in statError && statError.code === 'ENOENT') continue;
+        }
+        throw err;
       }
     }
     const fresh = openStore({
-      dbPath: store.dbPath,
-      dims: store.dims,
+      ...target,
       ...(this.opts.repoRoot ? { repoRoot: this.opts.repoRoot } : {}),
     });
+    try {
+      fresh.db.prepare('SELECT chunk_id FROM chunks_fts LIMIT 1').get();
+      fresh.db.prepare('SELECT chunk_id FROM embeddings WHERE embedding MATCH ? AND k = 1 ORDER BY distance')
+        .get(JSON.stringify(Array.from({ length: fresh.dims }, () => 0)));
+    } catch (err) {
+      fresh.close();
+      throw err;
+    }
     this.opts.setStore(fresh);
+    this.resetTarget = null;
   }
 
   async ingestDirectory(directory: string): Promise<IngestResult> {
@@ -212,7 +262,9 @@ export class StoreDocumentSurface implements DocumentSurface {
         total_files: inputs?.length ?? 0,
         successful: 0,
         failed: inputs?.length ?? 0,
-        results: [],
+        results: (inputs ?? []).map((input) => ({
+          filename: input.name, success: false, chunks_added: 0, error: new StoreUnavailableError().message,
+        })),
       };
     }
     return this.getPipeline(store).ingestBatch(inputs ?? []);

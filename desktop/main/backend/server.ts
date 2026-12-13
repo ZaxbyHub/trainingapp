@@ -21,7 +21,9 @@ import { originAllowed, type LoopbackGuard } from '../security/loopback-guard.js
 import { DEFAULT_ALLOWED_ORIGINS, DEFAULT_TOKEN_HEADER_NAME } from '../security/defaults.js';
 import { RESERVED_PROFILE_HEADER_NAME, ModelNotConfiguredError, type Citation, type CitedChunk, type EngineQueryResult, type EngineSurface, type Grounding, type IngestFileInput, type ModelStatus, type PackSurface } from './types.js';
 import { PackManagerError } from './store/pack-manager.js';
+import { StoreUnavailableError, type StoreHandle } from './store/sqlite-store.js';
 import { ExternalProviderError } from './net/provider-error.js';
+import { extensionOf, isSupportedFile } from './ingest/extractors.js';
 
 /** universal-provider-settings-overhaul: external.* keys never reach settings.json. */
 function isExternalKey(key: string): boolean {
@@ -41,6 +43,8 @@ export interface BackendServerOptions {
   allowedOrigins?: string[];
   /** Node mode: the local engine answering the routes. */
   engine?: EngineSurface;
+  /** Native document writes keep their admission-time generation through body parsing. */
+  getDocumentStore?: () => StoreHandle | null;
   /** Sidecar mode: forward every request to this loopback upstream port. */
   upstreamPort?: number;
   /**
@@ -621,6 +625,7 @@ export async function runAskStream(
     // carry their classified, key-free message and kind; anything else keeps
     // the generic frame (no internal detail leaks).
     if (err instanceof ExternalProviderError) emit({ error: err.message, kind: err.kind });
+    else if (err instanceof StoreUnavailableError) emit({ error: err.message });
     else emit({ error: 'An error occurred processing your question' });
   } finally {
     finish();
@@ -669,6 +674,15 @@ function proxyToUpstream(req: IncomingMessage, res: ServerResponse, upstreamPort
  * `listenOnRandomPort(server)` binds it; `server.close()` stops it.
  */
 export function createBackendServer(opts: BackendServerOptions): http.Server {
+  const acquireDocumentStore = (): (() => void) => {
+    const getStore = opts.getDocumentStore;
+    if (getStore === undefined) return () => {};
+    const store = getStore();
+    if (store === null) throw new StoreUnavailableError();
+    return () => {
+      if (getStore() !== store) throw new StoreUnavailableError();
+    };
+  };
   const tokenHeaderName = opts.tokenHeaderName ?? DEFAULT_TOKEN_HEADER_NAME;
   const allowedOrigins = opts.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS;
   const settingsCommitMutex = opts.settingsCommitMutex ?? (opts.engine === undefined ? createSettingsCommitMutex() : settingsCommitMutexFor(opts.engine));
@@ -854,6 +868,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             return;
           }
           case 'POST /ingest': {
+            const assertAdmittedStore = acquireDocumentStore();
             const body = await readBody(req, JSON_BODY_CAP_BYTES);
             if (body === null) {
               sendJson(res, 413, { detail: 'Request body too large' }, cors);
@@ -871,10 +886,12 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               sendJson(res, 400, { detail: 'Invalid directory path' }, cors);
               return;
             }
+            assertAdmittedStore();
             sendJson(res, 200, await engine.ingestDirectory(directory), cors);
             return;
           }
           case 'POST /ingest/file': {
+            const assertAdmittedStore = acquireDocumentStore();
             // B6 (issue #64): real multipart parsing via the fetch Request
             // implementation (undici formData()). Contract: field `file`,
             // 50MB cap enforced by the body reader above.
@@ -901,10 +918,20 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               sendJson(res, 400, { detail: 'Missing/invalid file part (multipart field "file")' }, cors);
               return;
             }
+            if (!isSupportedFile(input.name)) {
+              const extension = extensionOf(input.name);
+              const detail = extension && extension !== '.'
+                ? `Unsupported file type: ${extension}`
+                : 'Unsupported file type: choose a file with a supported extension';
+              sendJson(res, 400, { detail }, cors);
+              return;
+            }
+            assertAdmittedStore();
             sendJson(res, 200, await engine.ingestFile(input), cors);
             return;
           }
           case 'POST /ingest/batch': {
+            const assertAdmittedStore = acquireDocumentStore();
             // B6 (issue #64): real multipart batch parsing. Contract: field
             // `files` (array, max 20 — over is a 400).
             const body = await readBody(req, MULTIPART_BODY_CAP_BYTES);
@@ -912,33 +939,37 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               sendJson(res, 413, { detail: 'Request body too large' }, cors);
               return;
             }
-            let inputs: IngestFileInput[] = [];
+            let entries: FormDataEntryValue[] = [];
             try {
               const form = await new Request('http://127.0.0.1/', {
                 method: 'POST',
                 headers: { 'content-type': req.headers['content-type'] ?? 'multipart/form-data' },
                 body: new Uint8Array(body),
               }).formData();
-              const entries = form.getAll('files');
-              for (const entry of entries) {
-                if (entry instanceof File && entry.size > 0) {
-                  inputs.push({
-                    name: entry.name || 'upload',
-                    data: new Uint8Array(await entry.arrayBuffer()),
-                  });
-                }
-              }
+              entries = form.getAll('files');
             } catch {
               // Malformed multipart falls through to the 400 below.
             }
-            if (inputs.length === 0) {
-              sendJson(res, 400, { detail: 'Missing/invalid files part (multipart field "files")' }, cors);
-              return;
-            }
-            if (inputs.length > 20) {
+            if (entries.length > 20) {
               sendJson(res, 400, { detail: 'Too many files: batch ingest accepts at most 20 files' }, cors);
               return;
             }
+            if (entries.length === 0) {
+              sendJson(res, 400, { detail: 'Missing/invalid files part (multipart field "files")' }, cors);
+              return;
+            }
+            const files = entries.filter((entry): entry is File => entry instanceof File);
+            if (files.length !== entries.length) {
+              sendJson(res, 400, { detail: 'Invalid files part (multipart field "files")' }, cors);
+              return;
+            }
+            const inputs: IngestFileInput[] = await Promise.all(
+              files.map(async (file) => ({
+                name: file.name || 'upload',
+                data: new Uint8Array(await file.arrayBuffer()),
+              })),
+            );
+            assertAdmittedStore();
             sendJson(res, 200, await engine.ingestBatch(inputs), cors);
             return;
           }
@@ -1277,9 +1308,13 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             sendJson(res, 404, { detail: 'Not found' }, cors);
             return;
         }
-      } catch {
+      } catch (err) {
         if (!res.headersSent) {
-          sendJson(res, 500, { detail: 'An internal error occurred' }, cors);
+          if (err instanceof StoreUnavailableError) {
+            sendJson(res, 503, { detail: err.message }, cors);
+          } else {
+            sendJson(res, 500, { detail: 'An internal error occurred' }, cors);
+          }
         } else {
           res.destroy();
         }

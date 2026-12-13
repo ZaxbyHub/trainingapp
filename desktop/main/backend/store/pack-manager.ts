@@ -465,6 +465,15 @@ export class PackManager {
     return this.storeHandle;
   }
 
+  /** Refuse to apply work prepared against a store that clear-cache/recovery replaced. */
+  private assertStoreHandleUnchanged(startingStore: StoreHandle): void {
+    if (this.storeHandle !== startingStore) {
+      throw new PackManagerError(
+        'store handle changed while a pack operation was preparing (clear-cache/recovery); retry after the host reopens the store',
+      );
+    }
+  }
+
   /** Serialize every public lifecycle operation (C2 _registry_lock parity). */
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
     const run = this.queue.then(work, work);
@@ -493,6 +502,7 @@ export class PackManager {
     // pending — install composes delete-before-reingest over docsMap-derived
     // maps, which an unreadable manifest cannot vouch for.
     this.assertClaimsReconciled();
+    const startingStore = this.store;
     const source = path.resolve(packPath);
     const stat = fs.statSync(source, { throwIfNoEntry: false });
     if (stat === undefined || !stat.isDirectory()) {
@@ -579,6 +589,10 @@ export class PackManager {
       vectors = await this.embedChecked(chunks);
     }
 
+    // The embedder may yield while clear-cache/recovery swaps the live store.
+    // Check before deriving rows or entering the synchronous mutation.
+    this.assertStoreHandleUnchanged(startingStore);
+
     // Outgoing docs maps (derived from each row's retained managed manifest —
     // sha values are the install-validated ones).
     const outgoingDocs = outgoing.map((row) => ({ row, docs: this.docsMapForRow(row) }));
@@ -586,6 +600,7 @@ export class PackManager {
     const replacedDocIds: string[] = [];
     const supersededNames: string[] = outgoing.map((r) => `${r.id}@${r.version}`);
 
+    this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
       // delete-before-reingest: for each outgoing row, drop docs whose content
       // changed at the same manifest path, or which the new manifest no longer
@@ -670,6 +685,7 @@ export class PackManager {
     // #278: deactivation deletes claimant-scoped content from docsMap-derived
     // maps — refuse while reconciliation is pending.
     this.assertClaimsReconciled();
+    const startingStore = this.store;
     const rows = this.readPackRows();
     const fromRow = rows.find((r) => r.id === packId && r.version === fromVersion);
     const toRow = rows.find((r) => r.id === packId && r.version === toVersion);
@@ -682,6 +698,9 @@ export class PackManager {
     // the transaction itself stays synchronous, per the single-writer rule).
     const activation =
       toRow.active === 1 ? null : await this.prepareActivation(toRow);
+    // prepareActivation may await the embedder; do not apply its old-store
+    // decision to a replacement connection.
+    this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
       // Deactivate the from-version first, then activate the to-version. C2's
       // registry model applies the same two transitions in the opposite order
@@ -703,6 +722,7 @@ export class PackManager {
   private async rollbackLocked(packId: string, toVersion: string): Promise<void> {
     // #278: same pending guard as supersede (deactivation + reactivation).
     this.assertClaimsReconciled();
+    const startingStore = this.store;
     const rows = this.readPackRows();
     const toRow = rows.find((r) => r.id === packId && r.version === toVersion);
     if (toRow === undefined) {
@@ -713,6 +733,9 @@ export class PackManager {
     }
     const actives = rows.filter((r) => r.id === packId && r.active === 1);
     const activation = await this.prepareActivation(toRow);
+    // prepareActivation may await the embedder; refuse before opening a
+    // transaction against a replacement store.
+    this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
       for (const row of actives) this.deactivateLocked(row);
       this.applyActivationLocked(activation);

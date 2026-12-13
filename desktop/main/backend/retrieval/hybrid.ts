@@ -21,7 +21,7 @@
 // (retrieval/reranker.ts + rerank-worker.ts) — never on the main/event-loop
 // thread (the web_ui defect this design must not reproduce,
 // web_ui/src/lib/search/reranker.ts:187-233).
-import type { StoreHandle } from '../store/sqlite-store.js';
+import { StoreUnavailableError, type StoreHandle } from '../store/sqlite-store.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import { applyRecencyPrior, precedenceWinner, type PackClaim } from './recency.js';
 import { normalizeForSearch } from '../ingest/normalize.js';
@@ -45,6 +45,8 @@ export interface RerankerSurface {
 
 export interface HybridRetrievalOptions {
   store: StoreHandle;
+  /** Reject a retired store before the first native read after embedding. */
+  assertStoreActive?: () => void;
   embedder: EmbeddingSurface;
   /** Final slice; default 10 (the browser balanced preset). */
   topK?: number;
@@ -245,6 +247,7 @@ export async function hybridRetrieve(
   // Vector leg: embed the query exactly once, then the interop-pinned vec0
   // KNN form (contracts/tests/store-interop are the canonical query shape).
   const [queryVector] = await options.embedder.embed([boundedQuery]);
+  options.assertStoreActive?.();
   const vectorRows = options.store.db
     .prepare(
       'SELECT chunk_id, distance FROM embeddings WHERE embedding MATCH ? AND k = ? ORDER BY distance',
@@ -352,8 +355,14 @@ export async function hybridRetrieve(
  * similarity carries the final score verbatim (fused RRF*recency when no
  * reranker ran, the cross-encoder sigmoid otherwise).
  */
+class RerankerScoringError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 export function createRetrievalSurface(options: {
-  store: StoreHandle;
+  store: StoreHandle | (() => StoreHandle | null);
   embedder: EmbeddingSurface;
   reranker?: RerankerSurface | null;
   config?: {
@@ -393,6 +402,13 @@ export function createRetrievalSurface(options: {
     },
     rerankDefault: config.rerank !== false,
     async search(query, nResults, queryOptions) {
+      const source = options.store;
+      const store = typeof source === 'function' ? source() : source;
+      if (store === null) throw new StoreUnavailableError();
+      const assertStoreActive = () => {
+        if (typeof source === 'function' && source() !== store) throw new StoreUnavailableError();
+      };
+      const request = { store, embedder: options.embedder, assertStoreActive };
       const topK = config.topK ?? 10;
       // settings-wiring-honesty: an explicit per-query `rerank: false` (the
       // user's rag_reranking_enabled) takes the fused, floor-free path for
@@ -403,9 +419,21 @@ export function createRetrievalSurface(options: {
         // /search — that query degrades to fused, floor-free ordering (the
         // same semantics as rerank disabled) after a single warning, and the
         // latch keeps later queries on the degraded path.
+        const scorer = reranker;
+        const isolatedScorer: RerankerSurface = {
+          async score(text, candidates) {
+            try {
+              return await scorer.score(text, candidates);
+            } catch (cause) {
+              throw new RerankerScoringError(cause);
+            }
+          },
+        };
         try {
-          return await runSearch(query, nResults, topK, reranker, config, options);
+          return await runSearch(query, nResults, topK, isolatedScorer, config, request);
         } catch (err) {
+          if (!(err instanceof RerankerScoringError)) throw err;
+          assertStoreActive();
           if (!rerankerWarned) {
             rerankerWarned = true;
             console.error(
@@ -416,7 +444,7 @@ export function createRetrievalSurface(options: {
           floorActive = false;
         }
       }
-      return runSearch(query, nResults, topK, null, config, options);
+      return runSearch(query, nResults, topK, null, config, request);
     },
   };
 }
@@ -434,11 +462,12 @@ async function runSearch(
     packsRecencyFloor?: number;
     packsRecencyFloorMonths?: number;
   },
-  options: { store: StoreHandle; embedder: EmbeddingSurface },
+  options: { store: StoreHandle; embedder: EmbeddingSurface; assertStoreActive: () => void },
 ): Promise<Array<{ text: string; source: string; similarity: number }>> {
   const chunks = await hybridRetrieve(query, {
     store: options.store,
     embedder: options.embedder,
+    assertStoreActive: options.assertStoreActive,
     topK,
     candidateMultiplier: config.candidateMultiplier,
     rrfK: config.rrfK,
@@ -451,6 +480,7 @@ async function runSearch(
     packsRecencyFloor: config.packsRecencyFloor,
     packsRecencyFloorMonths: config.packsRecencyFloorMonths,
   });
+  options.assertStoreActive();
   return chunks.slice(0, nResults ?? topK).map((chunk) => ({
     text: chunk.text,
     source: chunk.source,

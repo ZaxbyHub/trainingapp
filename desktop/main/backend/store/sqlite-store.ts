@@ -123,6 +123,13 @@ export interface StoreHandle {
 }
 
 /** Live current handle used by production sinks across clear/recovery rebinds. */
+export class StoreUnavailableError extends Error {
+  constructor() {
+    super('The document store is unavailable. Retry when it is ready.');
+    this.name = 'StoreUnavailableError';
+  }
+}
+
 let currentStoreHandle: StoreHandle | null = null;
 export function getCurrentStore(): StoreHandle | null { return currentStoreHandle; }
 export function setCurrentStore(handle: StoreHandle | null): void { currentStoreHandle = handle; }

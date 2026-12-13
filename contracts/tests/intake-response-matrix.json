@@ -1,0 +1,61 @@
+{
+  "responseContract": {
+    "batchRequiredFields": ["total_files", "successful", "failed", "results"],
+    "resultRequiredFields": ["filename", "success"],
+    "maxFiles": 20
+  },
+  "parts": {
+    "validA": {
+      "filename": "duplicate.txt",
+      "content": "First ordered document has enough text to create an indexed training record."
+    },
+    "validB": {
+      "filename": "duplicate.txt",
+      "content": "Second ordered document has different text and keeps the repeated name."
+    },
+    "empty": { "filename": "empty.txt", "content": "" },
+    "unsupported": { "filename": "unsupported.exe", "content": "not a document" }
+  },
+  "cases": [
+    {
+      "name": "mixed-forward",
+      "route": "batch",
+      "partIds": ["validA", "empty", "unsupported", "validB"],
+      "status": 200,
+      "successes": [true, false, false, true]
+    },
+    {
+      "name": "mixed-reverse",
+      "route": "batch",
+      "partIds": ["validB", "unsupported", "empty", "validA"],
+      "status": 200,
+      "successes": [true, false, false, true]
+    },
+    {
+      "name": "wholly-failed",
+      "route": "batch",
+      "partIds": ["unsupported", "empty"],
+      "status": 200,
+      "successes": [false, false]
+    },
+    {
+      "name": "one-unsupported-batch-part",
+      "route": "batch",
+      "partIds": ["unsupported"],
+      "status": 200,
+      "successes": [false]
+    },
+    {
+      "name": "single-unsupported-file",
+      "route": "file",
+      "partIds": ["unsupported"],
+      "status": 400
+    },
+    {
+      "name": "too-many-including-leading-empty",
+      "route": "batch",
+      "partIds": ["empty", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA", "validA"],
+      "status": 400
+    }
+  ]
+}

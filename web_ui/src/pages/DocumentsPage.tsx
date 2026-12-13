@@ -21,7 +21,7 @@ import { getUserDocReembedState, retryUserDocReembed, subscribeUserDocReembed, t
 import { isElectron, useDesktopSession } from '../lib/desktop-session';
 import { PacksPanel } from '../components/PacksPanel';
 import { usePackClient } from '../lib/packs/pack-client';
-import type { DocumentInfo } from '../lib/api';
+import type { DocumentInfo, UploadBatchResponse } from '../lib/api';
 import { Badge, Banner, Button, Icon, IconButton, PageHeader, Skeleton, Tabs } from '../ui';
 import './documents.css';
 
@@ -191,6 +191,56 @@ async function requestPersistenceOnce(): Promise<void> {
 
 const DOCUMENTS_DESCRIPTION = 'Add files and knowledge packs that Chat can search and cite.';
 
+const MAX_BATCH_FILES = 20;
+const MAX_BATCH_CONTENT_BYTES = 50 * 1024 * 1024;
+
+interface RetryableUpload {
+  file: File;
+  selectionPosition: number;
+}
+
+function isBatchUploadResponse(value: unknown, expectedFiles: readonly File[]): value is UploadBatchResponse {
+  if (typeof value !== 'object' || value === null) return false;
+  const response = value as Partial<UploadBatchResponse>;
+  const expectedCount = expectedFiles.length;
+  return (
+    response.total_files === expectedCount &&
+    Number.isSafeInteger(response.total_files) &&
+    Array.isArray(response.results) &&
+    response.results.length === expectedCount &&
+    response.results.every(
+      (result, index) =>
+        typeof result === 'object' &&
+        result !== null &&
+        typeof result.filename === 'string' &&
+        typeof result.success === 'boolean' &&
+        result.filename === expectedFiles[index]?.name &&
+        (result.success ? Number.isSafeInteger(result.chunks_added) && result.chunks_added >= 0 : typeof result.error === 'string' && result.error.length > 0)
+    ) &&
+    Number.isSafeInteger(response.successful) &&
+    Number.isSafeInteger(response.failed) &&
+    response.successful === response.results.filter((result) => result.success).length &&
+    response.failed === response.results.filter((result) => !result.success).length
+  );
+}
+
+function isDefiniteHttpRejection(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('status' in error)) return false;
+  const status = error.status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+}
+
+/**
+ * The batch endpoint rejects these request-level conditions before handing
+ * any file to ingestion. Other HTTP failures can happen after partial work,
+ * so a missing receipt for them remains uncertain.
+ */
+function isDefinitePreIngestBatchRejection(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('status' in error)) return false;
+  const status = error.status;
+  return typeof status === 'number' && [400, 401, 403, 413, 415, 422].includes(status);
+}
+
 function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
@@ -328,6 +378,47 @@ export function DocumentsPage() {
   // F3: true while a clear-all request is in flight — uploads started in this
   // window are skipped so they cannot re-add documents after the clear lands.
   const clearInFlightRef = useRef(false);
+  const uploadGenerationRef = useRef(0);
+  const uploadInFlightRef = useRef(false);
+  // Files accepted for upload but not yet passed to an API request. If
+  // clear-all fails, these are known not to have reached ingestion and can
+  // safely remain selected for retry.
+  const queuedUploadRowsRef = useRef<Map<string, RetryableUpload>>(new Map());
+  // Document ids in the exact API request currently awaiting a receipt.
+  const activeUploadRowsRef = useRef<Map<string, RetryableUpload>>(new Map());
+  const failedClearGenerationRef = useRef<number | null>(null);
+  const confirmedClearGenerationRef = useRef<number | null>(null);
+  const [retryableUploads, setRetryableUploads] = useState<Map<string, RetryableUpload>>(() => new Map());
+  const [selectedRetryIds, setSelectedRetryIds] = useState<Set<string>>(() => new Set());
+  const [retryInFlight, setRetryInFlight] = useState(false);
+  // A rejected or malformed upload receipt can hide a backend commit. Keep
+  // those source names protected until clear-all is confirmed.
+  const uncertainUploadNamesRef = useRef<Set<string>>(new Set());
+  const addUncertainUploadNames = useCallback((names: Iterable<string>) => {
+    for (const name of names) uncertainUploadNamesRef.current.add(name);
+  }, []);
+  const removeUncertainUploadNames = useCallback((names: Iterable<string>) => {
+    for (const name of names) uncertainUploadNamesRef.current.delete(name);
+  }, []);
+  const clearUncertainUploadNames = useCallback(() => {
+    uncertainUploadNamesRef.current.clear();
+  }, []);
+  const canApplyUploadResult = useCallback((generation: number) => {
+    const lastConfirmedClear = confirmedClearGenerationRef.current;
+    if (lastConfirmedClear !== null && generation < lastConfirmedClear) return false;
+    return generation === uploadGenerationRef.current ||
+      (clearInFlightRef.current && lastConfirmedClear !== uploadGenerationRef.current) ||
+      failedClearGenerationRef.current === uploadGenerationRef.current;
+  }, []);
+  const beginTrackedUploadRequest = useCallback((items: readonly { id: string; retry: RetryableUpload }[]) => {
+    for (const { id, retry } of items) {
+      queuedUploadRowsRef.current.delete(id);
+      activeUploadRowsRef.current.set(id, retry);
+    }
+  }, []);
+  const finishTrackedUploadRequest = useCallback((items: readonly { id: string }[]) => {
+    for (const { id } of items) activeUploadRowsRef.current.delete(id);
+  }, []);
   const [documents, setDocuments] = useState<DocumentEntry[]>([]);
   const [repairState, setRepairState] = useState<UserDocReembedState>(() => getUserDocReembedState());
   const [isLoading, setIsLoading] = useState(true);
@@ -363,6 +454,9 @@ export function DocumentsPage() {
   // Training packs tab the DropZone is not mounted yet: switch tabs, then open
   // it once the zone registered (still inside the click's user activation).
   const openDocumentPickerRef = useRef<(() => void) | null>(null);
+  const uploadActionRef = useRef<HTMLButtonElement | null>(null);
+  const retrySectionRef = useRef<HTMLElement | null>(null);
+  const restoreRetryFocusRef = useRef(false);
   const pendingUploadRef = useRef(false);
   useEffect(() => {
     if (activeTab !== 'documents' || !pendingUploadRef.current) return;
@@ -1154,6 +1248,7 @@ export function DocumentsPage() {
         // keep the existing upload path unchanged (C3 preserving).
         const zipFiles = files.filter((f) => f.name.toLowerCase().endsWith('.zip'));
         const docFiles = files.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
+        const singleSelectedDocument = docFiles.length === 1;
         for (const zip of zipFiles) {
           try {
             const result = await desktopSession.apiClient.installPack(zip);
@@ -1175,7 +1270,12 @@ export function DocumentsPage() {
         const existing = latestDocumentsRef.current;
         const accepted: { file: File; entry: DocumentEntry }[] = [];
         const skipped: string[] = [];
+        const uncertainSkipped: string[] = [];
         for (const file of docFiles) {
+          if (uncertainUploadNamesRef.current.has(file.name)) {
+            uncertainSkipped.push(file.name);
+            continue;
+          }
           const outcome = classifyDuplicateUpload(
             file.name,
             file.size,
@@ -1200,47 +1300,192 @@ export function DocumentsPage() {
             },
           });
         }
+        const notices: string[] = [];
         if (skipped.length > 0) {
-          setDuplicateNotice(
-            skipped.length === 1
-              ? `Skipped duplicate file: ${skipped[0]}`
-              : `Skipped ${skipped.length} duplicate files`
+          notices.push(skipped.length === 1
+            ? `Skipped duplicate file: ${skipped[0]}`
+            : `Skipped ${skipped.length} duplicate files`);
+        }
+        if (uncertainSkipped.length > 0) {
+          const names = [...new Set(uncertainSkipped)];
+          const preview = names.slice(0, 3).map((name) => `"${name}"`).join(', ');
+          const extra = names.length > 3 ? ` and ${names.length - 3} more` : '';
+          notices.push(
+            `Skipped ${preview}${extra}: a previous upload may already have been saved. Rename the file or check the desktop library before adding it again.`
           );
         }
-        // F3: a clear-all in flight wins — don't start uploads that would
-        // re-add documents the user just cleared (server-side race).
+        if (notices.length > 0) setDuplicateNotice(notices.join(' '));
+        if (accepted.length === 0) return;
+        if (clearInFlightRef.current || uploadInFlightRef.current) {
+          showToast('Uploads are unavailable while another document operation is running.', 'error');
+          return;
+        }
+        uploadInFlightRef.current = true;
+        const generation = uploadGenerationRef.current;
+        const selectionPositionById = new Map(accepted.map(({ entry }, index) => [entry.id, index + 1]));
         for (const { file, entry } of accepted) {
-          if (clearInFlightRef.current) {
-            showToast(`Skipped "${file.name}": clear-all is in progress.`, 'error');
-            continue;
+          queuedUploadRowsRef.current.set(entry.id, {
+            file,
+            selectionPosition: selectionPositionById.get(entry.id) ?? 1,
+          });
+        }
+        setDocuments((prev) => [...accepted.map(({ entry }) => entry), ...prev]);
+        const priorOutcomes = new Map<string, 'committed' | 'unknown'>();
+
+        const groups: typeof accepted[] = [];
+        let group: typeof accepted = [];
+        let groupBytes = 0;
+        for (const item of accepted) {
+          const oversized = item.file.size > MAX_BATCH_CONTENT_BYTES;
+          if (group.length > 0 && (group.length >= MAX_BATCH_FILES || groupBytes + item.file.size > MAX_BATCH_CONTENT_BYTES || oversized)) {
+            groups.push(group);
+            group = [];
+            groupBytes = 0;
           }
-          setDocuments((prev) => [entry, ...prev]);
-          try {
-            const result = await desktopSession.apiClient.uploadFile(file);
-            setDocuments((prev) =>
-              prev.map((doc) =>
-                doc.id === entry.id
-                  ? {
-                      ...doc,
-                      status: 'ready',
-                      progress: 100,
-                      chunkCount: result.chunks_added,
-                      errorMessage: undefined,
-                    }
-                  : doc
-              )
-            );
-            // C-7: tell useDocumentCount (chat empty-state badge) to recount.
+          if (oversized) {
+            groups.push([item]);
+          } else {
+            group.push(item);
+            groupBytes += item.file.size;
+          }
+        }
+        if (group.length > 0) groups.push(group);
+
+        const updateRow = (id: string, update: Partial<DocumentEntry>) => {
+          if (!canApplyUploadResult(generation)) return;
+          setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, ...update } : doc));
+        };
+        const markUnknown = (items: typeof accepted, error: unknown) => {
+          if (!canApplyUploadResult(generation)) return;
+          const detail = error instanceof Error ? error.message : String(error);
+          addUncertainUploadNames(items.map(({ file }) => file.name));
+          for (const { entry } of items) {
+            priorOutcomes.set(entry.fileName, 'unknown');
+            updateRow(entry.id, { status: 'error', errorMessage: `Upload outcome unknown: ${detail}` });
+          }
+          showToast(`Upload outcome unknown: ${detail}`, 'error');
+        };
+        const markBatchHttpRejection = (items: typeof accepted, error: unknown) => {
+          if (!canApplyUploadResult(generation)) return;
+          const detail = error instanceof Error ? error.message : String(error);
+          const names = new Set(items.map(({ file }) => file.name));
+          removeUncertainUploadNames(names);
+          const failures = new Map<string, RetryableUpload>();
+          for (const { file, entry } of items) {
+            updateRow(entry.id, { status: 'error', errorMessage: detail });
+            failures.set(entry.id, {
+              file,
+              selectionPosition: selectionPositionById.get(entry.id) ?? 1,
+            });
+          }
+          setRetryableUploads((previous) => new Map([...previous, ...failures]));
+          showToast(`Batch upload was rejected before ingestion: ${detail}`, 'error');
+        };
+        const markBatchReceipt = (items: typeof accepted, response: UploadBatchResponse) => {
+          if (!isBatchUploadResponse(response, items.map(({ file }) => file))) {
+            markUnknown(items, new Error('The server returned an incomplete upload receipt.'));
+            return;
+          }
+          if (!canApplyUploadResult(generation)) return;
+          const names = new Set(items.map(({ file }) => file.name));
+          removeUncertainUploadNames(names);
+          const failures = new Map<string, RetryableUpload>();
+          items.forEach(({ file, entry }, index) => {
+            const result = response.results[index];
+            if (result.success) {
+              priorOutcomes.set(file.name, 'committed');
+              updateRow(entry.id, { status: 'ready', progress: 100, chunkCount: result.chunks_added, errorMessage: undefined });
+            } else {
+              const reason = result.error || 'Upload failed';
+              updateRow(entry.id, { status: 'error', errorMessage: reason });
+              failures.set(entry.id, { file, selectionPosition: selectionPositionById.get(entry.id) ?? index + 1 });
+            }
+          });
+          if (failures.size > 0) {
+            setRetryableUploads((previous) => new Map([...previous, ...failures]));
+          }
+          if (response.successful > 0) {
             window.dispatchEvent(new CustomEvent('documents-changed'));
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            setDocuments((prev) =>
-              prev.map((doc) =>
-                doc.id === entry.id ? { ...doc, status: 'error', errorMessage: message } : doc
-              )
-            );
-            showToast(`Failed to upload "${file.name}": ${message}`, 'error');
           }
+        };
+
+        try {
+          for (const originalItems of groups) {
+            if (uploadGenerationRef.current !== generation || clearInFlightRef.current) break;
+            const items = originalItems.filter(({ file, entry }) => {
+              const prior = priorOutcomes.get(file.name);
+              if (!prior) return true;
+              const reason = prior === 'committed'
+                ? `A previous upload of "${file.name}" succeeded.`
+                : `A previous upload of "${file.name}" may already have been saved.`;
+              queuedUploadRowsRef.current.delete(entry.id);
+              updateRow(entry.id, { status: 'error', errorMessage: `${reason} Rename this file before adding it again.` });
+              return false;
+            });
+            if (items.length === 0) continue;
+            if (items.length === 1 && (singleSelectedDocument || items[0].file.size > MAX_BATCH_CONTENT_BYTES)) {
+              const { file, entry } = items[0];
+              const tracked = [{ id: entry.id, retry: {
+                file,
+                selectionPosition: selectionPositionById.get(entry.id) ?? 1,
+              } }];
+              beginTrackedUploadRequest(tracked);
+              try {
+                const result = await desktopSession.apiClient.uploadFile(file);
+                if (!canApplyUploadResult(generation)) break;
+                removeUncertainUploadNames([file.name]);
+                if (!result.success) {
+                  const reason = result.message || 'Upload failed';
+                  updateRow(entry.id, { status: 'error', errorMessage: reason });
+                  setRetryableUploads((previous) => new Map(previous).set(entry.id, {
+                    file,
+                    selectionPosition: selectionPositionById.get(entry.id) ?? 1,
+                  }));
+                  showToast(`Failed to upload "${file.name}": ${reason}`, 'error');
+                  continue;
+                }
+                priorOutcomes.set(file.name, 'committed');
+                updateRow(entry.id, { status: 'ready', progress: 100, chunkCount: result.chunks_added, errorMessage: undefined });
+                window.dispatchEvent(new CustomEvent('documents-changed'));
+              } catch (error) {
+                if (!canApplyUploadResult(generation)) break;
+                const message = error instanceof Error ? error.message : String(error);
+                if (!isDefiniteHttpRejection(error)) {
+                  priorOutcomes.set(file.name, 'unknown');
+                  addUncertainUploadNames([file.name]);
+                } else {
+                  removeUncertainUploadNames([file.name]);
+                }
+                updateRow(entry.id, { status: 'error', errorMessage: message });
+                showToast(`Failed to upload "${file.name}": ${message}`, 'error');
+              } finally {
+                finishTrackedUploadRequest(tracked);
+              }
+            } else {
+              const tracked = items.map(({ file, entry }) => ({
+                id: entry.id,
+                retry: {
+                  file,
+                  selectionPosition: selectionPositionById.get(entry.id) ?? 1,
+                },
+              }));
+              beginTrackedUploadRequest(tracked);
+              try {
+                const response = await desktopSession.apiClient.uploadBatch(items.map(({ file }) => file));
+                markBatchReceipt(items, response);
+              } catch (error) {
+                if (isDefinitePreIngestBatchRejection(error)) markBatchHttpRejection(items, error);
+                else markUnknown(items, error);
+              } finally {
+                finishTrackedUploadRequest(tracked);
+              }
+            }
+          }
+        } finally {
+          if (!clearInFlightRef.current) {
+            for (const { entry } of accepted) queuedUploadRowsRef.current.delete(entry.id);
+          }
+          uploadInFlightRef.current = false;
         }
         return;
       }
@@ -1498,7 +1743,19 @@ export function DocumentsPage() {
         }
       }
     },
-    [processFile, electronMode, desktopSession, packClient, showToast, reservedUploadEntries]
+    [
+      processFile,
+      electronMode,
+      desktopSession,
+      packClient,
+      showToast,
+      reservedUploadEntries,
+      canApplyUploadResult,
+      addUncertainUploadNames,
+      removeUncertainUploadNames,
+      beginTrackedUploadRequest,
+      finishTrackedUploadRequest,
+    ]
   );
 
   // Phase-6 review L5: a training pack that appears DURING a drop (a mixed
@@ -1522,6 +1779,233 @@ export function DocumentsPage() {
     setSwitchSignalResetKey((key) => key + 1);
     setActiveTab(tab);
   }, []);
+  const retrySelectedUploads = useCallback(async () => {
+    if (!desktopSession || clearInFlightRef.current || uploadInFlightRef.current || retryInFlight) return;
+    const selected = [...selectedRetryIds]
+      .map((id) => ({ id, retry: retryableUploads.get(id) }))
+      .filter((item): item is { id: string; retry: RetryableUpload } => item.retry !== undefined)
+      .sort((a, b) => a.retry.selectionPosition - b.retry.selectionPosition);
+    if (selected.length === 0) return;
+    restoreRetryFocusRef.current = retrySectionRef.current?.contains(document.activeElement) === true;
+    const currentRows = [...latestDocumentsRef.current, ...documents];
+    const hasReadyDuplicate = ({ id, retry }: (typeof selected)[number]) => currentRows.some(
+      (doc) => doc.id !== id && doc.status === 'ready' && doc.fileName === retry.file.name
+    );
+    const blocked = selected.filter((item) =>
+      hasReadyDuplicate(item) || uncertainUploadNamesRef.current.has(item.retry.file.name)
+    );
+    if (blocked.length > 0) {
+      const blockedIds = new Set(blocked.map(({ id }) => id));
+      for (const { id, retry } of blocked) {
+        const reason = hasReadyDuplicate({ id, retry })
+          ? `A successful "${retry.file.name}" already exists.`
+          : `A previous upload of "${retry.file.name}" may already have been saved.`;
+        setDocuments((prev) => prev.map((doc) => doc.id === id
+          ? { ...doc, status: 'error', errorMessage: `${reason} Rename this failed file before adding it again.` }
+          : doc));
+      }
+      setRetryableUploads((prev) => {
+        const next = new Map(prev);
+        for (const id of blockedIds) next.delete(id);
+        return next;
+      });
+      setSelectedRetryIds((prev) => new Set([...prev].filter((id) => !blockedIds.has(id))));
+    }
+    const eligible = selected.filter(({ id }) => !blocked.some((item) => item.id === id));
+    if (eligible.length === 0) {
+      return;
+    }
+    uploadInFlightRef.current = true;
+    setRetryInFlight(true);
+    const generation = uploadGenerationRef.current;
+    const priorOutcomes = new Map<string, 'committed' | 'unknown'>();
+    for (const { id, retry } of eligible) {
+      queuedUploadRowsRef.current.set(id, retry);
+      setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'uploading', errorMessage: undefined } : doc));
+    }
+    const batches: typeof eligible[] = [];
+    let batch: typeof eligible = [];
+    let bytes = 0;
+    for (const item of eligible) {
+      if (item.retry.file.size > MAX_BATCH_CONTENT_BYTES) {
+        if (batch.length) batches.push(batch);
+        batches.push([item]);
+        batch = [];
+        bytes = 0;
+      } else {
+        if (batch.length >= MAX_BATCH_FILES || bytes + item.retry.file.size > MAX_BATCH_CONTENT_BYTES) {
+          batches.push(batch);
+          batch = [];
+          bytes = 0;
+        }
+        batch.push(item);
+        bytes += item.retry.file.size;
+      }
+    }
+    if (batch.length) batches.push(batch);
+    try {
+      for (const originalItems of batches) {
+        if (uploadGenerationRef.current !== generation || clearInFlightRef.current) break;
+        const items = originalItems.filter(({ id, retry }) => {
+          const prior = priorOutcomes.get(retry.file.name);
+          if (!prior) return true;
+          const reason = prior === 'committed'
+            ? `A previous retry of "${retry.file.name}" succeeded.`
+            : `A previous retry of "${retry.file.name}" may already have been saved.`;
+          queuedUploadRowsRef.current.delete(id);
+          setDocuments((prev) => prev.map((doc) => doc.id === id
+            ? { ...doc, status: 'error', errorMessage: `${reason} Rename this file before adding it again.` }
+            : doc));
+          setRetryableUploads((prev) => {
+            const next = new Map(prev);
+            next.delete(id);
+            return next;
+          });
+          setSelectedRetryIds((prev) => new Set([...prev].filter((selectedId) => selectedId !== id)));
+          return false;
+        });
+        if (items.length === 0) continue;
+        const removeSelectedIds = (ids: ReadonlySet<string>) => setSelectedRetryIds((previous) =>
+          new Set([...previous].filter((id) => !ids.has(id)))
+        );
+        if (items.length === 1 && items[0].retry.file.size > MAX_BATCH_CONTENT_BYTES) {
+          const [{ id, retry }] = items;
+          const tracked = [{ id, retry }];
+          beginTrackedUploadRequest(tracked);
+          try {
+            const response = await desktopSession.apiClient.uploadFile(retry.file);
+            if (!canApplyUploadResult(generation)) break;
+            removeUncertainUploadNames([retry.file.name]);
+            if (response.success) {
+              priorOutcomes.set(retry.file.name, 'committed');
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'ready', progress: 100, chunkCount: response.chunks_added, errorMessage: undefined } : doc));
+              setRetryableUploads((prev) => {
+                const next = new Map(prev);
+                next.delete(id);
+                return next;
+              });
+              removeSelectedIds(new Set([id]));
+              window.dispatchEvent(new CustomEvent('documents-changed'));
+            } else {
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: response.message || 'Upload failed' } : doc));
+            }
+          } catch (error) {
+            if (!canApplyUploadResult(generation)) break;
+            const detail = error instanceof Error ? error.message : String(error);
+            if (!isDefiniteHttpRejection(error)) {
+              priorOutcomes.set(retry.file.name, 'unknown');
+              addUncertainUploadNames([retry.file.name]);
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: `Upload outcome unknown: ${detail}` } : doc));
+              setRetryableUploads((prev) => {
+                const next = new Map(prev);
+                next.delete(id);
+                return next;
+              });
+              removeSelectedIds(new Set([id]));
+            } else {
+              removeUncertainUploadNames([retry.file.name]);
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: detail } : doc));
+              setRetryableUploads((prev) => new Map(prev).set(id, retry));
+            }
+          } finally {
+            finishTrackedUploadRequest(tracked);
+          }
+          continue;
+        }
+
+        const tracked = items.map(({ id, retry }) => ({ id, retry }));
+        beginTrackedUploadRequest(tracked);
+        try {
+          const response = await desktopSession.apiClient.uploadBatch(items.map(({ retry }) => retry.file));
+          if (!canApplyUploadResult(generation)) break;
+          if (!isBatchUploadResponse(response, items.map(({ retry }) => retry.file))) {
+            throw new Error('The server returned an incomplete upload receipt.');
+          }
+          removeUncertainUploadNames(items.map(({ retry }) => retry.file.name));
+          const failed = new Map<string, RetryableUpload>();
+          const succeeded = new Set<string>();
+          items.forEach(({ id, retry }, index) => {
+            const result = response.results[index];
+            if (result.success) {
+              priorOutcomes.set(retry.file.name, 'committed');
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'ready', progress: 100, chunkCount: result.chunks_added, errorMessage: undefined } : doc));
+              succeeded.add(id);
+            } else {
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: result.error || 'Upload failed' } : doc));
+              failed.set(id, retry);
+            }
+          });
+          setRetryableUploads((prev) => {
+            const next = new Map(prev);
+            for (const { id } of items) next.delete(id);
+            for (const [id, retry] of failed) next.set(id, retry);
+            return next;
+          });
+          removeSelectedIds(succeeded);
+          if (response.successful > 0) window.dispatchEvent(new CustomEvent('documents-changed'));
+        } catch (error) {
+          if (!canApplyUploadResult(generation)) break;
+          const detail = error instanceof Error ? error.message : String(error);
+          if (isDefinitePreIngestBatchRejection(error)) {
+            removeUncertainUploadNames(items.map(({ retry }) => retry.file.name));
+            const rejected = new Map(items.map(({ id, retry }) => [id, retry]));
+            for (const { id } of items) {
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: detail } : doc));
+            }
+            setRetryableUploads((prev) => new Map([...prev, ...rejected]));
+            showToast(`Batch upload was rejected before ingestion: ${detail}`, 'error');
+          } else {
+            for (const { id, retry } of items) {
+              priorOutcomes.set(retry.file.name, 'unknown');
+              setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'error', errorMessage: `Upload outcome unknown: ${detail}` } : doc));
+            }
+            addUncertainUploadNames(items.map(({ retry }) => retry.file.name));
+            setRetryableUploads((prev) => {
+              const next = new Map(prev);
+              for (const { id } of items) next.delete(id);
+              return next;
+            });
+            removeSelectedIds(new Set(items.map(({ id }) => id)));
+            showToast(`Upload outcome unknown: ${detail}`, 'error');
+          }
+        } finally {
+          finishTrackedUploadRequest(tracked);
+        }
+      }
+    } finally {
+      if (!clearInFlightRef.current) {
+        for (const { id } of eligible) queuedUploadRowsRef.current.delete(id);
+      }
+      uploadInFlightRef.current = false;
+      setRetryInFlight(false);
+    }
+  }, [
+    beginTrackedUploadRequest,
+    addUncertainUploadNames,
+    canApplyUploadResult,
+    desktopSession,
+    documents,
+    finishTrackedUploadRequest,
+    removeUncertainUploadNames,
+    retryInFlight,
+    selectedRetryIds,
+    retryableUploads,
+    showToast,
+  ]);
+
+  // When the last selected retry removes its panel, return focus to the
+  // persistent Upload action only if focus was in the retry panel and the
+  // user has not moved to another control while the request was running.
+  useEffect(() => {
+    if (retryInFlight || !restoreRetryFocusRef.current) return;
+    const retryPanelWasRemoved = retryableUploads.size === 0;
+    const active = document.activeElement;
+    const focusWasLostWithPanel = active === document.body || active === document.documentElement;
+    const focusStillInPanel = retrySectionRef.current?.contains(active) === true;
+    restoreRetryFocusRef.current = false;
+    if (retryPanelWasRemoved && (focusWasLostWithPanel || focusStillInPanel)) uploadActionRef.current?.focus();
+  }, [retryInFlight, retryableUploads.size]);
+
   const handleTrainingPackAdded = useCallback(() => {
     if (activeTabRef.current === 'training') return;
     if (dropsInFlightRef.current > 0) {
@@ -1655,27 +2139,76 @@ export function DocumentsPage() {
   // B9 (issue #67): Electron-mode clear-all (the contract's DELETE /documents).
   // Two-step confirm because it removes EVERY document on the backend.
   const handleClearAll = useCallback(async () => {
-    if (!electronMode || !desktopSession) return;
+    if (!electronMode || !desktopSession || clearInFlightRef.current) return;
     if (!clearAllConfirming) {
       setClearAllConfirming(true);
       return;
     }
     setClearAllConfirming(false);
     clearInFlightRef.current = true;
+    failedClearGenerationRef.current = null;
+    uploadGenerationRef.current += 1;
     try {
-      await desktopSession.apiClient.clearDocuments();
-      const listing = await desktopSession.apiClient.listDocuments();
-      setDocuments(listing.documents.map(serverDocToEntry));
-      // C-7: same-tab count refresh (see upload branch).
+      try {
+        await desktopSession.apiClient.clearDocuments();
+      } catch (error) {
+        failedClearGenerationRef.current = uploadGenerationRef.current;
+        const message = error instanceof Error ? error.message : String(error);
+        const activeRows = new Map(activeUploadRowsRef.current);
+        const queuedRows = new Map(queuedUploadRowsRef.current);
+        const activeNames = new Set([...activeRows.values()].map(({ file }) => file.name));
+        const activeIds = new Set(activeRows.keys());
+        const queuedIds = new Set(queuedRows.keys());
+        addUncertainUploadNames(activeNames);
+        setDocuments((previous) => previous.map((doc) => {
+          if (doc.status !== 'uploading') return doc;
+          if (activeIds.has(doc.id)) {
+            return { ...doc, status: 'error', errorMessage: 'Upload outcome unknown after clear failed while the request was in flight.' };
+          }
+          if (queuedIds.has(doc.id)) {
+            return { ...doc, status: 'error', errorMessage: 'Upload was not sent because clear-all interrupted it. Select it to retry.' };
+          }
+          return doc;
+        }));
+        if (queuedRows.size > 0) {
+          setRetryableUploads((previous) => new Map([...previous, ...queuedRows]));
+          setSelectedRetryIds((previous) => new Set([...previous, ...queuedIds]));
+          queuedUploadRowsRef.current.clear();
+        }
+        showToast(`Failed to clear documents: ${message}`, 'error');
+        return;
+      }
+
+      // DELETE is confirmed. Reset the visible library and retry state now,
+      // even if the follow-up listing request later fails.
+      failedClearGenerationRef.current = null;
+      confirmedClearGenerationRef.current = uploadGenerationRef.current;
+      queuedUploadRowsRef.current.clear();
+      activeUploadRowsRef.current.clear();
+      setRetryableUploads(new Map());
+      setSelectedRetryIds(new Set());
+      clearUncertainUploadNames();
+      setDocuments([]);
       window.dispatchEvent(new CustomEvent('documents-changed'));
-      showToast('All documents cleared from the desktop library', 'success');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      showToast(`Failed to clear documents: ${message}`, 'error');
+      try {
+        const listing = await desktopSession.apiClient.listDocuments();
+        setDocuments(listing.documents.map(serverDocToEntry));
+        showToast('All documents cleared from the desktop library', 'success');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        showToast(`Documents were cleared, but the desktop library could not refresh: ${message}`, 'error');
+      }
     } finally {
       clearInFlightRef.current = false;
     }
-  }, [electronMode, desktopSession, clearAllConfirming, showToast]);
+  }, [
+    addUncertainUploadNames,
+    clearAllConfirming,
+    clearUncertainUploadNames,
+    desktopSession,
+    electronMode,
+    showToast,
+  ]);
 
   // Count supported documents
   const supportedCount = documents.filter((doc) =>
@@ -1727,6 +2260,40 @@ export function DocumentsPage() {
 
       {/* Document table: its own scroll region (the list virtualizes against it). */}
       <div className="app-docs__list-region">
+        {electronMode && retryableUploads.size > 0 && (
+          <section aria-label="Failed batch uploads" className="app-docs__retry" ref={retrySectionRef}>
+            <fieldset aria-disabled={retryInFlight || undefined}>
+              <legend>Some files failed to upload. Select the files to retry.</legend>
+              {[...retryableUploads.entries()]
+                .sort((a, b) => a[1].selectionPosition - b[1].selectionPosition)
+                .map(([id, retry]) => (
+                  <label key={id}>
+                    <input
+                      type="checkbox"
+                      checked={selectedRetryIds.has(id)}
+                      onChange={(event) => {
+                        if (retryInFlight) return;
+                        setSelectedRetryIds((previous) => {
+                          const next = new Set(previous);
+                          if (event.target.checked) next.add(id);
+                          else next.delete(id);
+                          return next;
+                        });
+                      }}
+                    />
+                    <span>{retry.file.name}</span>
+                    <span className="ui-visually-hidden"> (failed upload {retry.selectionPosition})</span>
+                  </label>
+                ))}
+              <Button
+                onClick={() => void retrySelectedUploads()}
+                aria-disabled={retryInFlight || selectedRetryIds.size === 0}
+              >
+                {retryInFlight ? 'Retrying selected files…' : 'Retry selected files'}
+              </Button>
+            </fieldset>
+          </section>
+        )}
         <DocumentList
           documents={documents}
           onDelete={electronMode ? undefined : handleDelete}
@@ -1763,6 +2330,7 @@ export function DocumentsPage() {
               </Button>
             )}
             <Button
+              ref={uploadActionRef}
               size="sm"
               variant="primary"
               onClick={() => {

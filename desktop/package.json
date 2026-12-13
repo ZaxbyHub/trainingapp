@@ -10,7 +10,7 @@
   "main": "dist/main/index.js",
   "scripts": {
     "compile": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && node -e \"require('fs').renameSync('dist/preload/index.js', 'dist/preload/index.cjs')\"",
-    "test": "vitest run",
+    "test": "node scripts/run-tests.mjs",
     "test:secure-defaults": "vitest run src/__tests__/secure-defaults.test.ts",
     "test:single-instance": "vitest run src/__tests__/single-instance.test.ts",
     "test:app-protocol": "vitest run src/__tests__/app-protocol.test.ts",
@@ -29,6 +29,7 @@
     "concurrently": "^10.1.0",
     "electron": "^45.5.0",
     "electron-builder": "27.0.0-alpha.17",
+    "js-yaml": "4.3.3",
     "typescript": "^5.7.2",
     "vitest": "^5.1.2"
   },

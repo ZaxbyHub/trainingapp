@@ -585,6 +585,73 @@ describe('i103b refusal contract sweep (#167)', () => {
     expect(resolved.trustedKeys).toEqual([]);
   });
 
+  it('preserves an empty listing when no store has ever been attached', async () => {
+    const surface = new StoreDocumentSurface({
+      getStore: () => null,
+      setStore: () => {},
+      embedder: new HashEmbedder({ dims: DIMS }),
+      config: resolveIngestConfig({}),
+    });
+    expect(await surface.listDocuments()).toEqual({ documents: [], total: 0 });
+    const result = await surface.ingestBatch([{ name: 'file.txt', data: Buffer.from('hello') }]);
+    expect(result.results[0].error).toBe('The document store is unavailable. Retry when it is ready.');
+  });
+
+  for (const sidecarState of ['present', 'unreadable'] as const) {
+    itReal(
+      `a ${sidecarState} sidecar after a removal error keeps the store unavailable until a later clear`,
+      async () => {
+        const dir = makeTempDir('i103b-refuse-clearcache-retry-');
+        const dbPath = path.join(dir, 'store.sqlite');
+        const store = openStore({ dbPath, dims: DIMS, repoRoot: REPO_ROOT });
+        let current: StoreHandle | null = store;
+        const surface = new StoreDocumentSurface({
+          getStore: () => current,
+          setStore: (handle) => { current = handle; },
+          embedder: new HashEmbedder({ dims: DIMS }),
+          config: resolveIngestConfig({}),
+          repoRoot: REPO_ROOT,
+        });
+        const realRmSync = fs.rmSync;
+        const realLstatSync = fs.lstatSync;
+        const removal = vi.spyOn(fs, 'rmSync').mockImplementation((target: fs.PathLike, options?: fs.RmOptions) => {
+          if (String(target) === dbPath + '-shm') {
+            if (sidecarState === 'present') fs.writeFileSync(target, 'retained sidecar');
+            throw new Error('injected sidecar failure');
+          }
+          return realRmSync(target, options);
+        });
+        const lookup = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: unknown) => {
+          if (String(target) === dbPath + '-shm' && sidecarState === 'unreadable') {
+            throw Object.assign(new Error('metadata access denied'), { code: 'EACCES' });
+          }
+          return realLstatSync(target, options as never);
+        }) as typeof fs.lstatSync);
+        const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+          await expect(surface.clearDocuments()).rejects.toThrow('injected sidecar failure');
+          expect(current).toBeNull();
+          await expect(surface.listDocuments()).rejects.toMatchObject({ name: 'StoreUnavailableError' });
+          expect((await surface.ingestBatch([{ name: 'file.txt', data: Buffer.from('hello') }])).results[0].error)
+            .toBe('The document store is unavailable. Retry when it is ready.');
+          expect(errorMessages(log)).toContain(
+            `[trainingapp-store] clear-cache: failed to remove ${dbPath}-shm: injected sidecar failure`,
+          );
+          removal.mockRestore();
+          lookup.mockRestore();
+          await surface.clearDocuments();
+          expect(current).not.toBeNull();
+          expect((await surface.listDocuments()).total).toBe(0);
+        } finally {
+          removal.mockRestore();
+          lookup.mockRestore();
+          current?.close();
+        }
+      },
+      30_000,
+    );
+  }
+
   itReal(
     'a failed clear-cache sidecar removal is logged and the surface still reinitializes the store',
     async () => {

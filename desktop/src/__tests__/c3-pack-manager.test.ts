@@ -156,6 +156,54 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
     expect(versions).toContain('versioned-a@2.0.0 active');
   });
 
+  itReal('install refuses to apply an embed prepared before the store was rebound', async () => {
+    const { openStore, PackManager } = await loadModules();
+    const root = makeTempDir('c3-packmgr-rebind-');
+    const originalStore = openStore({ dbPath: path.join(root, 'original.db'), dims: 8 });
+    const replacementStore = openStore({ dbPath: path.join(root, 'replacement.db'), dims: 8 });
+    openStores.push(originalStore, replacementStore);
+
+    let signalEmbedStarted!: () => void;
+    let resolveEmbed!: (vectors: number[][]) => void;
+    let embeddingCount = 0;
+    const embedStarted = new Promise<void>((resolve) => {
+      signalEmbedStarted = resolve;
+    });
+    const embeddedVectors = new Promise<number[][]>((resolve) => {
+      resolveEmbed = resolve;
+    });
+    const manager = new PackManager({
+      store: originalStore,
+      embedder: {
+        modelId: 'test-rebind',
+        async embed(texts: string[]): Promise<number[][]> {
+          embeddingCount = texts.length;
+          signalEmbedStarted();
+          return embeddedVectors;
+        },
+      },
+      packsRoot: path.join(root, 'packs'),
+      repoRoot: REPO_ROOT,
+    });
+
+    const pack = copyFixture(makeTempDir('c3-packmgr-rebind-fixture-'), 'versioned-a-1.0.0');
+    const install = manager.install(pack);
+    await embedStarted;
+    manager.rebindStore(replacementStore);
+    resolveEmbed(Array.from({ length: embeddingCount }, () => [1, 0, 0, 0, 0, 0, 0, 0]));
+
+    await expect(install).rejects.toMatchObject({
+      name: 'PackManagerError',
+      message: expect.stringContaining('store handle changed'),
+    });
+    expect(
+      (originalStore.db as unknown as SqlDb).prepare('SELECT COUNT(*) AS n FROM packs').get(),
+    ).toMatchObject({ n: 0 });
+    expect(
+      (replacementStore.db as unknown as SqlDb).prepare('SELECT COUNT(*) AS n FROM packs').get(),
+    ).toMatchObject({ n: 0 });
+  });
+
   itReal('supersede: cross-id target deactivates, chunks go, managed files stay', async () => {
     const { manager, db } = await makeWorkspace();
     const a1 = copyFixture(makeTempDir('c3-fixture-'), 'versioned-a-1.0.0');

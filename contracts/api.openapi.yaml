@@ -257,7 +257,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/DocumentsResponse"
         "503":
-          description: Engine not initialized
+          description: Engine not initialized or document store temporarily unavailable
     delete:
       tags: [documents]
       summary: Clear all ingested documents (destructive)
