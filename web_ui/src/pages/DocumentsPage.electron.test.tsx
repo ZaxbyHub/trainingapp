@@ -11,6 +11,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { DocumentsPage } from './DocumentsPage';
+import { ITEM_HEIGHT } from '../components/documentRowLayout';
 import { ToastProvider } from '../components/ToastProvider';
 import { DesktopSessionProvider, type DesktopSession } from '../lib/desktop-session';
 import type { DesktopApiBridge, FirstRunStatus } from '../types/desktop';
@@ -78,6 +79,7 @@ const mockStore = { loadDocuments, saveDocuments, deleteDocument };
 function makeSession(overrides: {
   listDocuments?: ReturnType<typeof vi.fn>;
   uploadFile?: ReturnType<typeof vi.fn>;
+  uploadBatch?: ReturnType<typeof vi.fn>;
   clearDocuments?: ReturnType<typeof vi.fn>;
 }): DesktopSession {
   const apiClient = {
@@ -90,6 +92,9 @@ function makeSession(overrides: {
     uploadFile:
       overrides.uploadFile ??
       vi.fn(async () => ({ success: true, documents: [], chunks_added: 7 })),
+    uploadBatch:
+      overrides.uploadBatch ??
+      vi.fn(async () => ({ total_files: 0, successful: 0, failed: 0, results: [] })),
     clearDocuments: overrides.clearDocuments ?? vi.fn(async () => ({ status: 'cleared' })),
   } as unknown as ApiClient;
   return {
@@ -157,6 +162,17 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+function scrollToDocument(position: number) {
+  const list = screen.getByRole('list', { name: 'Uploaded documents' });
+  let scroller = list.parentElement;
+  while (scroller) {
+    const { overflow, overflowY } = window.getComputedStyle(scroller);
+    if ([overflow, overflowY].some((value) => value === 'auto' || value === 'scroll')) break;
+    scroller = scroller.parentElement;
+  }
+  fireEvent.scroll(scroller ?? list, { target: { scrollTop: (position - 1) * ITEM_HEIGHT } });
+}
+
 describe('DocumentsPage — Electron mode (AC2)', () => {
   it('LIST reads from the backend via apiClient, never document-store', async () => {
     const session = makeSession({});
@@ -200,6 +216,187 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     await waitFor(() => expect(screen.getByText(/notes\.txt/i)).toBeTruthy());
     // Browser-local ingestion modules must never be touched.
     expect(mockStore.saveDocuments).not.toHaveBeenCalled();
+  });
+
+  it('offers a confirmed single-file failure for selected batch retry', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const uploadFile = vi.fn(async () => ({
+      success: false,
+      documents: 0,
+      chunks_added: 0,
+      message: 'unsupported content',
+    }));
+    const uploadBatch = vi.fn(async (files: File[]) => ({
+      total_files: files.length,
+      successful: files.length,
+      failed: 0,
+      results: files.map((file) => ({ filename: file.name, success: true, chunks_added: 4 })),
+    }));
+    renderWithSession(makeSession({ listDocuments, uploadFile, uploadBatch }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    expect(await screen.findByText("unsupported content", { exact: true })).toBeTruthy();
+    const checkbox = await screen.findByLabelText('Select failed upload 1: notes.txt');
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(1));
+    expect(uploadFile).toHaveBeenCalledTimes(1);
+    expect(uploadBatch.mock.calls[0][0]).toEqual([file]);
+    await waitFor(() => expect(screen.queryByLabelText('Select failed upload 1: notes.txt')).toBeNull());
+  });
+
+  it('does not retry a failed same-name replacement over a ready document', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const uploadBatch = vi.fn(async (files: File[]) => ({
+      total_files: files.length,
+      successful: files.length === 2 ? 1 : files.length,
+      failed: files.length === 2 ? 1 : 0,
+      results: files.length === 2
+        ? [
+            { filename: 'notes.txt', success: true, chunks_added: 3 },
+            { filename: 'notes.txt', success: false, chunks_added: 0, error: 'unsupported content' },
+          ]
+        : files.map((file) => ({ filename: file.name, success: true, chunks_added: 4 })),
+    }));
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const first = new File(['first'], 'notes.txt', { type: 'text/plain' });
+    const second = new File(['different bytes'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(input, { target: { files: [first, second] } });
+
+    const failed = await screen.findByLabelText('Select failed upload 2: notes.txt');
+    fireEvent.click(failed);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    await waitFor(() => expect(screen.getByText(/Rename this failed file before adding it again/i)).toBeTruthy());
+    expect(uploadBatch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText('Select failed upload 2: notes.txt')).toBeNull();
+  });
+
+  it('preserves a prior grouped success and still sends fresh files after a same-name conflict', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    const uploadBatch = vi.fn(async (files: File[]) => ({
+      total_files: files.length,
+      successful: files.length,
+      failed: 0,
+      results: files.map((file) => ({ filename: file.name, success: true, chunks_added: 2 })),
+    }));
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const files = Array.from({ length: 22 }, (_, index) => {
+      if (index === 0) return new File(['first'], 'notes.txt', { type: 'text/plain' });
+      if (index === 20) return new File(['different bytes'], 'notes.txt', { type: 'text/plain' });
+      if (index === 21) return new File(['fresh'], 'fresh.txt', { type: 'text/plain' });
+      return new File([`content ${index}`], `doc-${index}.txt`, { type: 'text/plain' });
+    });
+    fireEvent.change(input, { target: { files } });
+
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(2));
+    expect(uploadBatch.mock.calls[0][0]).toHaveLength(20);
+    expect(uploadBatch.mock.calls[1][0].map((file) => file.name)).toEqual(['fresh.txt']);
+    scrollToDocument(21);
+    await waitFor(() => expect(screen.getByText(/previous upload of "notes\.txt" succeeded/i)).toBeTruthy());
+  });
+
+  it('protects a prior selected-retry success from a later same-name retry group', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    let call = 0;
+    const uploadBatch = vi.fn(async (files: File[]) => {
+      call += 1;
+      const succeeds = call === 3;
+      return {
+        total_files: files.length,
+        successful: succeeds ? files.length : 0,
+        failed: succeeds ? 0 : files.length,
+        results: files.map((file) => succeeds
+          ? { filename: file.name, success: true, chunks_added: 2 }
+          : { filename: file.name, success: false, chunks_added: 0, error: 'temporary failure' }),
+      };
+    });
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const files = Array.from({ length: 21 }, (_, index) => {
+      if (index === 0) return new File(['first'], 'notes.txt', { type: 'text/plain' });
+      if (index === 20) return new File(['different bytes'], 'notes.txt', { type: 'text/plain' });
+      return new File([`content ${index}`], `doc-${index}.txt`, { type: 'text/plain' });
+    });
+    fireEvent.change(input, { target: { files } });
+
+    for (let position = 1; position <= files.length; position += 1) {
+      fireEvent.click(await screen.findByLabelText(`Select failed upload ${position}: ${files[position - 1].name}`));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalledTimes(3));
+    expect(uploadBatch.mock.calls[2][0]).toHaveLength(20);
+    scrollToDocument(21);
+    await waitFor(() => expect(screen.getByText(/previous retry of "notes\.txt" succeeded/i)).toBeTruthy());
+    expect(uploadBatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry an earlier failed row after a later same-name group has an unknown outcome', async () => {
+    const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
+    let call = 0;
+    const uploadBatch = vi.fn(async (files: File[]) => {
+      call += 1;
+      if (call === 1) {
+        return {
+          total_files: files.length,
+          successful: files.length - 1,
+          failed: 1,
+          results: files.map((file, index) => index === 0
+            ? { filename: file.name, success: false, chunks_added: 0, error: 'temporary failure' }
+            : { filename: file.name, success: true, chunks_added: 2 }),
+        };
+      }
+      throw new Error('connection dropped');
+    });
+    renderWithSession(makeSession({ listDocuments, uploadBatch }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const files = Array.from({ length: 21 }, (_, index) => {
+      if (index === 0) return new File(['first'], 'x.txt', { type: 'text/plain' });
+      if (index === 20) return new File(['different bytes'], 'x.txt', { type: 'text/plain' });
+      return new File([`content ${index}`], `doc-${index}.txt`, { type: 'text/plain' });
+    });
+    fireEvent.change(input, { target: { files } });
+
+    await waitFor(() => expect(
+      screen.getAllByText(/Upload outcome unknown: connection dropped/i).length
+    ).toBeGreaterThan(0));
+    const earlierFailure = await screen.findByLabelText('Select failed upload 1: x.txt');
+    fireEvent.click(earlierFailure);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry selected files' }));
+
+    await waitFor(() => expect(screen.getByText(/previous upload of "x\.txt" may already have been saved/i)).toBeTruthy());
+    expect(uploadBatch).toHaveBeenCalledTimes(2);
   });
 
   it('DELETE is clear-all via the header button (no per-document delete in the contract)', async () => {

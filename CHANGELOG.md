@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Desktop search and Chat recover after clearing the library and importing replacement documents. A request interrupted by clear reports that the document store is temporarily unavailable (#437).
+- Desktop batch uploads report an outcome for each selected file in order. The Documents page lets users retry selected failures without resubmitting successful files. If two uploads target the same document name with different content, the first successful upload is retained and the conflicting file can be renamed and added again (#438).
+
 - **Desktop security and browser search-repair hardening (issues #410, #409 and #407)**:
   - The desktop dependency audit's `cross-spawn` finding is fixed by updating the lockfile from 7.0.6 to 7.1.2. The desktop backend no longer falls through from `PUT /settings` into the next route, and the update-download external-open guard checks and opens the same normalized URL. External requests retain the full DNS answer set only after every answer passes validation, allowing Node's connection-family selection to try validated addresses within one request; pack-media `206` responses read only the requested byte range.
   - Four desktop hotfixes close smaller safety and response-contract gaps: diagnostics export compares live destinations case-insensitively, GPU-probe device-only records sanitize and bound adapter names, the backend route-count comment reflects the implemented operations, and streamed answers include the cross-origin resource policy header.

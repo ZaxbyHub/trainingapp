@@ -720,8 +720,10 @@ export class NodeBackendHost implements BackendHost {
    * failed start can retry, and by stop() once the flight has settled.
    */
   private startInflight: Promise<BackendHandle> | null = null;
+  private stopInflight: Promise<void> | null = null;
 
   async start(): Promise<BackendHandle> {
+    if (this.stopInflight !== null) return this.stopInflight.then(() => this.start());
     if (this.handle) return this.handle;
     // issue #100 item 1: without this memo, two concurrent callers both pass
     // the handle check above (this.handle is only published after the first
@@ -963,6 +965,7 @@ export class NodeBackendHost implements BackendHost {
       tokenHeaderName: this.config.tokenHeaderName,
       allowedOrigins: this.config.allowedOrigins ?? allowedOrigins,
       engine: this.engine,
+      ...(this.config.storePath === undefined ? {} : { getDocumentStore: () => this.store }),
       settingsCommitMutex,
       onSettingsSectionEntry: this.config.onSettingsSectionEntry,
       scheduler: this.scheduler,
@@ -1181,7 +1184,7 @@ export class NodeBackendHost implements BackendHost {
             // B7: attach the hybrid retrieval surface AFTER the document
             // surface, reusing the same (possibly worker-proxied) embedder.
             this.retrieval = createRetrievalSurface({
-              store: this.store,
+              store: () => this.store,
               embedder: this.embedder,
               reranker: this.reranker,
               config: retrievalConfig,
@@ -1258,6 +1261,13 @@ export class NodeBackendHost implements BackendHost {
   };
 
   async stop(): Promise<void> {
+    if (this.stopInflight === null) {
+      this.stopInflight = this.runStop().finally(() => { this.stopInflight = null; });
+    }
+    return this.stopInflight;
+  }
+
+  private runStop = async (): Promise<void> => {
     // Issue #246 (rev-3 critic R3-1): stamp the stop epoch FIRST — every
     // flight (boot admission, gpuTest, device query) fences its side effects
     // on this value, so nothing they do after this line adopts, probes, warms,
@@ -1339,6 +1349,11 @@ export class NodeBackendHost implements BackendHost {
     this.samplerStaleEmitted = false;
     this.memoryTelemetryIntervalMs = 0;
     this.resumable = null;
+    // A clear can temporarily hide the old handle while its journal is being
+    // persisted. Capture and close the settled handle only after that clear
+    // can no longer restore or replace it.
+    const clear = this.surface?.stopClears();
+    if (clear != null) await clear.catch(() => {});
     const server = this.server;
     this.server = null;
     this.handle = null;
@@ -1402,7 +1417,7 @@ export class NodeBackendHost implements BackendHost {
       this.bootAdmissionFlight = null;
       this.gpuTestFlight = null;
     }
-  }
+  };
     // (Issue #246 AC8: the awaited engine teardown — resume → drain →
     // terminal shutdown → gate resolve → memo clear — now lives in the
     // finally above so it runs on every stop path.)

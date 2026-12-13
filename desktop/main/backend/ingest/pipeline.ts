@@ -63,6 +63,7 @@ export interface IngestProgress {
 
 export interface IngestPipelineOptions {
   store: StoreHandle;
+  isStoreActive?: () => boolean;
   embedder: EmbeddingSurface;
   config: IngestConfig;
   /** Extraction resource caps; omit for none (direct test constructions). */
@@ -131,10 +132,21 @@ export class IngestPipeline {
     const results: BatchIngestResult['results'] = [];
     let successful = 0;
     let failed = 0;
+    const retainedFiles = new Map<string, Uint8Array>();
     for (const input of inputs) {
       try {
+        const retained = retainedFiles.get(input.name);
+        if (retained !== undefined && Buffer.compare(retained, input.data) !== 0) {
+          failed += 1;
+          results.push({
+            filename: input.name, success: false,
+            error: 'A different file with this name was already imported in this batch. Rename this file before retrying.',
+          });
+          continue;
+        }
         const outcome = await this.enqueue(() => this.ingestOne(input));
         if (outcome.success) {
+          retainedFiles.set(input.name, input.data);
           successful += 1;
           results.push({ filename: input.name, success: true, chunks_added: outcome.chunks_added });
         } else {
@@ -217,6 +229,12 @@ export class IngestPipeline {
    * per phase. Returns success:false (never throws) for per-file failures.
    */
   private async ingestOne(input: IngestFileInput): Promise<IngestResult> {
+    if (this.opts.isStoreActive?.() === false) {
+      return { success: false, documents: 0, chunks_added: 0, message: 'Document store changed during intake' };
+    }
+    if (input.data.length === 0) {
+      return { success: false, documents: 0, chunks_added: 0, message: 'File is empty' };
+    }
     const limits = this.opts.limits;
     const maxFileBytes = limits?.maxFileBytes;
     if (maxFileBytes !== undefined && input.data.length > maxFileBytes) {
@@ -302,6 +320,9 @@ export class IngestPipeline {
     }
 
     this.emit(docId, 'write', 80);
+    if (this.opts.isStoreActive?.() === false) {
+      return { success: false, documents: 0, chunks_added: 0, message: 'Document store changed during intake' };
+    }
     const inserted = this.writeDocument(docId, input.name, extracted, chunks, vectors);
     this.emit(docId, 'done', 100);
     return inserted;
