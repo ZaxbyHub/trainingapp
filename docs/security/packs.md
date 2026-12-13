@@ -55,7 +55,7 @@ Packaged-asar residual (disclosed, same class as the #319 xlsx child): the
 pack child's asar resolution is unexercised in packaged builds — the
 real-Electron parity/kill evidence (`desktop/scripts/pack-electron-harness.mjs`)
 runs the compiled child outside app.asar, and jszip is pure JS and not
-asarUnpack-pinned. The packaged smoke exercises pack directory installs,
+`asar.unpack`-pinned. The packaged smoke exercises pack directory installs,
 not the extract upload path.
 
 ## Architecture invariants

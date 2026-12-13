@@ -52,6 +52,8 @@ export interface PackHealthKeywordTarget {
 export interface PackHealthVectorTarget {
   initialize(): Promise<void>;
   isReady(): boolean;
+  isMappingAuthoritative?(): boolean;
+  onMappingAuthority?(listener: (authoritative: boolean) => void): () => void;
   hasDocEntries(docId: string): boolean;
 }
 
@@ -70,6 +72,73 @@ async function defaultKeywordTarget(): Promise<PackHealthKeywordTarget> {
  * listener can overlap; joiners await the running pass instead of
  * interleaving two repairs of the same packs. */
 let healthInFlight: Promise<PackHealthResult> | null = null;
+let authorityRetryUnsub: (() => void) | null = null;
+let compositionInFlight: Promise<void> | null = null;
+let authorityRetryQueued = false;
+let packLifecycleDisposed = false;
+let registeringAuthority = false;
+let observedNonAuthoritative = false;
+let retryCompositionRunning = false;
+
+/** Own the authority retry and its cleanup with the pack-health lifecycle. */
+export function subscribePackIndexHealthAuthorityRetry(
+  manager: PackHealthManager,
+  embed: () => Promise<void>,
+  vector: PackHealthVectorTarget
+): () => void {
+  authorityRetryUnsub?.();
+  packLifecycleDisposed = false;
+  observedNonAuthoritative = false;
+  registeringAuthority = true;
+  const unsubscribe = vector.onMappingAuthority?.((authoritative) => {
+    if (packLifecycleDisposed) return;
+    if (registeringAuthority) {
+      observedNonAuthoritative = !authoritative;
+      return;
+    }
+    if (!authoritative) {
+      observedNonAuthoritative = true;
+      return;
+    }
+    if (retryCompositionRunning || compositionInFlight !== null) {
+      if (observedNonAuthoritative) authorityRetryQueued = true;
+      return;
+    }
+    if (!observedNonAuthoritative) return;
+    observedNonAuthoritative = false;
+    retryCompositionRunning = true;
+    void runPackHealthComposition(manager, embed, vector, undefined)
+      .catch((error: unknown) => console.warn('[pack-index-health] authority retry failed:', error))
+      .finally(() => {
+        retryCompositionRunning = false;
+        if (authorityRetryQueued && !packLifecycleDisposed) {
+          authorityRetryQueued = false;
+          void runPackHealthComposition(manager, embed, vector, undefined).catch(
+            (error: unknown) => console.warn('[pack-index-health] authority retry failed:', error)
+          );
+        }
+      });
+  }) ?? (() => undefined);
+  registeringAuthority = false;
+  authorityRetryUnsub = () => {
+    unsubscribe();
+    authorityRetryUnsub = null;
+    authorityRetryQueued = false;
+    observedNonAuthoritative = false;
+  };
+  return authorityRetryUnsub;
+}
+
+export function disposePackIndexHealth(): void {
+  packLifecycleDisposed = true;
+  authorityRetryQueued = false;
+  observedNonAuthoritative = false;
+  registeringAuthority = false;
+  retryCompositionRunning = false;
+  authorityRetryUnsub?.();
+  authorityRetryUnsub = null;
+  compositionInFlight = null;
+}
 
 /**
  * Compare active installed packs against the keyword index and repair the
@@ -136,7 +205,7 @@ async function runEnsurePackIndexHealth(
     if (docIds.length > 0) {
       try {
         await vector.initialize();
-        vectorReady = vector.isReady();
+        vectorReady = vector.isReady() && (vector.isMappingAuthoritative?.() ?? true);
       } catch {
         vectorReady = false;
       }
@@ -188,12 +257,46 @@ export async function ensurePackIndexHealthThenEmbed(
   embed: () => Promise<void>,
   targets?: { keyword?: PackHealthKeywordTarget; vector?: PackHealthVectorTarget }
 ): Promise<void> {
-  try {
-    await ensurePackIndexHealth(manager, targets);
-  } catch (error) {
-    // The health pass must never suppress the embed pass (PRR-001): a read
-    // failure here still lets pending pack embeddings run.
-    console.error('[pack-index-health] health check failed; embedding anyway:', error);
+  const vector = targets?.vector ?? (await (async () => {
+    const mod = await import('../search/vector-index');
+    return mod.getVectorIndex() as unknown as PackHealthVectorTarget;
+  })());
+  if (authorityRetryUnsub === null) {
+    subscribePackIndexHealthAuthorityRetry(manager, embed, vector);
   }
-  await embed();
+  await runPackHealthComposition(manager, embed, vector, targets);
+}
+
+async function runPackHealthComposition(
+  manager: PackHealthManager,
+  embed: () => Promise<void>,
+  vector: PackHealthVectorTarget,
+  targets?: { keyword?: PackHealthKeywordTarget; vector?: PackHealthVectorTarget }
+): Promise<void> {
+  if (compositionInFlight !== null) {
+    // Callers join the active composition. The authority listener itself
+    // records a genuine loss/restoration and schedules its retry after this
+    // composition settles; joiners must not manufacture another pass.
+    await compositionInFlight;
+    return;
+  }
+  const composition = (async () => {
+    try {
+      await ensurePackIndexHealth(manager, { ...targets, vector });
+    } catch (error) {
+      console.error('[pack-index-health] health check failed; embedding anyway:', error);
+    }
+    await embed();
+  })();
+  compositionInFlight = composition;
+  try {
+    await composition;
+  } finally {
+    if (compositionInFlight === composition) compositionInFlight = null;
+    const rerun = authorityRetryQueued && !packLifecycleDisposed;
+    authorityRetryQueued = false;
+    if (rerun) void runPackHealthComposition(manager, embed, vector, targets).catch(
+      (error: unknown) => console.warn('[pack-index-health] authority retry failed:', error)
+    );
+  }
 }
