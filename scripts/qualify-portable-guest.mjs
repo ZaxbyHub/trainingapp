@@ -278,12 +278,24 @@ async function runGuest() {
   const guestImage = process.env.TRAININGAPP_GUEST_IMAGE || `${os.hostname()}-${os.release()}`;
   const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
   const cleanupDirs = [stage];
+  // Observed survivor check: any TrainingApp.exe process whose command
+  // line points into OUR candidate/broken dirs is a live member of a tree
+  // this run launched — it must be gone before cleanup can verify.
+  const verifyNoSurvivors = () => {
+    const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $_.CommandLine -like '*${stage.replace(/\\/g, '\\\\')}*' } | Select-Object -ExpandProperty ProcessId`],
+      { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    if (probe.error) return `survivor probe failed: ${probe.error.message}`;
+    const ids = (probe.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return ids.length ? `surviving processes: ${ids.join(', ')}` : null;
+  };
   const cleanup = () => {
-    if (!processTreeTerminated) return { verified: false, mode: 'process-tree + stage removal', detail: 'the app process tree termination was not observed' };
+    const survivorDetail = verifyNoSurvivors();
+    if (survivorDetail) return { verified: false, mode: 'process-tree + stage removal', detail: survivorDetail };
     for (const dir of cleanupDirs) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* retried below */ } }
     const survivors = cleanupDirs.filter((dir) => fs.existsSync(dir));
     if (survivors.length) return { verified: false, mode: 'process-tree + stage removal', detail: `stage removal failed for: ${survivors.join(', ')}` };
-    return { verified: true, mode: 'process-tree + stage removal', detail: 'process tree exited and stage removal verified' };
+    return { verified: true, mode: 'process-tree + stage removal', detail: `all ${launchedPids.length} launched process trees taskkill /T'd, no survivor observed, stage removal verified` };
   };
   const sevenZip = option('--seven-zip') ?? '7z';
   const shx = (args) => {
@@ -317,11 +329,13 @@ async function runGuest() {
   fs.writeFileSync(brokenAsar, writeAsarWithoutModule(asarPath, `node_modules/${requiredDep}`));
   const brokenDigest = await hashFile(brokenAsar);
   if (brokenDigest === digest) fail('broken-copy digest must differ from the joined digest');
-  const brokenLaunch = spawnSync(exe.replace(candidateDir, brokenDir), {
+  const brokenExe = exe.replace(candidateDir, brokenDir);
+  const brokenLaunch = spawnSync(brokenExe, {
     cwd: brokenDir, timeout: 120000, windowsHide: true, encoding: 'utf8',
     env: { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY },
   });
   const brokenText = `${brokenLaunch.stderr || ''}\n${brokenLaunch.stdout || ''}`;
+  if (brokenLaunch.pid) launchedPids.push(brokenLaunch.pid);
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
   if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
@@ -343,7 +357,7 @@ async function runGuest() {
   }
   const userData = path.join(stage, 'userdata');
   let docIdentity = null;
-  let processTreeTerminated = false;
+  const launchedPids = [];
   const steps = [];
   // Connects to the app's CDP endpoint and returns the client. The caller
   // owns the client socket. Pre-start crash rejection: every launch must
@@ -380,7 +394,10 @@ async function runGuest() {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
-      child.kill();
+      if (child.pid) launchedPids.push(child.pid);
+      // Terminate the WHOLE tree: descendants (GPU/utility processes)
+      // would otherwise survive the parent's exit.
+      if (child.pid) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
       const exited = await new Promise((resolve) => {
         const deadline = Date.now() + 15000;
         const poll = () => {
@@ -391,7 +408,6 @@ async function runGuest() {
         poll();
       });
       if (!exited) {
-        child.kill('SIGKILL');
         const killed = await new Promise((resolve) => {
           const deadline = Date.now() + 5000;
           const poll = () => {
@@ -401,9 +417,8 @@ async function runGuest() {
           };
           poll();
         });
-        if (!killed) fail(`qualified app process ${child.pid} did not exit after SIGKILL; process-tree termination unverified`);
+        if (!killed) fail(`qualified app process ${child.pid} did not exit after taskkill /T /F; process-tree termination unverified`);
       }
-      processTreeTerminated = true;
     }
   };
   // Real file import: locate the file input node over CDP and hand it the
