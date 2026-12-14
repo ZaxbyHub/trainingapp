@@ -168,13 +168,18 @@ const WRAPPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'qualify
 // wrapper. The wrapper's OBSERVED EXIT is the tree-termination fact —
 // kill-on-close terminates every member regardless of ancestry (R15
 // final). Node reads JOB-PID:<n> to address the app over CDP.
+let launchCounter = 0;
 const launchInJob = (exe, args, cwd, env) => {
   // Args are quoted per Windows rules by the wrapper's command-line
   // builder; each argument containing spaces MUST be pre-quoted by this
   // caller (the user-data-dir below), matching CreateProcessW semantics.
   const quoted = (args || []).map((arg) => (/\s/.test(arg) ? '"' + arg.replace(/"/g, '\\"') + '"' : arg));
+  // Protocol markers are read from a FLUSHED sidecar file — PowerShell
+  // buffers piped stdout, so markers were observed only at wrapper exit.
+  const protocolFile = path.join(os.tmpdir(), `qualify-job-protocol-${process.pid}-${launchCounter++}.txt`);
+  try { fs.rmSync(protocolFile, { force: true }); } catch { /* fresh */ }
   const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', WRAPPER, '-Exe', exe, '-Arguments', quoted.join(' '), '-WorkingDirectory', cwd],
+    '-File', WRAPPER, '-Exe', exe, '-Arguments', quoted.join(' '), '-WorkingDirectory', cwd, '-ProtocolFile', protocolFile],
     { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   // R22: parse the protocol LINE-BUFFERED (readline) — a chunk boundary can
     // split the PID digits, so partial markers are never committed.
@@ -203,12 +208,29 @@ const launchInJob = (exe, args, cwd, env) => {
     const original = waiter.resolve;
     waiter.resolve = (value) => { clearTimeout(timer); original(value); };
   });
+  const protocolLines = () => {
+    try { return fs.readFileSync(protocolFile, 'utf8').split(/\r?\n/).filter(Boolean); } catch { return []; }
+  };
+  const drainProtocol = () => {
+    for (const line of protocolLines()) {
+      if (lines.includes(line)) continue;
+      lines.push(line);
+      const pidMatch = /^JOB-PID:(\d+)$/.exec(line);
+      if (pidMatch && jobPid === null) jobPid = Number(pidMatch[1]);
+      for (const waiter of [...waiters]) {
+        if (waiter.pattern.test(line)) { waiters.splice(waiters.indexOf(waiter), 1); waiter.resolve(line); }
+      }
+    }
+  };
+  // Poll the sidecar so waitFor() observes markers as they flush.
+  const protocolPoller = setInterval(drainProtocol, 250);
+  child.once('exit', () => { try { clearInterval(protocolPoller); } catch { /* detached */ } drainProtocol(); });
   return {
     child,
-    getPid: () => jobPid,
-    getOutput: () => lines.join('\n'),
+    getPid: () => { drainProtocol(); return jobPid; },
+    getOutput: () => { drainProtocol(); return lines.join('\n'); },
     getErrors: () => errorLines.join('\n'),
-    waitFor,
+    waitFor: (pattern, timeoutMs) => { drainProtocol(); return waitFor(pattern, timeoutMs); },
   };
 };
 const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];

@@ -17,8 +17,16 @@
 param(
   [Parameter(Mandatory = $true)][string]$Exe,
   [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arguments,
-  [Parameter(Mandatory = $true)][string]$WorkingDirectory
+  [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+  [Parameter(Mandatory = $true)][string]$ProtocolFile
 )
+
+# Markers go to a sidecar file flushed per write — PowerShell pipes buffer
+# stdout, so the Node driver cannot rely on timely line delivery (observed:
+# all markers arrived only at wrapper exit).
+function Write-Marker([string]$line) {
+  Add-Content -LiteralPath $ProtocolFile -Value $line -Encoding utf8
+}
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -TypeDefinition @"
@@ -115,7 +123,7 @@ public static class QualifyJob {
     # no descendant can be born outside the job.
     if (-not [QualifyJob]::AssignProcessToJobObject($job, $pi.hProcess)) { throw ('AssignProcessToJobObject failed: ' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
     [QualifyJob]::ResumeThread($pi.hThread) | Out-Null
-    Write-Output "JOB-PID:$($pi.dwProcessId)"
+    Write-Marker "JOB-PID:$($pi.dwProcessId)"
     # Wait for the target to exit (WAIT_OBJECT_0 = 0), 30-minute ceiling.
     $deadline = [DateTime]::UtcNow.AddMinutes(30)
     for (;;) {
@@ -123,16 +131,16 @@ public static class QualifyJob {
       if ($code -eq 0) { break }
       if ([DateTime]::UtcNow -gt $deadline) { throw 'target did not exit within the 30-minute ceiling' }
     }
-    Write-Output 'JOB-APP-EXIT'
+    Write-Marker 'JOB-APP-EXIT'
   } finally {
     # Releasing the last job handle makes the KERNEL terminate every member
     # (any ancestry, any depth) — the observed tree-termination guarantee.
     # Failure is signalled on stdout so the driver can fail closed (R17/R18).
     if (-not [QualifyJob]::CloseHandle($job)) {
-      Write-Output ('JOB-CLOSE-ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+      Write-Marker ('JOB-CLOSE-ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
   }
-  Write-Output 'JOB-DONE'
+  Write-Marker 'JOB-DONE'
 } catch {
   Write-Error ("JOB-WRAPPER-ERROR: " + $_.Exception.Message)
   exit 1
