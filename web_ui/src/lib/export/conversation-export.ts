@@ -16,6 +16,8 @@ export interface ConversationExport {
     timestamp: number;
     sources?: string[];
     images?: Array<{ fileName?: string; mimeType: string }>;
+    stopped?: true;
+    interrupted?: true;
   }>;
 }
 
@@ -30,6 +32,11 @@ export function toConversationExport(messages: ChatMessage[]): ConversationExpor
         role: m.role,
         content: m.content,
         timestamp: m.timestamp,
+        ...(m.role === 'assistant' && m.stopped === true
+          ? { stopped: true as const }
+          : m.role === 'assistant' && m.interrupted === true
+            ? { interrupted: true as const }
+            : {}),
         ...(m.sources && m.sources.length ? { sources: m.sources } : {}),
         ...(m.images && m.images.length
           ? { images: m.images.map((i) => ({ fileName: i.fileName, mimeType: i.mimeType })) }
@@ -55,7 +62,13 @@ export function exportAsMarkdown(messages: ChatMessage[]): string {
     if (m.role === 'system') continue;
     const who = m.role === 'user' ? '## You' : '## Assistant';
     lines.push(who, '');
-    lines.push(m.content.trim() || '_(empty)_', '');
+    // Keep every non-empty message byte-for-byte in the export.
+    lines.push(m.content.length > 0 ? m.content : '_(empty)_');
+    if (m.role === 'assistant') {
+      if (m.stopped === true) lines.push('', '_(Response stopped)_');
+      else if (m.interrupted === true) lines.push('', '_(Response was interrupted)_');
+    }
+    lines.push('');
 
     if (m.images && m.images.length) {
       lines.push(`_Attached: ${m.images.map((i) => i.fileName || i.mimeType).join(', ')}_`, '');

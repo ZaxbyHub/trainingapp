@@ -16,7 +16,8 @@ import {
   readConversationEpoch,
   replayPendingConversationClear,
 } from '../db/conv-protocol';
-import { getProfilePrefix } from '../lib/storage/profile';
+import * as profileStorage from '../lib/storage/profile';
+import { sequenceConversationMutation } from '../lib/chat/save-sequencer';
 import { onSessionCleared, runClearHandlers } from '../lib/session/session-clear';
 
 /** Delay between the last keystroke and the conversation search query. */
@@ -29,6 +30,69 @@ const toSummary = (c: Conversation): ConversationSummary => ({
 });
 import type { ChatMessage } from '../types/chat';
 
+const getProfilePrefix = profileStorage.getProfilePrefix;
+
+export type SaveConversation = (
+  conversationId: string | undefined,
+  messages: ChatMessage[],
+  mode: 'server' | 'wllama',
+  modelUsed: string,
+  onCreate?: (newId: string) => void | boolean
+) => void | Promise<void>;
+
+export interface ConversationSaveScope {
+  save: SaveConversation;
+  isCurrentView(): boolean;
+  /** The store orders scoped saves with the rest of its mutations. */
+  mutationsAreSequenced?: true;
+}
+
+interface CapturedConversationSaveScope {
+  epochPromise: Promise<number>;
+  profilePrefix: string;
+  databaseName?: string;
+  view: ConversationViewIdentity;
+  blockedAtCapture: boolean;
+  allowEpochRebind: boolean;
+}
+
+interface ConversationViewIdentity {
+  localDeleteEpochProof?: LocalDeleteEpochProof;
+}
+
+interface LocalDeleteEpochProof {
+  profilePrefix: string;
+  databaseName?: string;
+  fromEpoch: number;
+  toEpoch: number;
+}
+
+function currentConversationDatabaseName(): string | undefined {
+  try {
+    return profileStorage.getStorageDbNames?.().conversations;
+  } catch {
+    // Older profile test doubles may expose only getProfilePrefix.
+    return undefined;
+  }
+}
+
+function currentStoreBinding(): { profilePrefix: string; databaseName?: string } {
+  return {
+    profilePrefix: getProfilePrefix(),
+    databaseName: currentConversationDatabaseName(),
+  };
+}
+
+function matchesCurrentStore(binding: Pick<CapturedConversationSaveScope, 'profilePrefix' | 'databaseName'>): boolean {
+  try {
+    const current = currentStoreBinding();
+    return current.profilePrefix === binding.profilePrefix &&
+      (binding.databaseName === undefined || current.databaseName === binding.databaseName);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Strip transient UI state from messages before persistence so nothing
  * render-only (the streaming cursor flag) is ever written to IndexedDB.
@@ -40,7 +104,9 @@ function stripTransientFlags(messages: ChatMessage[]): ChatMessage[] {
     // Destructure out isStreaming; keep every other field.
     const { isStreaming: _isStreaming, ...rest } = m;
     void _isStreaming;
-    return rest as ChatMessage;
+    return m.role === 'assistant' && m.isStreaming && !m.stopped
+      ? { ...rest, interrupted: true }
+      : rest;
   });
 }
 
@@ -87,6 +153,7 @@ export function useConversations() {
   const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [bootComplete, setBootComplete] = useState(false);
   const [historyReady, setHistoryReady] = useState(false);
+  const [isSelectingConversation, setIsSelectingConversation] = useState(false);
   const historyReadyRef = useRef(false);
   const pageSize = 50;
   const isInitialized = useRef(false);
@@ -95,6 +162,9 @@ export function useConversations() {
   // generation's onDone/onError) can read the LIVE id for the no-re-point
   // guard (S1) without a stale closure. Kept in sync by the effect below.
   const currentConversationIdRef = useRef<string | undefined>(currentConversationId);
+  const viewIdentityRef = useRef<ConversationViewIdentity>({});
+  const selectionRequestRef = useRef(0);
+  const pendingSelectionRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     currentConversationIdRef.current = currentConversationId;
   }, [currentConversationId]);
@@ -119,6 +189,69 @@ export function useConversations() {
   const bindFreshEpoch = useCallback(() => {
     stateEpochRef.current = readConversationEpoch();
   }, []);
+
+  const replaceViewIdentity = useCallback(() => {
+    viewIdentityRef.current = {};
+  }, []);
+
+  const invalidateCurrentView = useCallback(() => {
+    replaceViewIdentity();
+    selectionRequestRef.current += 1;
+    pendingSelectionRef.current = undefined;
+    setIsSelectingConversation(false);
+  }, [replaceViewIdentity]);
+
+  const captureSaveBinding = useCallback((allowEpochRebind = false): CapturedConversationSaveScope => {
+    const store = currentStoreBinding();
+    return {
+      epochPromise: stateEpochRef.current,
+      profilePrefix: store.profilePrefix,
+      databaseName: store.databaseName,
+      view: viewIdentityRef.current,
+      blockedAtCapture: pendingSelectionRef.current !== undefined,
+      allowEpochRebind,
+    };
+  }, []);
+
+  const isCapturedViewCurrent = useCallback((binding: CapturedConversationSaveScope): boolean => {
+    return !binding.blockedAtCapture &&
+      viewIdentityRef.current === binding.view &&
+      matchesCurrentStore(binding);
+  }, []);
+
+  const resolveCapturedEpoch = useCallback(async (
+    binding: CapturedConversationSaveScope
+  ): Promise<number | undefined> => {
+    if (!matchesCurrentStore(binding)) return undefined;
+    try {
+      const capturedEpoch = await binding.epochPromise;
+      if (!matchesCurrentStore(binding)) return undefined;
+      const currentEpoch = await readConversationEpoch();
+      if (!matchesCurrentStore(binding)) return undefined;
+      if (currentEpoch === capturedEpoch) return capturedEpoch;
+
+      const proof = binding.view.localDeleteEpochProof;
+      if (
+        proof !== undefined &&
+        proof.profilePrefix === binding.profilePrefix &&
+        proof.databaseName === binding.databaseName &&
+        capturedEpoch >= proof.fromEpoch &&
+        capturedEpoch <= proof.toEpoch &&
+        currentEpoch === proof.toEpoch
+      ) {
+        return currentEpoch;
+      }
+    } catch {
+      // The database mutation remains the final gate when the epoch is unreadable.
+      return undefined;
+    }
+    return undefined;
+  }, []);
+
+  const mayRebindCapturedEpoch = useCallback((binding: CapturedConversationSaveScope): boolean => {
+    return binding.allowEpochRebind && stateEpochRef.current === binding.epochPromise &&
+      isCapturedViewCurrent(binding);
+  }, [isCapturedViewCurrent]);
 
   /**
    * Verify `epochPromise` still matches the db at completion: a load that
@@ -259,19 +392,24 @@ export function useConversations() {
   const listGeneration = useRef(0);
 
   // Load conversation list from Dexie on mount
-  const refreshConversations = useCallback(async () => {
+  const refreshConversations = useCallback(async (
+    binding?: Pick<CapturedConversationSaveScope, 'profilePrefix' | 'databaseName'>
+  ) => {
     if (!historyReadyRef.current) return;
+    if (binding !== undefined && !matchesCurrentStore(binding)) return;
     const generation = ++listGeneration.current;
     try {
       const list = await listConversations(0, pageSize);
       const total = await countConversations();
       if (generation !== listGeneration.current) return;
+      if (binding !== undefined && !matchesCurrentStore(binding)) return;
       setConversations(list.map(toSummary));
       setHasMore(list.length < total);
       setPersistenceError(null);
       // Keep an active search in step with renames, deletes and new saves.
       refreshActiveSearch();
     } catch (error) {
+      if (binding !== undefined && !matchesCurrentStore(binding)) return;
       console.error('[useConversations] Failed to load conversations:', error);
       setPersistenceError('Failed to load conversations');
     }
@@ -322,27 +460,27 @@ export function useConversations() {
    *   conversations.ts contract: a stale write is discarded, not errored)
    */
   const renameConversation = useCallback(async (id: string, newTitle: string): Promise<boolean> => {
-    try {
-      const applied = await updateConversation(id, { title: newTitle, updatedAt: Date.now() }, {
-        stateEpoch: await stateEpochRef.current,
-      });
-      if (!applied) {
-        // A peer advance stales this write only. Rebind so the next operation
-        // in this tab does not keep aborting against the pre-advance epoch.
-        bindFreshEpoch();
-        // Stale-state rename after a cross-tab clear: a deliberate silent
-        // no-op (the gate aborted it) — no banner, no success reporting.
+    const binding = captureSaveBinding();
+    const renamed = await sequenceConversationMutation(async () => {
+      const stateEpoch = await resolveCapturedEpoch(binding);
+      if (stateEpoch === undefined || !matchesCurrentStore(binding)) return false;
+      try {
+        const applied = await updateConversation(id, { title: newTitle, updatedAt: Date.now() }, {
+          stateEpoch,
+          profilePrefix: binding.profilePrefix,
+          databaseName: binding.databaseName,
+        });
+        if (applied && isCapturedViewCurrent(binding)) setPersistenceError(null);
+        return applied;
+      } catch (error) {
+        console.error('[useConversations] Failed to rename conversation:', error);
+        if (isCapturedViewCurrent(binding)) setPersistenceError('Failed to rename conversation');
         return false;
       }
-      await refreshConversations();
-      setPersistenceError(null);
-      return true;
-    } catch (error) {
-      console.error('[useConversations] Failed to rename conversation:', error);
-      setPersistenceError('Failed to rename conversation');
-      return false;
-    }
-  }, [refreshConversations, bindFreshEpoch]);
+    });
+    if (renamed) await refreshConversations(binding);
+    return renamed;
+  }, [captureSaveBinding, isCapturedViewCurrent, refreshConversations, resolveCapturedEpoch]);
 
   useEffect(() => {
     if (!isInitialized.current) {
@@ -423,24 +561,61 @@ export function useConversations() {
    */
   const selectConversation = useCallback(async (id: string) => {
     if (!historyReadyRef.current) return;
-    bindFreshEpoch();
-    const epochPromise = stateEpochRef.current;
+    if (currentConversationIdRef.current === id) {
+      if (pendingSelectionRef.current !== undefined) {
+        selectionRequestRef.current += 1;
+        pendingSelectionRef.current = undefined;
+        setIsSelectingConversation(false);
+      }
+      return;
+    }
+    const request = ++selectionRequestRef.current;
+    const viewIdentity = viewIdentityRef.current;
+    pendingSelectionRef.current = request;
+    setIsSelectingConversation(true);
+    const store = currentStoreBinding();
+    const selectionIsCurrent = () =>
+      pendingSelectionRef.current === request &&
+      selectionRequestRef.current === request &&
+      viewIdentityRef.current === viewIdentity &&
+      matchesCurrentStore(store);
+
     try {
-      const conv = await getConversation(id);
-      if (conv) {
-        if (!(await epochStillCurrent(epochPromise))) {
-          await refreshConversations();
-          return;
+      // Reopening a recently interrupted conversation must read after its
+      // admitted terminal save, even when the IndexedDB commit is still held.
+      const loaded = await sequenceConversationMutation(async () => {
+        if (!selectionIsCurrent()) return undefined;
+        const epochPromise = readConversationEpoch();
+        const conv = await getConversation(id);
+        return { conv, epochPromise };
+      });
+      if (!loaded || !selectionIsCurrent()) return;
+      const { conv, epochPromise } = loaded;
+      if (conv && !(await epochStillCurrent(epochPromise))) {
+        if (selectionIsCurrent()) {
+          await refreshConversations(store);
         }
+        return;
+      }
+      if (!selectionIsCurrent()) return;
+      if (conv) {
+        replaceViewIdentity();
+        stateEpochRef.current = epochPromise;
         setCurrentConversationIdBoth(conv.id);
         setCurrentMessages(conv.messages);
       }
       setPersistenceError(null);
     } catch (error) {
+      if (!selectionIsCurrent()) return;
       console.error('[useConversations] Failed to load conversation:', error);
       setPersistenceError('Failed to load conversation');
+    } finally {
+      if (pendingSelectionRef.current === request) {
+        pendingSelectionRef.current = undefined;
+        setIsSelectingConversation(false);
+      }
     }
-  }, [bindFreshEpoch, epochStillCurrent, refreshConversations]);
+  }, [replaceViewIdentity, epochStillCurrent, refreshConversations]);
 
   /**
    * Clear current conversation state to start a new chat. The fresh state
@@ -449,10 +624,11 @@ export function useConversations() {
    * post-clear new chat saves normally.
    */
   const newChat = useCallback(() => {
+    invalidateCurrentView();
     setCurrentConversationIdBoth(undefined);
     setCurrentMessages([]);
     bindFreshEpoch();
-  }, [bindFreshEpoch]);
+  }, [bindFreshEpoch, invalidateCurrentView]);
 
   /**
    * Save messages to Dexie, targeting a SPECIFIC conversation id.
@@ -478,98 +654,141 @@ export function useConversations() {
    *   when a new conversation is created (lets the caller re-point its owning
    *   id + the active conversation atomically).
    */
-  const saveMessages = useCallback(async (
+  const saveMessagesForBinding = useCallback(async (
+    binding: CapturedConversationSaveScope,
     conversationId: string | undefined,
     messages: ChatMessage[],
     mode: 'server' | 'wllama',
     modelUsed: string,
-    onCreate?: (newId: string) => void
-  ) => {
+    onCreate?: (newId: string) => void | boolean
+  ): Promise<void> => {
+    if (binding.blockedAtCapture) return;
     const persisted = stripTransientFlags(messages);
     if (persisted.length === 0) return;
 
-    // The epoch bound to the state that produced this save (R5-3/R6-2) —
-    // captured synchronously BEFORE any await, never re-read mid-save. The
-    // write transaction re-reads the db epoch and aborts on a mismatch, so
-    // a save enqueued before a cross-tab clear is a silent no-op (no
-    // resurrection) and a post-clear save lands.
-    const epochPromise = stateEpochRef.current;
-
-    const now = Date.now();
-    // Preserve an existing conversation's title; only derive for new ones.
-    const existing = conversationId ? await getConversation(conversationId) : undefined;
-
-    // #269 (claim 4 / AC3): a DEFINED id whose record no longer exists (the
-    // owning conversation was deleted mid-stream, then a finalize path saved
-    // under that id) must NOT resurrect it — the old `!conversationId ||
-    // !existing` create branch minted a fresh record and the deleted
-    // conversation reappeared. Return without writing and surface the drop
-    // via persistenceError, so a follow-up send into a deleted conversation
-    // is not silently lost. `conversationId === undefined` (a genuine first
-    // turn) still creates below.
-    if (conversationId !== undefined && !existing) {
-      setPersistenceError('Failed to save conversation');
-      return;
-    }
-
-    const firstUserMsg = persisted.find(m => m.role === 'user');
-    const title = existing?.title ?? (firstUserMsg
-      ? firstUserMsg.content.slice(0, 50) + (firstUserMsg.content.length > 50 ? '...' : '')
-      : 'New conversation');
-
-    try {
-      const stateEpoch = await epochPromise;
-      if (conversationId === undefined) {
-        // Create new conversation
-        const newConv: Conversation = {
-          id: (typeof crypto !== 'undefined' && crypto.randomUUID)
-            ? crypto.randomUUID()
-            : Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-          title,
-          messages: persisted,
-          createdAt: now,
-          updatedAt: now,
-          mode,
-          modelUsed,
-        };
-        const applied = await createConversation(newConv, { stateEpoch });
-        if (!applied) {
-          // Stale-state save (a clear or peer delete moved the epoch): a
-          // deliberate no-op. Rebind so the next stateful write can proceed.
-          bindFreshEpoch();
-          // No onCreate, no re-point, no list refresh — the cleared surface
-          // stays cleared.
-          return;
+    const saved = await sequenceConversationMutation(async (): Promise<boolean> => {
+      if (!matchesCurrentStore(binding)) return false;
+      const stateEpoch = await resolveCapturedEpoch(binding);
+      if (stateEpoch === undefined) {
+        if (mayRebindCapturedEpoch(binding)) bindFreshEpoch();
+        else if (isCapturedViewCurrent(binding)) {
+          setPersistenceError('Conversation history changed. Open a conversation or start a new chat before saving.');
         }
-        // Only re-point the ACTIVE conversation when the caller is still on
-        // the conversation that produced this save (S1 no-re-point guard).
-        // The onCreate callback lets the caller decide whether to adopt the
-        // new id as the owning id for the in-flight stream.
-        onCreate?.(newConv.id);
-        if (currentConversationIdRef.current === conversationId) {
-          setCurrentConversationIdBoth(newConv.id);
-        }
-      } else {
-        // Update existing — strip transient flags and write.
-        const applied = await updateConversation(conversationId, {
-          messages: persisted,
-          updatedAt: now,
-        }, { stateEpoch });
-        if (!applied) {
-          // Stale-state update after a clear or peer delete: no-op, nothing
-          // resurrected. The next write binds the current epoch.
-          bindFreshEpoch();
-          return;
-        }
+        return false;
       }
-      await refreshConversations();
-      setPersistenceError(null);
-    } catch (error) {
-      console.error('[useConversations] Failed to save conversation:', error);
-      setPersistenceError('Failed to save conversation');
-    }
-  }, [refreshConversations, bindFreshEpoch]);
+      if (!matchesCurrentStore(binding)) return false;
 
+      const now = Date.now();
+      const existing = conversationId ? await getConversation(conversationId) : undefined;
+      if (!matchesCurrentStore(binding)) return false;
+
+      // A deleted owner must never be recreated by a terminal save.
+      if (conversationId !== undefined && !existing) {
+        if (isCapturedViewCurrent(binding)) setPersistenceError('Failed to save conversation');
+        return false;
+      }
+
+      const firstUserMsg = persisted.find((message) => message.role === 'user');
+      const title = existing?.title ?? (firstUserMsg
+        ? firstUserMsg.content.slice(0, 50) + (firstUserMsg.content.length > 50 ? '...' : '')
+        : 'New conversation');
+      const storeBinding = {
+        stateEpoch,
+        profilePrefix: binding.profilePrefix,
+        databaseName: binding.databaseName,
+      };
+
+      try {
+        if (conversationId === undefined) {
+          const newConversation: Conversation = {
+            id: (typeof crypto !== 'undefined' && crypto.randomUUID)
+              ? crypto.randomUUID()
+              : Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+            title,
+            messages: persisted,
+            createdAt: now,
+            updatedAt: now,
+            mode,
+            modelUsed,
+          };
+          const applied = await createConversation(newConversation, storeBinding);
+          if (!applied) {
+            if (mayRebindCapturedEpoch(binding)) bindFreshEpoch();
+            return false;
+          }
+          if (!matchesCurrentStore(binding)) return true;
+
+          let callbackAllowsAdoption: boolean | void;
+          try {
+            callbackAllowsAdoption = onCreate?.(newConversation.id);
+          } catch (error) {
+            console.error('[useConversations] Failed to notify created conversation:', error);
+            callbackAllowsAdoption = false;
+          }
+          if (
+            callbackAllowsAdoption !== false &&
+            isCapturedViewCurrent(binding) &&
+            currentConversationIdRef.current === conversationId
+          ) {
+            setCurrentConversationIdBoth(newConversation.id);
+          }
+        } else {
+          const applied = await updateConversation(conversationId, {
+            messages: persisted,
+            updatedAt: now,
+          }, storeBinding);
+          if (!applied) {
+            if (mayRebindCapturedEpoch(binding)) bindFreshEpoch();
+            return false;
+          }
+        }
+      } catch (error) {
+        if (!matchesCurrentStore(binding)) return false;
+        console.error('[useConversations] Failed to save conversation:', error);
+        if (isCapturedViewCurrent(binding)) setPersistenceError('Failed to save conversation');
+        return false;
+      }
+
+      if (isCapturedViewCurrent(binding)) setPersistenceError(null);
+      return true;
+    });
+
+    // Sidebar refresh is intentionally outside the mutation sequencer; a slow
+    // list/search read must not hold up writes to other conversation owners.
+    if (saved) await refreshConversations(binding);
+  }, [
+    bindFreshEpoch,
+    isCapturedViewCurrent,
+    mayRebindCapturedEpoch,
+    refreshConversations,
+    resolveCapturedEpoch,
+    setCurrentConversationIdBoth,
+  ]);
+
+  const saveMessages = useCallback<SaveConversation>((
+    conversationId,
+    messages,
+    mode,
+    modelUsed,
+    onCreate
+  ) => saveMessagesForBinding(
+    captureSaveBinding(true),
+    conversationId,
+    messages,
+    mode,
+    modelUsed,
+    onCreate
+  ), [captureSaveBinding, saveMessagesForBinding]);
+
+  const captureConversationSaveScope = useCallback((): ConversationSaveScope => {
+    const binding = captureSaveBinding();
+    return {
+      save: (conversationId, messages, mode, modelUsed, onCreate) =>
+        saveMessagesForBinding(binding, conversationId, messages, mode, modelUsed, onCreate),
+      isCurrentView: () => isCapturedViewCurrent(binding),
+      mutationsAreSequenced: true,
+    };
+  }, [captureSaveBinding, isCapturedViewCurrent, saveMessagesForBinding]);
   /**
    * Delete a conversation by ID. If the deleted conversation is the current one,
    * clears currentConversationId and currentMessages.
@@ -583,33 +802,63 @@ export function useConversations() {
    *   fires, because nothing actually went wrong)
    */
   const removeConversation = useCallback(async (id: string): Promise<boolean> => {
-    try {
-      const applied = await deleteConversation(id, { stateEpoch: await stateEpochRef.current });
-      if (!applied) {
-        // A peer delete advanced the epoch. Rebind before the next write.
-        bindFreshEpoch();
-        // Stale-state delete after a cross-tab clear: a deliberate silent
-        // no-op (the gate aborted it). The current state is NOT cleared —
-        // clearing would pretend the delete landed — but no error either:
-        // this is the documented benign case, not a failure.
+    const binding = captureSaveBinding();
+    const removesBoundOwner = currentConversationIdRef.current === id;
+    const deleted = await sequenceConversationMutation(async () => {
+      if (!matchesCurrentStore(binding)) return false;
+      const stateEpoch = await resolveCapturedEpoch(binding);
+      if (stateEpoch === undefined) return false;
+      try {
+        let committedEpoch: number | undefined;
+        const applied = await deleteConversation(id, {
+          stateEpoch,
+          profilePrefix: binding.profilePrefix,
+          databaseName: binding.databaseName,
+          onCommittedEpoch: (epoch) => { committedEpoch = epoch; },
+        });
+        if (!matchesCurrentStore(binding)) return applied;
+        if (!applied) return false;
+        const sameView = isCapturedViewCurrent(binding);
+        // The committed edge belongs to the view that admitted this delete.
+        // Navigation can replace the live view while its transaction is open.
+        // Its old turn still owns its final save, provided the target was
+        // unrelated and the transaction proved the exact epoch transition.
+        if (!binding.blockedAtCapture && !removesBoundOwner && committedEpoch === stateEpoch + 1) {
+          const previous = binding.view.localDeleteEpochProof;
+          const contiguous = previous?.toEpoch === stateEpoch &&
+            previous.profilePrefix === binding.profilePrefix &&
+            previous.databaseName === binding.databaseName;
+          binding.view.localDeleteEpochProof = {
+            profilePrefix: binding.profilePrefix,
+            databaseName: binding.databaseName,
+            fromEpoch: contiguous ? previous.fromEpoch : stateEpoch,
+            toEpoch: committedEpoch,
+          };
+        }
+        if (currentConversationIdRef.current === id) {
+          invalidateCurrentView();
+          setCurrentConversationIdBoth(undefined);
+          setCurrentMessages([]);
+          stateEpochRef.current = committedEpoch === undefined
+            ? readConversationEpoch() : Promise.resolve(committedEpoch);
+        } else if (sameView) {
+          stateEpochRef.current = committedEpoch === undefined
+            ? readConversationEpoch() : Promise.resolve(committedEpoch);
+        }
+        if (sameView) setPersistenceError(null);
+        return true;
+      } catch (error) {
+        console.error('[useConversations] Failed to delete conversation:', error);
+        if (isCapturedViewCurrent(binding)) setPersistenceError('Failed to delete conversation');
         return false;
       }
-      // This delete advanced the epoch; subsequent writes in this tab must
-      // bind the new value rather than the pre-delete capture.
-      bindFreshEpoch();
-      if (currentConversationId === id) {
-        setCurrentConversationIdBoth(undefined);
-        setCurrentMessages([]);
-      }
-      await refreshConversations();
-      setPersistenceError(null);
-      return true;
-    } catch (error) {
-      console.error('[useConversations] Failed to delete conversation:', error);
-      setPersistenceError('Failed to delete conversation');
-      return false;
-    }
-  }, [currentConversationId, refreshConversations, bindFreshEpoch]);
+    });
+    if (deleted) await refreshConversations(binding);
+    return deleted;
+  }, [
+    captureSaveBinding, invalidateCurrentView, isCapturedViewCurrent,
+    refreshConversations, resolveCapturedEpoch, setCurrentConversationIdBoth,
+  ]);
 
   /**
    * Reset ALL in-memory conversation state and bind a fresh epoch (the
@@ -617,6 +866,7 @@ export function useConversations() {
    * search, and any in-flight load generation.
    */
   const resetAllConversationState = useCallback(() => {
+    invalidateCurrentView();
     listGeneration.current += 1;
     setConversations([]);
     setCurrentConversationIdBoth(undefined);
@@ -628,7 +878,7 @@ export function useConversations() {
     setSearchTruncated(false);
     setIsSearching(false);
     bindFreshEpoch();
-  }, [bindFreshEpoch, setCurrentConversationIdBoth]);
+  }, [bindFreshEpoch, invalidateCurrentView, setCurrentConversationIdBoth]);
 
   /**
    * Clear EVERY conversation of the active profile (issue #34 item 6p,
@@ -675,6 +925,7 @@ export function useConversations() {
     selectConversation,
     newChat,
     saveMessages,
+    captureConversationSaveScope,
     removeConversation,
     clearAllConversations,
     refreshConversations,
@@ -691,5 +942,6 @@ export function useConversations() {
     isSearching,
     isInitialized: bootComplete,
     historyReady,
+    isSelectingConversation,
   };
 }

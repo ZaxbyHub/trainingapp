@@ -337,6 +337,8 @@ function AppContent() {
     selectConversation,
     newChat,
     saveMessages,
+    captureConversationSaveScope,
+    isSelectingConversation,
     removeConversation,
     renameConversation,
     hasMore,
@@ -489,6 +491,8 @@ function AppContent() {
         messages={currentMessages}
         onMessagesChange={setCurrentMessages}
         onSaveConversation={saveMessages}
+        captureConversationSaveScope={captureConversationSaveScope}
+        isSelectingConversation={isSelectingConversation}
         currentConversationId={currentConversationId}
         setCurrentConversationId={setCurrentConversationId}
         onNewChat={newChat}

@@ -230,7 +230,7 @@ export const ChatInput: React.FC<ChatInputProps> = React.memo(({
 
   const handleSubmit = useCallback(() => {
     const trimmed = value.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed || isLoading || disabled) return;
 
     onSend(trimmed);
     // A sent turn clears the draft everywhere it is mirrored (#267 AC27).
@@ -242,7 +242,7 @@ export const ChatInput: React.FC<ChatInputProps> = React.memo(({
     if (internalTextareaRef.current) {
       internalTextareaRef.current.style.height = 'auto';
     }
-  }, [value, isLoading, onSend, setDisplayed]);
+  }, [value, isLoading, disabled, onSend, setDisplayed]);
 
   /**
    * #267 (AC1-AC3): history recall. Called AFTER the IME guard and BEFORE
@@ -385,6 +385,7 @@ export const ChatInput: React.FC<ChatInputProps> = React.memo(({
           )}
           {isLoading ? (
             <IconButton
+              key="stop"
               icon="square"
               iconSize={16}
               variant="secondary"
@@ -395,6 +396,7 @@ export const ChatInput: React.FC<ChatInputProps> = React.memo(({
             />
           ) : (
             <IconButton
+              key="send"
               icon="arrow-up"
               variant="primary"
               tooltipPlacement="top"

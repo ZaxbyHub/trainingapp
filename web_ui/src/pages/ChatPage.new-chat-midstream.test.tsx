@@ -116,7 +116,7 @@ async function waitForPartialContent(
   );
 }
 
-/** Yields one token, then parks on `gate` (never resolved here). */
+/** Yields one token, then waits for permission to complete. */
 function makeParkingStream(
   gate: { promise: Promise<void>; resolve: () => void },
   token: string
@@ -160,7 +160,8 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
   });
 
   test('clearing to New Chat mid-stream displays an empty thread and the next conversation is created from the new turn only (#269 AC2)', async () => {
-    const gate = makeDeferred();
+    const oldGate = makeDeferred();
+    const newGate = makeDeferred();
     // One token per turn. The mock used to yield the SAME token for every
     // query, which made the assertions depend on whether the NEW turn's own
     // first token had been flushed inside a ~16 ms window - a racy assertion
@@ -172,8 +173,13 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
 
     const orchestrator = { query: vi.fn() };
     vi.mocked(ragModule.RAGOrchestrator).mockImplementation(function () { return orchestrator as unknown as ragModule.RAGOrchestrator; });
-    orchestrator.query.mockImplementation(makeParkingStream(gate, PARTIAL_TOKEN_B));
-    orchestrator.query.mockImplementationOnce(makeParkingStream(gate, PARTIAL_TOKEN_A));
+    orchestrator.query.mockImplementation(makeParkingStream(newGate, PARTIAL_TOKEN_B));
+    orchestrator.query.mockImplementationOnce(async function* (): AsyncGenerator<RAGEvent> {
+      yield { type: 'token', data: PARTIAL_TOKEN_A };
+      await oldGate.promise;
+      yield { type: 'token', data: 'STALE-FINAL-CHUNK' };
+      yield { type: 'complete', data: { answer: 'STALE-FINAL-CHUNK', sources: [], chunks: [], grounding: 'grounded' } };
+    });
 
     const onSaveConversation = vi.fn();
     const setCurrentConversationId = vi.fn();
@@ -277,5 +283,45 @@ describe('ChatPage #269 AC2: New Chat mid-stream keeps the cleared view empty an
       created.some((c) => c.includes('A-QUESTION') || c.includes(PARTIAL_TOKEN_A)),
       'the created conversation must not start from A\'s old thread'
     ).toBe(false);
+
+    await act(async () => {
+      await waitForPartialContent(() => view.messages, PARTIAL_TOKEN_B);
+      oldGate.resolve();
+      await flushRafFrames(2);
+    });
+    expect(view.messages[1]).toMatchObject({ content: PARTIAL_TOKEN_B, isStreaming: true });
+    expect(JSON.stringify(onSaveConversation.mock.calls)).not.toContain('STALE-FINAL-CHUNK');
+    await act(async () => {
+      newGate.resolve();
+      await flushRafFrames(2);
+    });
+    expect(view.messages[1].content).toBe(PARTIAL_TOKEN_B);
+    expect(view.messages[1].isStreaming).toBeUndefined();
   });
+
+  test('retains the current draft while a history selection disables the composer', async () => {
+    const save = vi.fn();
+    const props = {
+      messages: [],
+      onMessagesChange: vi.fn(),
+      onSaveConversation: save,
+      currentConversationId: 'current',
+      setCurrentConversationId: vi.fn(),
+      onNewChat: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    const { rerender } = render(<ChatPage {...props} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'unsent question' } });
+    rerender(<ChatPage {...props} isSelectingConversation />);
+
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /send message/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+    expect(save).not.toHaveBeenCalled();
+
+    rerender(<ChatPage {...props} />);
+    expect(screen.getByRole('textbox')).toHaveValue('unsent question');
+    expect(screen.getByRole('button', { name: /send message/i })).toBeEnabled();
+  });
+
 });

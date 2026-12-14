@@ -140,7 +140,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
 
   if (message.role === 'user') {
     return (
-      <div className="chat-msg chat-msg--user" data-role="user">
+      <div className="chat-msg chat-msg--user" data-role="user" data-message-id={message.id}>
         <div className="chat-msg__bubble">
           <div className="chat-msg__text">{message.content}</div>
           {message.images && message.images.length > 0 && (
@@ -174,7 +174,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
 
   // Assistant message — full-width prose on the canvas (no card).
   return (
-    <div className="chat-msg chat-msg--assistant" data-role="assistant">
+    <div className="chat-msg chat-msg--assistant" data-role="assistant" data-message-id={message.id}>
       {message.abstain ? (
         // F2: distinct abstention state. The pipeline deliberately did NOT
         // answer because it found no usable evidence, so we never show the
