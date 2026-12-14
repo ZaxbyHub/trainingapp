@@ -720,6 +720,55 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
+    '[PR455/#411] a bare index alias cannot hide a different qualified manifest model from a populated store',
+    { timeout: 120_000 },
+    async () => {
+      const { PackManagerError } = await loadModules();
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const owner = await buildAndUnpackPack('ac2-org-a-owner', '1.0.0', 'qualified store owner');
+      tamperManifestModel(owner, 'org-a/hash');
+      tamperIndexModel(owner, 'org-a/hash');
+      await manager.install(owner);
+
+      const beforeWrites = count(db, 'SELECT total_changes() AS n');
+      const conflicting = await buildAndUnpackPack('ac2-org-b-conflict', '1.0.0', 'qualified namespace conflict');
+      tamperManifestModel(conflicting, 'org-b/hash');
+      tamperIndexModel(conflicting, 'hash');
+      await expect(manager.install(conflicting)).rejects.toThrow(PackManagerError);
+
+      expect(count(db, 'SELECT total_changes() AS n')).toBe(beforeWrites);
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('org-a/hash');
+    },
+  );
+
+  itReal(
+    '[PR455/#411] a bare install replaces a stale qualified stamp after removing the last pack',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const qualified = await buildAndUnpackPack('ac2-qualified-last-pack', '1.0.0', 'qualified last pack');
+      tamperManifestModel(qualified, 'org-a/hash');
+      tamperIndexModel(qualified, 'org-a/hash');
+      await manager.install(qualified);
+
+      await manager.remove('ac2-qualified-last-pack');
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(0);
+
+      const bare = await buildAndUnpackPack('ac2-bare-after-remove', '1.0.0', 'bare model after removal');
+      await manager.install(bare);
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('hash');
+    },
+  );
+
+  itReal(
     '[AC2] a prebuilt install refuses an index without a model stamp',
     { timeout: 120_000 },
     async () => {

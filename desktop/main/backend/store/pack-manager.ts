@@ -1158,6 +1158,14 @@ export class PackManager {
       | { value: string }
       | undefined;
     const storedChunkCount = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
+    if (storedChunkCount.n === 0) {
+      // This gate runs at the start of the lifecycle transaction. A stale
+      // qualified stamp can remain after the last pack is removed, so an
+      // empty store must adopt the incoming model before any new vectors are
+      // written (and before stampIncomingModelLocked preserves a bare alias).
+      this.stmt("INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model_id', ?)").run(incomingModel);
+      return;
+    }
     if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
       throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
     }
@@ -1402,10 +1410,14 @@ export class PackManager {
           `prebuilt index embedding_dims ${String(dimsRaw)} does not match store dims ${this.store.dims}; refusing install`,
         );
       }
-      const modelId = meta('embedding_model_id') ?? '';
-      if (modelId.trim().length === 0 || !modelIdMatches(modelId, manifest.embedding.model_id)) {
-        throw new PackManagerError(`prebuilt index embedding model '${modelId}' does not match manifest model '${manifest.embedding.model_id}'`);
+      const indexModelId = meta('embedding_model_id') ?? '';
+      if (indexModelId.trim().length === 0 || !modelSpaceMatches(indexModelId, manifest.embedding.model_id)) {
+        throw new PackManagerError(`prebuilt index embedding model '${indexModelId}' does not match manifest model '${manifest.embedding.model_id}'`);
       }
+      // A basename in either source may alias a qualified id in the other.
+      // Retain the qualified spelling in ImportedPrebuilt so store gates and
+      // provenance stamps do not discard the namespace that identifies vectors.
+      const modelId = indexModelId.includes('/') ? indexModelId : manifest.embedding.model_id;
       const storeModelRow = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
         | { value: string }
         | undefined;
