@@ -119,53 +119,41 @@ const filesOf = (node, prefix, acc = []) => {
 // recomputed, so the removed module's bytes are genuinely absent.
 const writeAsarWithoutModule = (asarPath, removePrefix) => {
   const { buffer, jsonSize, directory } = readAsarDirectory(asarPath);
-  const original = filesOf(directory, '');
+  // Byte-order path sort: depth-first traversal of the rebuilt tree then
+  // matches the payload append order exactly, so every header offset is the
+  // offset of its own bytes.
+  const original = filesOf(directory, '')
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const payloadFiles = original
     .filter((file) => !file.path.startsWith(removePrefix))
     .map((file) => ({
       path: file.path,
+      entry: file.entry,
       data: buffer.subarray(16 + jsonSize + file.offset, 16 + jsonSize + file.offset + file.size),
-    }))
-    .sort((a, b) => a.path.localeCompare(b.path));
-  // Keep ORIGINAL entry metadata (offset overwritten below); unpacked/link
-  // flags ride along via filesOf's `entry` reference.
-  const rebuild = {};
-  const sizes = new Map();
-  for (const file of payloadFiles) sizes.set(file.path, file.data.length);
-  const buildNode = (node, prefix) => {
-    const out = { files: {} };
-    for (const file of original) {
-      if (!file.path.startsWith(prefix ? `${prefix}/` : '')) continue;
-      const rest = file.path.slice(prefix ? prefix.length + 1 : 0);
-      if (rest.includes('/')) continue;
-      const clone = JSON.parse(JSON.stringify(file.entry));
-      if (sizes.has(file.path)) { clone.size = sizes.get(file.path); clone.offset = '0'; }
-      out.files[rest] = clone;
-    }
-    for (const file of original) {
-      const rest = file.path.slice(prefix ? prefix.length + 1 : 0);
-      if (!rest.includes('/')) continue;
-      const top = rest.split('/')[0];
-      if (!out.files[top]) out.files[top] = buildNode(node, prefix ? `${prefix}/${top}` : top);
-    }
-    return out;
-  };
-  const tree = buildNode(directory, '');
+    }));
+  const offsets = new Map();
   let offset = 0;
-  const assign = (node) => {
-    for (const child of Object.values(node.files ?? {})) {
-      if (child.files) assign(child);
-      else if (typeof child.offset === 'string' && child.offset === '0') { child.offset = String(offset); offset += child.size; }
-    }
-  };
-  assign(tree);
-  const json = JSON.stringify(tree);
+  for (const file of payloadFiles) { offsets.set(file.path, offset); offset += file.data.length; }
+  // Build the directory SOLELY from retained entries (removed entries cannot
+  // reappear), cloning each original entry's metadata (unpacked/link flags)
+  // and stamping the new size/offset.
+  const rebuild = { files: {} };
+  for (const file of payloadFiles) {
+    const parts = file.path.split('/');
+    let node = rebuild;
+    for (const part of parts.slice(0, -1)) node = (node[part] ??= { files: {} });
+    const clone = JSON.parse(JSON.stringify(file.entry));
+    clone.size = file.data.length;
+    clone.offset = String(offsets.get(file.path));
+    node[parts.at(-1)] = clone;
+  }
+  const json = JSON.stringify(rebuild);
   const jsonPadded = json.length + ((4 - (json.length % 4)) % 4);
   const pickle = Buffer.alloc(8 + 8 + jsonPadded);
-  pickle.writeUInt32LE(4, 0);                    // payload size of the size pickle
-  pickle.writeUInt32LE(jsonPadded + 8, 4);       // header pickle payload
-  pickle.writeUInt32LE(jsonPadded + 4, 8);       // string pickle payload
-  pickle.writeUInt32LE(json.length, 12);         // JSON length (payload at 16 + jsonPadded, matching the reader)
+  pickle.writeUInt32LE(4, 0);
+  pickle.writeUInt32LE(jsonPadded + 8, 4);
+  pickle.writeUInt32LE(jsonPadded + 4, 8);
+  pickle.writeUInt32LE(json.length, 12);
   Buffer.from(json, 'utf8').copy(pickle, 16);
   return Buffer.concat([pickle, ...payloadFiles.map((file) => file.data)]);
 };
@@ -206,12 +194,17 @@ class CdpClient {
           if (end < 0) return;
           const head = buffer.subarray(0, end).toString('utf8');
           if (!/ 101 /.test(head.split('\r\n')[0])) { fail(`cdp upgrade refused: ${head.split('\r\n')[0]}`); return; }
-          buffer = buffer.subarray(end + 4);
+          const remainder = buffer.subarray(end + 4);
+          buffer = Buffer.alloc(0);
           stage = 1;
           client = new CdpClient(socket);
           resolve(client);
+          if (remainder.length) client.onData(remainder);
+        } else if (stage === 1 && client) {
+          const chunk = buffer;
+          buffer = Buffer.alloc(0);
+          client.onData(chunk);
         }
-        if (stage === 1 && client) client.onData(buffer);
       });
     });
   }
@@ -393,7 +386,17 @@ async function runGuest() {
         };
         poll();
       });
-      if (child.exitCode === null) child.kill('SIGKILL');
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => {
+          const deadline = Date.now() + 5000;
+          const poll = () => {
+            if (child.exitCode !== null || Date.now() > deadline) resolve();
+            else setTimeout(poll, 200);
+          };
+          poll();
+        });
+      }
     }
   };
   // Real file import: locate the file input node over CDP and hand it the
@@ -477,8 +480,12 @@ async function runGuest() {
   });
   assertOfflineAndClean(candidateDir, userData, 'first-use');
   if (importDocument && !docIdentity?.docId) fail('first-use must record the imported document identity and search key');
-  await withApp('returning-fast', async (client) => client.evaluate(askScript('Fast', 'return')));
-  await withApp('returning-quality', async (client) => client.evaluate(askScript('Quality', 'return')));
+  // The returning renderer is a NEW process: inject the observed first-use
+  // identity into it BEFORE the returning script reads it.
+  if (!docIdentity?.docId) fail('returning steps require the first-use identity');
+  const injectIdentity = (client) => client.evaluate(`window.__qualificationDocIdentity = ${JSON.stringify(docIdentity)}; true`);
+  await withApp('returning-fast', async (client) => { await injectIdentity(client); return client.evaluate(askScript('Fast', 'return')); });
+  await withApp('returning-quality', async (client) => { await injectIdentity(client); return client.evaluate(askScript('Quality', 'return')); });
   assertOfflineAndClean(candidateDir, userData, 'returning');
   // (R10) cleanup happens in the finally below; the record's cleanup fields
   // are filled from the OBSERVED result, never asserted ahead of it.
@@ -496,12 +503,10 @@ async function runGuest() {
     attemptedAt: new Date().toISOString(),
   };
   validatePortableAttempt(record, { expectedDigest: digest, expectedHead: head });
-  let cleanupObserved;
-  try {
-    cleanupObserved = cleanup();
-  } catch (error) {
+  const cleanupObserved = cleanup();
+  if (!cleanupObserved.verified) {
     // A cleanup failure must never leave a positive receipt behind.
-    console.error(`qualify-portable-guest: cleanup failed; no receipt published (${error instanceof Error ? error.message : error})`);
+    console.error(`qualify-portable-guest: cleanup did not verify; no receipt published (${cleanupObserved.detail})`);
     process.exitCode = 1;
     return;
   }
@@ -541,7 +546,17 @@ if (validateFile) {
     process.exitCode = 1;
   }
 } else if (process.argv.includes('--run')) {
-  runGuest().catch((error) => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });
+  runGuest().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+    // Failure paths must not leave the staged extraction behind.
+    try {
+      const archive = path.resolve(option('--archive') ?? '');
+      const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
+      if (stage && fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
+      void archive;
+    } catch { /* best effort; the failure is already reported */ }
+  });
 } else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   console.error('usage: node scripts/qualify-portable-guest.mjs --validate <attempt.json> | --run --archive <candidate.7z> --head <commit> [--document <path>]');
   process.exitCode = 2;
