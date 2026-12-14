@@ -436,8 +436,15 @@ async function runGuest() {
   const brokenErrFile = path.join(stage, 'broken-copy-stderr.txt');
   console.error(`qualify-portable-guest: broken-copy leg starting (brokenExe=${brokenExe})`);
   const cmdExe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'cmd.exe');
+  // A static .cmd file keeps the redirect OUT of any layered command-line
+  // parsing: the crash text lands in brokenErrFile even while an error
+  // dialog hangs the process.
+  const brokenRunCmd = path.join(stage, 'broken-run.cmd');
+  const brokenExeBack = brokenExe.split('/').join('\\');
+  const brokenErrBack = brokenErrFile.split('/').join('\\');
+  fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExeBack}" 2> "${brokenErrBack}"\r\n`);
   const brokenJob = launchInJob(cmdExe,
-    ['/c', '"' + brokenExe.split('/').join('\\') + '" 2> "' + brokenErrFile.split('/').join('\\') + '"'],
+    ['/c', brokenRunCmd.split('/').join('\\')],
     brokenDir,
     { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
   // A corrupt-asar Electron launch may sit on an error dialog instead of
@@ -446,6 +453,8 @@ async function runGuest() {
   const brokenPid = brokenJob.getPid();
   const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 30000);
   if (!appExit && brokenPid) {
+    // The crash text is already on disk even if an error dialog hangs the
+    // process — tree-kill the observed root so the wrapper can complete.
     spawnSync('taskkill', ['/PID', String(brokenPid), '/T', '/F'], { windowsHide: true });
   }
   const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
