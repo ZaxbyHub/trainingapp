@@ -263,7 +263,8 @@ const verifyRuntimeDependencies = () => {
       // ancestor: Node does not search node_modules/@scope/node_modules.
       const isScopedUnderNodeModules = (dir) => {
         const cut = dir.lastIndexOf('/');
-        return cut > 0 && dir.slice(0, cut).endsWith('/node_modules') && dir.slice(cut + 1).startsWith('@');
+        const parent = dir.slice(0, cut);
+        return (parent === 'node_modules' || parent.endsWith('/node_modules')) && dir.slice(cut + 1).startsWith('@');
       };
       const resolvePackageDir = (depName, fromDir) => {
         let base = fromDir;

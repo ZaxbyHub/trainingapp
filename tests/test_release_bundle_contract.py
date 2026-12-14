@@ -405,6 +405,36 @@ def test_checker_rejects_invalid_node_modules_lookup_candidate(tmp_path: Path):
     result = _check(root)
     assert result.returncode == 0, result.stderr
 
+    # Negative scoped-root control: a scoped requiring package must NOT pull
+    # its dependency from node_modules/@scope/node_modules/b (Node never
+    # searches that location), but must still resolve it hoisted.
+    files["package.json"] = json.dumps(
+        {"main": "dist/main.js", "dependencies": {"@scope/pkg": "1"}}
+    ).encode()
+    for key in [k for k in files if k.startswith("node_modules/a/")]:
+        del files[key]
+    files["node_modules/@scope/pkg/package.json"] = json.dumps(
+        {"name": "@scope/pkg", "main": "index.js", "dependencies": {"b": "1"}}
+    ).encode()
+    files["node_modules/@scope/pkg/index.js"] = b"module.exports = true;"
+    files["node_modules/@scope/node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/@scope/node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "module b" in result.stderr
+
+    # Positive scoped control: hoisted resolution from the scoped package.
+    files["node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 0, result.stderr
+
 
 def test_checker_source_pins_runtime_resolution_legs():
     source = _code(CHECKER.read_text(encoding="utf-8"))
