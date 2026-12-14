@@ -413,7 +413,14 @@ async function runGuest() {
     ['/c', '"' + brokenExe + '" 2> "' + brokenErrFile + '"'],
     brokenDir,
     { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
-  const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 120000);
+  // A corrupt-asar Electron launch may sit on an error dialog instead of
+  // exiting: give it a short window, then tree-kill the observed app root so
+  // the wrapper can complete its protocol (still fail-closed on the marker).
+  const brokenPid = brokenJob.getPid();
+  const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 30000);
+  if (!appExit && brokenPid) {
+    spawnSync('taskkill', ['/PID', String(brokenPid), '/T', '/F'], { windowsHide: true });
+  }
   const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
   const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
   if (closeErr) fail(`broken-copy job handle release failed (${closeErr}); tree termination unverified`);
