@@ -790,6 +790,45 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
+    '[AC2] bare rebuild and prebuilt aliases retain qualified store provenance',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const stamp = () => (db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+        { value: string }).value;
+      const first = await buildAndUnpackPack('ac2-namespace-a', '1.0.0', 'qualified first pack');
+      tamperIndexModel(first, 'org-a/hash');
+      tamperManifestModel(first, 'org-a/hash');
+      await manager.install(first);
+      expect(stamp()).toBe('org-a/hash');
+
+      const rebuildAlias = await buildAndUnpackPack('ac2-bare-rebuild', '1.0.0', 'bare rebuild alias');
+      stripIndex(rebuildAlias);
+      await manager.install(rebuildAlias);
+      expect(stamp()).toBe('org-a/hash');
+
+      const prebuiltAlias = await buildAndUnpackPack('ac2-bare-prebuilt', '1.0.0', 'bare prebuilt alias');
+      await manager.install(prebuiltAlias);
+      expect(stamp()).toBe('org-a/hash');
+      const before = {
+        docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
+        chunks: count(db, 'SELECT COUNT(*) AS n FROM chunks'),
+        packs: count(db, 'SELECT COUNT(*) AS n FROM packs'),
+      };
+
+      const foreign = await buildAndUnpackPack('ac2-namespace-b', '1.0.0', 'foreign qualified pack');
+      tamperIndexModel(foreign, 'org-b/hash');
+      tamperManifestModel(foreign, 'org-b/hash');
+      await expect(manager.install(foreign)).rejects.toThrow(/embedding model/i);
+      expect(stamp()).toBe('org-a/hash');
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBe(before.docs);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(before.chunks);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs);
+    },
+  );
+
+  itReal(
     '[AC2] an empty store adopts the model declared by the first prebuilt index',
     { timeout: 120_000 },
     async () => {

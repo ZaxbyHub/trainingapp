@@ -1166,6 +1166,20 @@ export class PackManager {
     }
   }
 
+  /** A bare alias may use a qualified store model, but must not erase its
+   * namespace: a later pack with another qualified ID would then look equal. */
+  private stampIncomingModelLocked(incomingModel: string): void {
+    const stored = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+      | { value: string }
+      | undefined;
+    if (
+      stored?.value.includes('/') &&
+      !incomingModel.includes('/') &&
+      modelSpaceMatches(stored.value, incomingModel)
+    ) return;
+    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(incomingModel);
+  }
+
   /** Release `claimant`'s claim on a doc and delete its live content only
    * when NO other claimant remains (#278): chunks + embeddings + fts + links
    * + the docs row (chunk cascade mirrors ingest/pipeline.ts; the docs row is
@@ -1264,7 +1278,7 @@ export class PackManager {
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
     }
-    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(this.embedder.modelId);
+    this.stampIncomingModelLocked(this.embedder.modelId);
     return storeDocIdBySha;
   }
 
@@ -1314,7 +1328,7 @@ export class PackManager {
     }
     // Stamp the model the SHIPPED index was built with (never this.embedder's):
     // meta must describe where the stored vectors came from.
-    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(imported.modelId);
+    this.stampIncomingModelLocked(imported.modelId);
     return storeDocIdBySha;
   }
 
