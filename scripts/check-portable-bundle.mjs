@@ -252,11 +252,26 @@ const verifyRuntimeDependencies = () => {
       // package's directory: a dependency may resolve nested
       // (node_modules/a/node_modules/b) rather than hoisted (node_modules/b),
       // and distinct instances are distinct identities.
+      // Node's LOAD_NODE_MODULES: walk the ancestor chain of the requiring
+      // package dir and take <ancestor>/node_modules/<dep> for every ancestor
+      // EXCEPT those named node_modules and those whose parent is node_modules
+      // (scoped-package dirs) — this is exactly the chain require() searches,
+      // so no invalid candidate (e.g. node_modules/node_modules/<dep>) can be
+      // accepted.
+      const isSkipDir = (dir) => dir === 'node_modules' || dir.endsWith('/node_modules');
+      // A scoped dir (@scope) directly under node_modules is never a lookup
+      // ancestor: Node does not search node_modules/@scope/node_modules.
+      const isScopedUnderNodeModules = (dir) => {
+        const cut = dir.lastIndexOf('/');
+        return cut > 0 && dir.slice(0, cut).endsWith('/node_modules') && dir.slice(cut + 1).startsWith('@');
+      };
       const resolvePackageDir = (depName, fromDir) => {
         let base = fromDir;
         for (;;) {
-          const candidate = base ? `${base}/node_modules/${depName}` : `node_modules/${depName}`;
-          if (asarHasFile(`${candidate}/package.json`)) return candidate;
+          if (!isSkipDir(base) && !isScopedUnderNodeModules(base)) {
+            const candidate = base ? `${base}/node_modules/${depName}` : `node_modules/${depName}`;
+            if (asarHasFile(`${candidate}/package.json`)) return candidate;
+          }
           const next = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
           if (next === base) return null;
           base = next;

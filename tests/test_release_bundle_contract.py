@@ -365,6 +365,47 @@ def test_checker_rejects_malformed_asar(tmp_path: Path):
     assert result.returncode == 1 and "invalid asar archive" in result.stderr
 
 
+def test_checker_rejects_invalid_node_modules_lookup_candidate(tmp_path: Path):
+    """Node never searches node_modules/node_modules/<dep>; a dependency that
+    exists ONLY at that invalid location must be rejected, and a dependency
+    nested at node_modules/a/node_modules/b must be accepted."""
+    root = _synthetic_bundle(tmp_path)
+    files = {
+        "package.json": json.dumps(
+            {"main": "dist/main.js", "dependencies": {"b": "1"}}
+        ).encode(),
+        "dist/main.js": b"module.exports = true;",
+        # The ONLY 'b' copy sits at the invalid node_modules/node_modules/b
+        # location: Node cannot resolve it from the application root, so the
+        # gate must reject instead of accepting the stray nested copy.
+        "node_modules/node_modules/b/package.json": json.dumps(
+            {"name": "b", "main": "index.js"}
+        ).encode(),
+        "node_modules/node_modules/b/index.js": b"module.exports = true;",
+    }
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 1, result.stderr
+    assert "module b" in result.stderr
+
+    # Positive control: the same package nested under a real requiring package
+    # resolves (nested instance accepted), while the invalid copy stays absent.
+    files["package.json"] = json.dumps(
+        {"main": "dist/main.js", "dependencies": {"a": "1"}}
+    ).encode()
+    files["node_modules/a/package.json"] = json.dumps(
+        {"name": "a", "main": "index.js", "dependencies": {"b": "1"}}
+    ).encode()
+    files["node_modules/a/index.js"] = b"module.exports = true;"
+    files["node_modules/a/node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/a/node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 0, result.stderr
+
+
 def test_checker_source_pins_runtime_resolution_legs():
     source = _code(CHECKER.read_text(encoding="utf-8"))
     for pin in [
