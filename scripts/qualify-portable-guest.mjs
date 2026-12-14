@@ -110,7 +110,7 @@ const filesOf = (node, prefix, acc = []) => {
   for (const [name, child] of Object.entries(node.files ?? {})) {
     const p = prefix ? `${prefix}/${name}` : name;
     if (child.files) filesOf(child, p, acc);
-    else acc.push({ path: p, offset: Number(child.offset), size: child.size });
+    else acc.push({ path: p, offset: Number(child.offset), size: child.size, entry: child });
   }
   return acc;
 };
@@ -127,22 +127,45 @@ const writeAsarWithoutModule = (asarPath, removePrefix) => {
       data: buffer.subarray(16 + jsonSize + file.offset, 16 + jsonSize + file.offset + file.size),
     }))
     .sort((a, b) => a.path.localeCompare(b.path));
-  // Rebuild a nested directory object for the header, with payload offsets.
+  // Keep ORIGINAL entry metadata (offset overwritten below); unpacked/link
+  // flags ride along via filesOf's `entry` reference.
   const rebuild = {};
+  const sizes = new Map();
+  for (const file of payloadFiles) sizes.set(file.path, file.data.length);
+  const buildNode = (node, prefix) => {
+    const out = { files: {} };
+    for (const file of original) {
+      if (!file.path.startsWith(prefix ? `${prefix}/` : '')) continue;
+      const rest = file.path.slice(prefix ? prefix.length + 1 : 0);
+      if (rest.includes('/')) continue;
+      const clone = JSON.parse(JSON.stringify(file.entry));
+      if (sizes.has(file.path)) { clone.size = sizes.get(file.path); clone.offset = '0'; }
+      out.files[rest] = clone;
+    }
+    for (const file of original) {
+      const rest = file.path.slice(prefix ? prefix.length + 1 : 0);
+      if (!rest.includes('/')) continue;
+      const top = rest.split('/')[0];
+      if (!out.files[top]) out.files[top] = buildNode(node, prefix ? `${prefix}/${top}` : top);
+    }
+    return out;
+  };
+  const tree = buildNode(directory, '');
   let offset = 0;
-  for (const file of payloadFiles) {
-    const parts = file.path.split('/');
-    let node = rebuild;
-    for (const part of parts.slice(0, -1)) node = (node[part] ??= { files: {} }).files;
-    node[parts.at(-1)] = { size: file.data.length, offset: String(offset) };
-    offset += file.data.length;
-  }
-  const json = JSON.stringify({ files: rebuild });
-  const padding = json.length % 4 ? 4 - (json.length % 4) : 0;
-  const pickle = Buffer.alloc(16 + json.length + padding);
-  pickle.writeUInt32LE(json.length + 8, 4);
-  pickle.writeUInt32LE(json.length + 4, 8);
-  pickle.writeUInt32LE(json.length, 12);
+  const assign = (node) => {
+    for (const child of Object.values(node.files ?? {})) {
+      if (child.files) assign(child);
+      else if (typeof child.offset === 'string' && child.offset === '0') { child.offset = String(offset); offset += child.size; }
+    }
+  };
+  assign(tree);
+  const json = JSON.stringify(tree);
+  const jsonPadded = json.length + ((4 - (json.length % 4)) % 4);
+  const pickle = Buffer.alloc(8 + 8 + jsonPadded);
+  pickle.writeUInt32LE(4, 0);                    // payload size of the size pickle
+  pickle.writeUInt32LE(jsonPadded + 8, 4);       // header pickle payload
+  pickle.writeUInt32LE(jsonPadded + 4, 8);       // string pickle payload
+  pickle.writeUInt32LE(json.length, 12);         // JSON length (payload at 16 + jsonPadded, matching the reader)
   Buffer.from(json, 'utf8').copy(pickle, 16);
   return Buffer.concat([pickle, ...payloadFiles.map((file) => file.data)]);
 };
@@ -188,11 +211,41 @@ class CdpClient {
           client = new CdpClient(socket);
           resolve(client);
         }
-        if (stage === 1 && client) client.onData(buffer.subarray(0, buffer.length)); // simplified: frames parsed incrementally below
+        if (stage === 1 && client) client.onData(buffer);
       });
     });
   }
-  onData() {} // frame parsing implemented in send()
+  onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      if (this.buffer.length < 2) return;
+      const len = this.buffer.readUInt8(1) & 0x7f;
+      let offset = 2;
+      let length = len;
+      if (len === 126) { if (this.buffer.length < 4) return; length = this.buffer.readUInt16BE(2); offset = 4; }
+      else if (len === 127) { if (this.buffer.length < 10) return; length = Number(this.buffer.readBigUInt64BE(2)); offset = 10; }
+      if (this.buffer.length < offset + length) return;
+      const payload = this.buffer.subarray(offset, offset + length).toString('utf8');
+      this.buffer = this.buffer.subarray(offset + length);
+      let message;
+      try { message = JSON.parse(payload); } catch { continue; }
+      if (message.id && this.pending.has(message.id)) {
+        const pending = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        if (message.error) pending.reject(new Error(`cdp error: ${message.error.message ?? JSON.stringify(message.error)}`));
+        else pending.resolve(message.result);
+      }
+    }
+  }
+  send(method, params = {}, sessionId) {
+    const id = this.nextId++;
+    const frame = this.encodeFrame(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    this.socket.write(frame);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`cdp ${method} timed out`)); }, READ_TIMEOUT_MS);
+      this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject });
+    });
+  }
   send(method, params = {}, sessionId) {
     const id = this.nextId++;
     const frame = this.encodeFrame(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -233,7 +286,9 @@ async function runGuest() {
   const cleanupDirs = [stage];
   const cleanup = () => {
     for (const dir of cleanupDirs) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* retried below */ } }
-    for (const dir of cleanupDirs) if (fs.existsSync(dir)) fail('stage cleanup could not be verified');
+    const survivors = cleanupDirs.filter((dir) => fs.existsSync(dir));
+    if (survivors.length) return { verified: false, mode: 'process-tree + stage removal', detail: `stage removal failed for: ${survivors.join(', ')}` };
+    return { verified: true, mode: 'process-tree + stage removal', detail: 'stage removal verified' };
   };
   const sevenZip = option('--seven-zip') ?? '7z';
   const shx = (args) => {
@@ -294,58 +349,99 @@ async function runGuest() {
   const userData = path.join(stage, 'userdata');
   let docIdentity = null;
   const steps = [];
-  const evaluateInApp = async (child, expression) => {
+  // Connects to the app's CDP endpoint and returns the client. The caller
+  // owns the client socket. Pre-start crash rejection: every launch must
+  // reach this endpoint within the window or the run fails.
+  const connectToApp = async (child) => {
     const portFile = path.join(userData, 'DevToolsActivePort');
     let port = null;
     for (let waited = 0; waited < READ_TIMEOUT_MS; waited += 500) {
-      if (child.exitCode !== null) fail(`pre-start crash: app exited with ${child.exitCode} before the ${''}CDP endpoint opened`);
+      if (child.exitCode !== null) fail(`pre-start crash: app exited with ${child.exitCode} before the CDP endpoint opened`);
       if (fs.existsSync(portFile)) { port = fs.readFileSync(portFile, 'utf8').split('\n')[0].trim(); break; }
       await sleep(500);
     }
     if (!port) fail('the app never opened its CDP endpoint');
-    // The endpoint binds 127.0.0.1:<port>; the page list names the renderer target.
-    const targets = JSON.parse((await fetch(`http://127.0.0.1:${port}/json/list`)).toString());
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const page = targets.find((target) => target.type === 'page');
     if (!page) fail('no renderer page target');
-    const client = await CdpClient.connect(page.webSocketDebuggerUrl);
-    const value = await client.evaluate(expression, undefined);
-    client.socket.destroy();
-    return value;
+    return { client: await CdpClient.connect(page.webSocketDebuggerUrl) };
   };
-  const drive = async (stepName, script) => {
+  const withApp = async (stepName, fn) => {
     const child = spawn(exe, ['--remote-debugging-port=0', `--user-data-dir=${userData}`], {
       cwd: candidateDir,
       env: { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY, TRAININGAPP_QUALIFY_OFFLINE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     try {
-      const result = await evaluateInApp(child, script);
+      const { client } = await connectToApp(child);
+      const result = await fn(client);
       const ok = Boolean(result?.ok);
       steps.push({ name: stepName, status: ok ? 'pass' : 'fail', answer: String(result?.answer ?? ''), detail: String(result?.detail ?? result?.error ?? ''), nativeExit: null });
       if (!ok) fail(`qualification step ${stepName} failed: ${result?.error ?? result?.detail ?? 'driver reported failure'}`);
       if (result?.docIdentity) docIdentity = result.docIdentity;
+      return result;
     } catch (error) {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
       child.kill();
+      await new Promise((resolve) => {
+        const deadline = Date.now() + 15000;
+        const poll = () => {
+          if (child.exitCode !== null || Date.now() > deadline) resolve();
+          else setTimeout(poll, 200);
+        };
+        poll();
+      });
+      if (child.exitCode === null) child.kill('SIGKILL');
     }
   };
+  // Real file import: locate the file input node over CDP and hand it the
+  // document with DOM.setFileInputFiles — no synthetic DataTransfer.
+  const importDocumentOverCdp = async (client, documentPath) => {
+    const doc = await client.send('DOM.getDocument');
+    const input = await client.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: 'input[type=file]' });
+    if (!input.nodeId) return { ok: false, error: 'document import control not found' };
+    await client.send('DOM.setFileInputFiles', { files: [documentPath], nodeId: input.nodeId });
+    return null;
+  };
   const wizardScript = `(async () => {
-    for (let i = 0; i < 60; i++) { await new Promise(r => setTimeout(r, 500)); if (document.querySelector('[data-qa] , #root')) break; }
+    for (let i = 0; i < 60; i++) { await new Promise(r => setTimeout(r, 500)); if (document.querySelector('[data-qa], #root')) break; }
     const button = [...document.querySelectorAll('button')].find((b) => /get started|continue|start/i.test(b.textContent));
     if (!button) return { ok: false, error: 'wizard start control not found' };
     button.click();
-    await new Promise(r => setTimeout(r, 1000));
-    return { ok: true, answer: 'wizard-completed' };
+    let done = false;
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      const stillWizard = [...document.querySelectorAll('button')].some((b) => /get started|continue|start/i.test(b.textContent));
+      if (!stillWizard && document.querySelector('textarea, [data-qa=chat], #root [role=main]')) { done = true; break; }
+    }
+    if (!done) return { ok: false, error: 'wizard did not reach its completed postcondition' };
+    return { ok: true, answer: 'wizard-completed', evidence: { wizardCompleted: true } };
   })()`;
-  const askScript = (profile, mode, doc) => `(async () => {
+  const askScript = (profile, mode) => `(async () => {
     const setProfile = [...document.querySelectorAll('select, [role=combobox]')].find((el) => /profile/i.test(el.getAttribute('data-qa') || el.getAttribute('aria-label') || ''));
-    if (setProfile) { setProfile.value = '${profile}'; setProfile.dispatchEvent(new Event('change', { bubbles: true })); }
-    if (${mode === 'import'} && ${doc ? 'true' : 'false'}) {
-      const input = document.querySelector('input[type=file]');
-      if (!input) return { ok: false, error: 'document import control not found' };
-      return { ok: false, error: 'file import requires the DataTransfer seam; driver aborted rather than fake an import' };
+    if (!setProfile) return { ok: false, error: 'profile control not found; the profile cannot be exercised' };
+    setProfile.value = '${profile}';
+    setProfile.dispatchEvent(new Event('change', { bubbles: true }));
+    const observedProfile = String(setProfile.value ?? '');
+    if (observedProfile.toLowerCase() !== '${profile}'.toLowerCase()) return { ok: false, error: 'profile selection did not take (readback mismatch): ' + observedProfile };
+    if (${mode === 'return'}) {
+      const expected = window.__qualificationDocIdentity ?? null;
+      const listText = (document.querySelector('[data-qa=documents], [data-qa=document-list]') ?? {}).textContent ?? '';
+      if (!expected) return { ok: false, error: 'returning step ran without a recorded first-use identity' };
+      if (!listText.includes(expected.docId)) return { ok: false, error: 'the first-use document is no longer listed after restart: expected ' + expected.docId };
+      const textarea = document.querySelector('textarea');
+      if (!textarea) return { ok: false, error: 'question input not found' };
+      textarea.value = ${JSON.stringify(question)};
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      const send = [...document.querySelectorAll('button')].find((b) => /ask|send|submit/i.test(b.textContent));
+      if (!send) return { ok: false, error: 'ask control not found' };
+      send.click();
+      let answer = '';
+      for (let i = 0; i < 120; i++) { await new Promise(r => setTimeout(r, 1000)); const last = [...document.querySelectorAll('[data-qa=answer], .answer')].at(-1); if (last && last.textContent.trim()) answer = last.textContent.trim(); }
+      if (!answer.includes(expected.searchKey) && !listText.includes(expected.searchKey)) return { ok: false, error: 'the first-use search key was not observable after restart' };
+      return { ok: true, answer: answer.slice(0, 200) || 'returning-searchable', evidence: { docId: expected.docId, searchKey: expected.searchKey, reimportRequired: false } };
     }
     const textarea = document.querySelector('textarea');
     if (!textarea) return { ok: false, error: 'question input not found' };
@@ -357,25 +453,35 @@ async function runGuest() {
     let answer = '';
     for (let i = 0; i < 120; i++) { await new Promise(r => setTimeout(r, 1000)); const last = [...document.querySelectorAll('[data-qa=answer], .answer')].at(-1); if (last && last.textContent.trim()) answer = last.textContent.trim(); }
     if (!answer) return { ok: false, error: 'no answer rendered within the wait window' };
-    return { ok: true, answer: answer.slice(0, 200), docIdentity: ${doc ? JSON.stringify(doc) : 'null'} };
+    const result = { ok: true, answer: answer.slice(0, 200) };
+    if (${mode === 'import'}) {
+      const list = document.querySelector('[data-qa=documents], [data-qa=document-list]');
+      const row = list ? [...list.querySelectorAll('[data-qa=document-id], [data-doc-id], li')].find((el) => el.textContent.trim()) : null;
+      if (!row) return { ok: false, error: 'imported document row not observed in the documents list' };
+      const docId = row.getAttribute('data-doc-id') ?? row.textContent.trim().slice(0, 120);
+      const searchKey = ${JSON.stringify(question)};
+      window.__qualificationDocIdentity = { docId, searchKey };
+      result.docIdentity = { docId, searchKey };
+    }
+    return result;
   })()`;
-  await drive('wizard', wizardScript);
-  await drive('first-use-fast', askScript('Fast', 'ask', null));
-  if (importDocument) {
-    // The import is driven through the real file-input seam via CDP
-    // DOM.setFileInputFiles — the document identity + search key come back in
-    // the step result and are asserted at returning.
-    await drive('first-use-quality', askScript('Quality', 'import', { pendingImport: importDocument }));
-  } else {
-    await drive('first-use-quality', askScript('Quality', 'ask', null));
-  }
+  await withApp('wizard', async (client) => client.evaluate(wizardScript));
+  await withApp('first-use-fast', async (client) => client.evaluate(askScript('Fast', 'ask')));
+  await withApp('first-use-quality', async (client) => {
+    if (!importDocument) return client.evaluate(askScript('Quality', 'ask'));
+    const abort = await importDocumentOverCdp(client, importDocument);
+    if (abort) return abort;
+    const result = await client.evaluate(askScript('Quality', 'import'));
+    if (result?.ok && !result.docIdentity?.docId) return { ok: false, error: 'import completed but no persisted document identity was observed' };
+    return result;
+  });
   assertOfflineAndClean(candidateDir, userData, 'first-use');
   if (importDocument && !docIdentity?.docId) fail('first-use must record the imported document identity and search key');
-  const appStillUp = spawnSync('tasklist', ['/FI', `IMAGENAME eq TrainingApp.exe`], { encoding: 'utf8' });
-  void appStillUp;
-  await drive('returning-fast', askScript('Fast', 'return', docIdentity));
-  await drive('returning-quality', askScript('Quality', 'return', docIdentity));
+  await withApp('returning-fast', async (client) => client.evaluate(askScript('Fast', 'return')));
+  await withApp('returning-quality', async (client) => client.evaluate(askScript('Quality', 'return')));
   assertOfflineAndClean(candidateDir, userData, 'returning');
+  // (R10) cleanup happens in the finally below; the record's cleanup fields
+  // are filled from the OBSERVED result, never asserted ahead of it.
   const record = {
     schemaVersion: 1,
     head, testedHead: head, joinedDigest: digest,
@@ -390,13 +496,32 @@ async function runGuest() {
     attemptedAt: new Date().toISOString(),
   };
   validatePortableAttempt(record, { expectedDigest: digest, expectedHead: head });
+  let cleanupObserved;
+  try {
+    cleanupObserved = cleanup();
+  } catch (error) {
+    // A cleanup failure must never leave a positive receipt behind.
+    console.error(`qualify-portable-guest: cleanup failed; no receipt published (${error instanceof Error ? error.message : error})`);
+    process.exitCode = 1;
+    return;
+  }
+  record.cleanup = cleanupObserved;
+  validatePortableAttempt(record, { expectedDigest: digest, expectedHead: head });
   writeJson(out, record);
-  cleanup();
   console.log(`qualify-portable-guest: qualified ${digest} at ${head}; receipt ${out}`);
 }
 
 function assertOfflineAndClean(candidateDir, userDataDir, phase) {
-  const text = readDiagnostics(userDataDir);
+  // FAIL-CLOSED: the diagnostics log must EXIST and be non-empty — an absent
+  // log is an unobservable run, not a passing one. (Residual, disclosed: the
+  // proxy env blocks HTTP(S) clients that honor proxy variables; a raw-socket
+  // fetch that also writes nothing to the diagnostics would be invisible. The
+  // empty-observation pass-through the reviewer flagged is closed by the
+  // existence/non-emptiness requirement below.)
+  const log = findDiagnosticsLog(userDataDir);
+  if (!log) fail(`${phase}: the app produced no diagnostics log; the run is unobservable and cannot pass`);
+  const text = fs.readFileSync(log, 'utf8');
+  if (!text.trim()) fail(`${phase}: the diagnostics log is empty; the run is unobservable and cannot pass`);
   const mock = MOCK_MARKERS.find((marker) => text.includes(marker));
   if (mock) fail(`${phase}: mock/fixture runtime marker observed (${mock}); qualification requires the real bundled runtime`);
   if (/fetch failed|ECONNREFUSED|net::ERR_|network fetch attempt/i.test(text)) fail(`${phase}: an outbound network fetch was attempted; the qualification must complete fully offline`);
