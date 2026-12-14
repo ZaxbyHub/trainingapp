@@ -614,6 +614,33 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
+    '[AC2] ingest rejects distinct qualified model identities with the same basename',
+    { timeout: 60_000 },
+    async () => {
+      const { HashEmbedder, IngestPipeline } = await loadModules();
+      const { store, db } = await openWorkspace(8);
+      const first = new IngestPipeline({
+        store: store as never,
+        embedder: new RenamedEmbedder(new HashEmbedder({ dims: 8 }), 'org-a/embed-v1'),
+        config: PIPELINE_CONFIG,
+      });
+      expect((await first.ingestFile({ name: 'a.txt', data: Buffer.from('first namespace', 'utf8') })).success).toBe(true);
+      const before = count(db, 'SELECT COUNT(*) AS n FROM chunks');
+      const second = new IngestPipeline({
+        store: store as never,
+        embedder: new RenamedEmbedder(new HashEmbedder({ dims: 8 }), 'org-b/embed-v1'),
+        config: PIPELINE_CONFIG,
+      });
+      const refused = await second.ingestFile({ name: 'b.txt', data: Buffer.from('second namespace', 'utf8') });
+      expect(refused.success).toBe(false);
+      expect(refused.message).toMatch(/embedding model/i);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(before);
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as { value: string }).value)
+        .toBe('org-a/embed-v1');
+    },
+  );
+
+  itReal(
     '[AC2] a populated unstamped store fails closed with rebuild guidance and zero writes',
     { timeout: 120_000 },
     async () => {
@@ -734,6 +761,31 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       tamperIndexModel(pack, 'BAAI/hash');
       await expect(manager.install(pack)).resolves.toBeDefined();
       expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(before);
+    },
+  );
+
+  itReal(
+    '[AC2] a prebuilt install refuses a different qualified model with the same basename',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      await manager.install(await buildAndUnpackPack('ac2-provenance-base', '1.0.0', 'qualified base'));
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run('org-a/hash');
+      const before = {
+        docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
+        chunks: count(db, 'SELECT COUNT(*) AS n FROM chunks'),
+        packs: count(db, 'SELECT COUNT(*) AS n FROM packs'),
+      };
+      const foreign = await buildAndUnpackPack('ac2-provenance-foreign', '1.0.0', 'qualified foreign');
+      tamperIndexModel(foreign, 'org-b/hash');
+      tamperManifestModel(foreign, 'org-b/hash');
+      await expect(manager.install(foreign)).rejects.toThrow(/embedding model/i);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBe(before.docs);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(before.chunks);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs);
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as { value: string }).value)
+        .toBe('org-a/hash');
     },
   );
 

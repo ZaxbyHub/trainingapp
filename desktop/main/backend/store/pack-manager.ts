@@ -46,6 +46,7 @@ import {
 } from './links.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import { normalizeForSearch } from '../ingest/normalize.js';
+import { modelSpaceMatches } from '../packs/pack-model-id.js';
 import { findRepoRoot, unpackAsarPath } from './sqlite-store.js';
 import {
   modelIdMatches,
@@ -1160,7 +1161,7 @@ export class PackManager {
     if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
       throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
     }
-    if (storedChunkCount.n > 0 && !modelIdMatches(storedModel?.value ?? '', incomingModel)) {
+    if (storedChunkCount.n > 0 && !modelSpaceMatches(storedModel?.value ?? '', incomingModel)) {
       throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
     }
   }
@@ -1399,7 +1400,7 @@ export class PackManager {
       if (storeChunkRow.n > 0 && !storeModel.trim()) {
         throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
       }
-      if (storeChunkRow.n > 0 && !modelIdMatches(storeModel, modelId)) {
+      if (storeChunkRow.n > 0 && !modelSpaceMatches(storeModel, modelId)) {
         throw new PackManagerError(
           `prebuilt index was built with embedding model '${modelId}' but the store already holds chunks for '${storeModel}'; refusing to mix embedding spaces`,
         );

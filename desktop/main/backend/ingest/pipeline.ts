@@ -28,7 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { StoreHandle } from '../store/sqlite-store.js';
 import { recomputeLinksForDocs } from '../store/links.js';
-import { modelIdMatches } from '../packs/pack-model-id.js';
+import { modelSpaceMatches } from '../packs/pack-model-id.js';
 import { isSupportedFile, extractDocumentFromFile, type ExtractionPage } from './extractors.js';
 import type { EmbeddingSurface } from './embedder.js';
 import type { IngestConfig, IngestLimits } from './config.js';
@@ -400,7 +400,7 @@ export class IngestPipeline {
       if (existingChunks.n > 0 && !(storeModel?.value ?? '').trim()) {
         throw new Error('populated library has no embedding model stamp; clear and rebuild the library before adding content');
       }
-      if (existingChunks.n > 0 && !modelIdMatches(storeModel?.value ?? '', this.opts.embedder.modelId)) {
+      if (existingChunks.n > 0 && !modelSpaceMatches(storeModel?.value ?? '', this.opts.embedder.modelId)) {
         throw new Error(`embedding model '${this.opts.embedder.modelId}' does not match the populated store model '${storeModel?.value ?? ''}'`);
       }
       // DELETE-BEFORE-REINGEST: an older revision of the same path must not
