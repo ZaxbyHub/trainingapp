@@ -24,9 +24,10 @@ const state = vi.hoisted(() => ({
   repairDocs: [] as Array<{ id: string; status: string }>,
   repairChunks: [] as Array<{ docId: string; chunkIndex: number; text: string }>,
   repairVectorCount: new Map<string, number>(),
-  // The repair snapshots a document's entry IDS and removes exactly those,
-  // so the mock models ids (the count is derived from them).
-  repairEntries: new Map<string, Array<{ id: string; chunkIndex: number }>>(),
+  // The repair snapshots a document's entries and removes exactly those,
+  // so the mock models the FULL entry: the wave's docEntrySnapshots leg
+  // hands raw vectors and fields back on a failed replacement.
+  repairEntries: new Map<string, Array<{ id: string; docId: string; chunkIndex: number; vector?: Float32Array; text?: string; source?: string; page?: number }>>(),
   repairLifecycleGeneration: 0,
   encodeBatch: vi.fn(),
   repairRegistered: false,
@@ -92,13 +93,30 @@ vi.mock('./lib/search/vector-index', () => ({
     // entry covers (the count is derived from them).
     docEntryCount: (docId: string) => (state.repairEntries.get(docId) ?? []).length,
     docEntries: (docId: string) => (state.repairEntries.get(docId) ?? []).map((entry) => ({ ...entry })),
-    addBatch: vi.fn(async (entries: Array<{ docId: string; chunkIndex: number }>) => {
+    // Mirrors the real contract (vector-index.ts docEntrySnapshots): the
+    // restorable entries with raw vector slices, skipping entries without
+    // a vector.
+    docEntrySnapshots: (docId: string) =>
+      (state.repairEntries.get(docId) ?? [])
+        .filter((entry) => entry.vector !== undefined)
+        .map((entry) => ({
+          id: entry.id,
+          entry: {
+            docId,
+            chunkIndex: entry.chunkIndex,
+            vector: entry.vector!,
+            ...(entry.text !== undefined ? { text: entry.text } : {}),
+            ...(entry.source !== undefined ? { source: entry.source } : {}),
+            ...(entry.page !== undefined ? { page: entry.page } : {}),
+          },
+        })),
+    addBatch: vi.fn(async (entries: Array<{ docId: string; chunkIndex: number; vector?: Float32Array; text?: string; source?: string; page?: number }>) => {
       const ids: string[] = [];
       for (const [index, entry] of entries.entries()) {
         const id = `repair-${entry.docId}-${index}`;
         ids.push(id);
         const live = state.repairEntries.get(entry.docId) ?? [];
-        live.push({ id, chunkIndex: entry.chunkIndex });
+        live.push({ ...entry, id });
         state.repairEntries.set(entry.docId, live);
       }
       for (const [docId, live] of state.repairEntries) state.repairVectorCount.set(docId, live.length);
@@ -132,6 +150,9 @@ vi.mock('./lib/search/keyword-index', () => ({
 }));
 vi.mock('./lib/storage/document-store', () => ({
   loadDocuments: async () => state.repairDocs,
+  // The repair's fail-closed twin (wave T1): this mock never simulates a
+  // storage failure, so it serves the same rows without the rethrow.
+  loadDocumentsOrThrow: async () => state.repairDocs,
 }));
 vi.mock('./lib/embeddings/embedding-service', () => ({
   getEmbeddingService: () => ({ encodeBatch: state.encodeBatch }),

@@ -427,6 +427,15 @@
       }
     },
     {
+      "name": "mixed-ascii-and-confusable-second-prefix-key",
+      "input": "bearer sk-test-AbCdAbCdAbCdAbCdAbCd {\"clіent_secret\":\"synthetic-value-ten\"}",
+      "persisted": "[redacted] {\"client_secret\":\"[redacted]\"}",
+      "console": {
+        "desktop": "sanitized",
+        "renderer": "sanitized"
+      }
+    },
+    {
       "name": "mixed-ascii-and-confusable-jwt-payload",
       "input": "bearer abc123tok eyJhbGciOiJIUzI1Nі9.e30.sig",
       "persisted": "[redacted] [redacted]",

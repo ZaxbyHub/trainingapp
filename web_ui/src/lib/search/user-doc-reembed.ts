@@ -1,6 +1,6 @@
 import type { DocumentEntry } from '../../types/document';
 import type { EmbeddingEntry, EmbeddingVector } from '../../types/embedding';
-import { loadDocuments } from '../storage/document-store';
+import { loadDocumentsOrThrow } from '../storage/document-store';
 import { withDocumentOperation } from '../storage/document-operation-lock';
 import { getKeywordIndex } from './keyword-index';
 import { getVectorIndex } from './vector-index';
@@ -26,6 +26,7 @@ const state: UserDocReembedState = { status: 'idle', progress: 0, message: null,
 const listeners = new Set<Listener>();
 let deps: UserDocReembedDeps | null = null;
 let inFlight: Promise<void> | null = null;
+let inFlightGeneration: number | null = null;
 let rerunRequested = false;
 let authorityUnsub: (() => void) | null = null;
 let readyEventHandler: ((event: Event) => void) | null = null;
@@ -53,7 +54,7 @@ async function runPass(runGeneration: number): Promise<void> {
     }
   };
 
-  const storedDocs: DocumentEntry[] = await loadDocuments();
+  const storedDocs: DocumentEntry[] = await loadDocumentsOrThrow();
   if (!current()) return;
   requireVector();
   const storedIds = new Set(storedDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id));
@@ -86,6 +87,22 @@ async function runPass(runGeneration: number): Promise<void> {
     return [{ docId, chunks, chunkIndexes }];
   });
   if (candidates.length === 0) {
+    if (storedIds.size > 0 && userChunks.length === 0) {
+      // Fail-closed positive evidence before publishing `complete` on zero
+      // candidates: chunkCount is OPTIONAL on the persisted row, so an
+      // absent count is UNKNOWN evidence, not evidence of an empty
+      // document - only an explicit zero count may complete with no
+      // keyword chunks. Any non-zero count with no keyword chunks means
+      // the index lost data it is known to hold.
+      const readyDocs = storedDocs.filter((doc) => doc.status === 'ready');
+      const unknownChunkCount = readyDocs.some((doc) => doc.chunkCount === undefined);
+      const nonZeroChunkCount = readyDocs.some((doc) => (doc.chunkCount ?? 0) > 0);
+      if (unknownChunkCount || nonZeroChunkCount) {
+        throw new Error(unknownChunkCount && !nonZeroChunkCount
+          ? 'Stored documents report no reliable chunk count and the keyword index reported no chunks; the repair cannot prove the corpus is empty. Retry or reopen the app.'
+          : 'Keyword index reported no chunks although stored documents exist; the index may be unreadable. Retry or reopen the app.');
+      }
+    }
     publish({ status: 'complete', progress: 0, message: null, error: null, work: null });
     return;
   }
@@ -130,9 +147,12 @@ async function runPass(runGeneration: number): Promise<void> {
     // a remote deletion or refresh during embedding must not resurrect stale data.
     await withDocumentOperation(docId, () => vector.withStableMapping(async (save) => {
       if (!current() || !ownsVector()) return;
-      const latestDocs = await loadDocuments();
+      const latestDocs = await loadDocumentsOrThrow();
       if (!current() || !ownsVector()) return;
-      if (!latestDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) return;
+      if (!vector.isMappingAuthoritative()) {
+        throw new Error('Mapping authority changed during vector repair.');
+      }
+      if (!latestDocs.some((doc) => doc.id === docId && doc.status === 'ready')) return;
       const entries: EmbeddingEntry[] = chunks.map((chunk, index) => ({
         docId,
         chunkIndex: chunk.chunkIndex,
@@ -142,13 +162,22 @@ async function runPass(runGeneration: number): Promise<void> {
         page: chunk.page,
       }));
       let insertedIds: string[] = [];
+      let staleEntries: EmbeddingEntry[] = [];
       try {
-        if (!vector.isMappingAuthoritative() || !(await loadDocuments()).some((doc) => doc.id === docId && doc.status === 'ready') || !current() || !ownsVector()) return;
+        if (!vector.isMappingAuthoritative()) {
+          throw new Error('Mapping authority changed during vector repair.');
+        }
+        const latestBeforeRemoval = await loadDocumentsOrThrow();
+        if (!latestBeforeRemoval.some((doc) => doc.id === docId && doc.status === 'ready') || !current() || !ownsVector()) return;
+        if (!vector.isMappingAuthoritative()) {
+          throw new Error('Mapping authority changed during vector repair.');
+        }
         // Resolve IDs under both locks. A merge during embedding can move
         // these chunks to other numeric IDs and reassign their former IDs.
-        const staleIds = vector.docEntries(docId)
-          .filter((entry) => chunkIndexes.has(entry.chunkIndex))
-          .map((entry) => entry.id);
+        const stale = vector.docEntrySnapshots(docId)
+          .filter((snapshot) => chunkIndexes.has(snapshot.entry.chunkIndex));
+        const staleIds = stale.map((snapshot) => snapshot.id);
+        staleEntries = stale.map((snapshot) => snapshot.entry);
         // Remove EXACTLY the entries that cover the chunks this repair
         // re-embeds (R1): a document-wide removal would also delete a
         // concurrent writer's vector for a chunk this document does NOT
@@ -162,8 +191,14 @@ async function runPass(runGeneration: number): Promise<void> {
           }
         }
         insertedIds = await vector.addBatch(entries);
-        const beforeSaveDocs = await loadDocuments();
-        if (!current() || !ownsVector() || !beforeSaveDocs.some((doc) => doc.id === docId && doc.status === 'ready') || !vector.isMappingAuthoritative()) {
+        if (!vector.isMappingAuthoritative()) {
+          throw new Error('Mapping authority changed during vector repair.');
+        }
+        const beforeSaveDocs = await loadDocumentsOrThrow();
+        if (!vector.isMappingAuthoritative()) {
+          throw new Error('Mapping authority changed during vector repair.');
+        }
+        if (!current() || !ownsVector() || !beforeSaveDocs.some((doc) => doc.id === docId && doc.status === 'ready')) {
           if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds, docId);
           insertedIds = [];
           return;
@@ -206,7 +241,36 @@ async function runPass(runGeneration: number): Promise<void> {
         }
         await save();
       } catch (error) {
-        if (ownsVector() && insertedIds.length > 0) await vector.removeEntriesByIds(insertedIds, docId);
+        // Restore the captured stale coverage for EVERY failed post-removal
+        // replacement - an addBatch throw, a completeness throw, a rejected
+        // save, or an authority loss (the adjudicated Shape 2: on any such
+        // failure the doc's old vectors are gone from the live index, so
+        // they are re-added best-effort before rethrowing). ROLL THE
+        // REPAIR'S OWN INSERTIONS BACK FIRST: the real addBatch preflights
+        // capacity ("Index is full"), so on a near-full index the
+        // replacement occupies the very capacity the stale entries need -
+        // a restore attempted before the rollback would be rejected, the
+        // rollback would then delete the replacement, and NEITHER coverage
+        // would survive. Both legs are best-effort: a failure on either is
+        // logged and never masks the original error, a failed rollback still
+        // leaves the restore worth attempting (over-coverage beats
+        // under-coverage - the next successful pass reconciles), and each
+        // leg re-checks the generation (ownsVector) so a lifecycle change
+        // mid-catch never writes into a dead generation.
+        if (ownsVector() && insertedIds.length > 0) {
+          try {
+            await vector.removeEntriesByIds(insertedIds, docId);
+          } catch (rollbackError) {
+            console.error(`Failed to roll back repair insertions for ${docId}:`, rollbackError);
+          }
+        }
+        if (ownsVector() && staleEntries.length > 0) {
+          try {
+            await vector.addBatch(staleEntries);
+          } catch (restoreError) {
+            console.error(`Failed to restore stale vectors for ${docId}:`, restoreError);
+          }
+        }
         throw error;
       }
     }), true);
@@ -216,9 +280,9 @@ async function runPass(runGeneration: number): Promise<void> {
   if (current()) publish({ status: 'complete', progress: candidateCount > 0 ? 100 : 0, message: null, error: null, work: null });
 }
 
-function requestPass(): Promise<void> {
+function requestPass(authorityRecovery = false): Promise<void> {
   if (inFlight !== null) {
-    rerunRequested = true;
+    if (inFlightGeneration !== generation || authorityRecovery) rerunRequested = true;
     return inFlight;
   }
   const runGeneration = generation;
@@ -227,18 +291,22 @@ function requestPass(): Promise<void> {
       rerunRequested = false;
       try {
         await runPass(runGeneration);
+        // A successful pass handles any authority notification that arrived
+        // while it was running; only failures need the queued recovery pass.
+        if (state.status === 'complete') rerunRequested = false;
       } catch (error) {
         if (runGeneration !== generation) return;
         publish({
           status: 'failed', progress: 0, message: null, work: null,
           error: error instanceof Error ? error.message : String(error),
         });
-        return;
+        if (!(rerunRequested && deps !== null)) return;
       }
     } while (rerunRequested && runGeneration === generation);
   })().finally(() => {
     if (inFlight === run) {
       inFlight = null;
+      inFlightGeneration = null;
       if (rerunRequested && deps !== null && runGeneration !== generation) {
         rerunRequested = false;
         void requestPass();
@@ -246,6 +314,7 @@ function requestPass(): Promise<void> {
     }
   });
   inFlight = run;
+  inFlightGeneration = runGeneration;
   return run;
 }
 
@@ -254,9 +323,11 @@ export function registerUserDocReembedBoot(nextDeps: UserDocReembedDeps): void {
   generation += 1;
   authorityUnsub?.();
   const vector = getVectorIndex();
+  let subscribing = true;
   authorityUnsub = vector.onMappingAuthority((authoritative) => {
-    if (authoritative) void requestPass();
+    if (!subscribing && authoritative) void requestPass(true);
   });
+  subscribing = false;
   if (typeof window !== 'undefined') {
     if (readyEventHandler !== null) window.removeEventListener('embedding-service-ready', readyEventHandler);
     readyEventHandler = (event: Event) => {

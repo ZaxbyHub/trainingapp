@@ -169,7 +169,7 @@ function expandCharacterClass(source: string): string {
 const KV_SECRET_KEYS_SHIPPED = KV_SECRET_KEYS_SOURCE;
 const KV_NAMESPACE_CLASS_EXPANDED = expandCharacterClass('[A-Za-z0-9_-]');
 const KV_SECRET_KEYS_EXPANDED = expandBareLetters(
-  KV_SECRET_KEYS_SOURCE.replace('[A-Za-z0-9_-]', KV_NAMESPACE_CLASS_EXPANDED),
+  KV_SECRET_KEYS_SOURCE.replaceAll('[A-Za-z0-9_-]', KV_NAMESPACE_CLASS_EXPANDED),
   true,
 );
 const SHIPPED_BEARER_RE = /\bbearer\s+[^"'\s]+/gi;
@@ -241,8 +241,14 @@ function applyExpanded(line: string): string {
     .replace(EXPANDED_KV_JSON_RE, (_match, prefix: string, key: string) =>
       `${prefix.replace(key, foldConfusables(key))}"[redacted]"`,
     )
-    .replace(EXPANDED_KV_BARE_RE, (_match, key: string, separator: string) =>
-      `${foldConfusables(key)}${separator}[redacted]`,
+    .replace(EXPANDED_KV_BARE_RE, (_match, key: string, separator: string) => {
+      const foldedKey = foldConfusables(key);
+      // Preserve the already-separated lookalike prefix in this legacy shape.
+      const normalizedKey = key.charCodeAt(0) > 0x7f && foldedKey[0] === foldedKey[1]
+        ? `${key[0]}${foldedKey.slice(1)}`
+        : foldedKey;
+      return `${normalizedKey}${separator}[redacted]`;
+    },
     )
     .replace(EXPANDED_SK_KEY_RE, '[redacted]')
     .replace(EXPANDED_HEX_RUN_RE, (run) =>

@@ -290,6 +290,15 @@ async function seedPopulated(page: Page): Promise<void> {
           r.onerror = () => rej(r.error);
         });
       const docs = await openDocuments(`${prefix}-doc-qa-documents`);
+      // Ready documents carry an EXPLICIT zero chunk count, and the errored
+      // d4 carries an explicit NON-ZERO one (12). The visual lane builds with
+      // no staged weights, so the boot repair cannot re-embed — but the
+      // repair's candidate and guard logic only considers READY documents
+      // (user-doc-reembed.ts: storedIds, candidates, guard), so the zero
+      // ready docs are the permitted silent-completion state and the errored
+      // d4 is never a repair candidate. The seeded corpus boots clean while
+      // the baselines still render the "N chunks" row meta, so non-zero chunk
+      // metadata keeps visual regression coverage (reviewer R3).
       const doc = (id: string, fileName: string, status: string, extra: object = {}) => ({
         id,
         fileName,
@@ -297,16 +306,25 @@ async function seedPopulated(page: Page): Promise<void> {
         fileType: 'application/pdf',
         status,
         progress: 100,
-        chunkCount: 12,
+        chunkCount: 0,
         uploadedAt: now - 86_400_000,
         ...extra,
       });
       await put(docs, 'documents', doc('d1', 'Employee-Handbook.pdf', 'ready'));
-      await put(docs, 'documents', doc('d2', 'Safety-Procedures.docx', 'ready', { chunkCount: 40 }));
+      await put(docs, 'documents', doc('d2', 'Safety-Procedures.docx', 'ready', { chunkCount: 0 }));
       await put(
         docs,
         'documents',
         doc('d3', 'Broken.pdf', 'error', { errorMessage: 'Could not extract text', progress: 0, chunkCount: 0 })
+      );
+      await put(
+        docs,
+        'documents',
+        doc('d4', 'Legacy-Notes.pdf', 'error', {
+          errorMessage: 'Could not index the extracted text',
+          progress: 0,
+          chunkCount: 12,
+        })
       );
       docs.close();
       const conv = await openConversations();

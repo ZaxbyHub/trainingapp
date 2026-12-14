@@ -20,12 +20,13 @@ const mockEmbeddingService = {
   isReady: vi.fn(() => true),
   encodeBatch: vi.fn(async (texts: string[]) => texts.map(() => new Array(768).fill(0))),
 };
+const mockPurgeAttempts = vi.fn();
 const mockVectorIndex = {
   isReady: vi.fn(() => true),
   initialize: vi.fn(async () => {}),
   addBatch: vi.fn(async () => {}),
   save: vi.fn(async () => {}),
-  removeByDocId: vi.fn(async (_docId: string) => {}),
+  removeByDocId: vi.fn(async (_docId: string) => { mockPurgeAttempts(); }),
 };
 const mockKeywordIndex = {
   isReady: vi.fn(() => true),
@@ -36,7 +37,10 @@ const mockKeywordIndex = {
 const mockLoadDocuments = vi.fn(async () => [] as Array<{ id: string; fileName: string; status: string; uploadedAt: number; progress: number; fileSize: number; fileType: string }>);
 const mockSaveDocuments = vi.fn(async () => {});
 const mockDeleteDocumentFromStore = vi.fn(async () => {});
-const mockUpsertDocument = vi.fn(async () => {});
+const mockLockState = { held: false, upsertHeld: [] as boolean[] };
+const mockUpsertDocument = vi.fn(async (row?: { status?: string }) => {
+  if (row?.status === 'error') mockLockState.upsertHeld.push(mockLockState.held);
+});
 const mockOnDocumentsRemoteChange = vi.fn((_cb: () => void) => () => {});
 const mockEnsureEmbeddingServiceReady = vi.fn(async () => true);
 
@@ -132,6 +136,9 @@ function lastPersistedRow(
 describe('DocumentsPage.terminal-purge (C9)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockPurgeAttempts.mockClear();
+    mockLockState.held = false;
+    mockLockState.upsertHeld = [];
     mockEnsureEmbeddingServiceReady.mockResolvedValue(true);
     mockEmbeddingService.isReady.mockReturnValue(true);
     mockVectorIndex.isReady.mockReturnValue(true);
@@ -142,8 +149,61 @@ describe('DocumentsPage.terminal-purge (C9)', () => {
   afterEach(() => {
     cleanup();
     Reflect.deleteProperty(navigator, 'storage');
+    Reflect.deleteProperty(navigator, 'locks');
   });
 
+
+  test('a terminal indexing failure persists its error row when the purge lock is never granted', async () => {
+    const { waitFor } = await import('@testing-library/react');
+    let rejectLock!: (error: Error) => void;
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: vi.fn((_name: string, _options: unknown, _callback: () => Promise<unknown>) =>
+          new Promise<unknown>((_resolve, reject) => { rejectLock = reject; }),
+        ),
+      },
+    });
+    mockVectorIndex.addBatch.mockRejectedValueOnce(new Error('vector write failed under lock contention'));
+
+    await upload('lockfailure.txt');
+    await waitFor(() => expect(navigator.locks.request).toHaveBeenCalled());
+    rejectLock(new Error('lock was not granted'));
+    await waitFor(() => {
+      const row = lastPersistedRow('lockfailure.txt');
+      expect(row?.status).toBe('error');
+      expect(row?.errorMessage).toBe('vector write failed under lock contention');
+    });
+    expect(navigator.locks.request).toHaveBeenCalledWith(
+      expect.stringContaining('document-operation'),
+      expect.anything(),
+      expect.any(Function),
+    );
+    expect(mockPurgeAttempts).not.toHaveBeenCalled();
+  });
+
+  test('a granted purge lock holds through the durable terminal error-row upsert', async () => {
+    const { waitFor } = await import('@testing-library/react');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: vi.fn(async (_name: string, _options: unknown, callback: () => Promise<unknown>) => {
+          mockLockState.held = true;
+          try {
+            return await callback();
+          } finally {
+            mockLockState.held = false;
+          }
+        }),
+      },
+    });
+    mockVectorIndex.addBatch.mockRejectedValueOnce(new Error('vector write failed'));
+
+    await upload('heldlock.txt');
+    await waitFor(() => expect(lastPersistedRow('heldlock.txt')?.status).toBe('error'));
+    expect(mockPurgeAttempts).toHaveBeenCalled();
+    expect(mockLockState.upsertHeld).toEqual([true]);
+  });
 
   test('vector stage failure records error and purges both indexes', async () => {
     const { waitFor } = await import('@testing-library/react');
