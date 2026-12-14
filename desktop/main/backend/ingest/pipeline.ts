@@ -104,7 +104,6 @@ function stmt(db: StoreHandle['db'], sql: string): Statement {
 export class IngestPipeline {
   private readonly chunker: TextChunker;
   private queue: Promise<unknown> = Promise.resolve();
-  private modelIdRecorded = false;
 
   constructor(private readonly opts: IngestPipelineOptions) {
     this.chunker = new TextChunker(opts.config.chunkWordCount, opts.config.chunkOverlapWords);
@@ -462,16 +461,13 @@ export class IngestPipeline {
       // No-op write when the store holds no active training slides.
       recomputeLinksForDocs(db, [docId]);
 
-      if (!this.modelIdRecorded && existingChunks.n === 0) {
-        stmt(db, "UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(this.opts.embedder.modelId);
+      if (existingChunks.n === 0) {
+        stmt(db, "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model_id', ?)").run(
+          this.opts.embedder.modelId,
+        );
       }
 
       db.exec('COMMIT');
-      // Only mark the meta write as durable AFTER COMMIT succeeds: a failed
-      // transaction must leave the flag unset so the next write retries it
-      // (PRR-004: the flag used to be set pre-COMMIT and a rollback left
-      // meta.embedding_model_id empty for the pipeline's lifetime).
-      this.modelIdRecorded = true;
       return { success: true, documents: 1, chunks_added: chunks.length, message: null };
     } catch (err) {
       try {

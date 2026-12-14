@@ -769,6 +769,67 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
+    '[PR455/#411] ingest restamps an empty store after removing a qualified prebuilt pack',
+    { timeout: 120_000 },
+    async () => {
+      const { HashEmbedder, IngestPipeline, PackManagerError } = await loadModules();
+      const { root, store, db } = await openWorkspace(DIMS);
+      const pipeline = new IngestPipeline({
+        store: store as never,
+        embedder: new RenamedEmbedder(new HashEmbedder({ dims: DIMS }), 'org-a/hash'),
+        config: PIPELINE_CONFIG,
+      });
+      const first = await pipeline.ingestFile({
+        name: 'first-model-a.txt',
+        data: Buffer.from('initial model a content', 'utf8'),
+      });
+      expect(first.success).toBe(true);
+
+      // Clear only fixture content, leaving the durable model metadata in place.
+      db.prepare('DELETE FROM embeddings').run();
+      db.prepare('DELETE FROM chunks_fts').run();
+      db.prepare('DELETE FROM links').run();
+      db.prepare('DELETE FROM chunks').run();
+      db.prepare('DELETE FROM doc_claims').run();
+      db.prepare('DELETE FROM docs').run();
+
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-org-b-empty-store';
+      const packB = await buildAndUnpackPack(packId, '1.0.0', 'qualified model b on empty store');
+      tamperManifestModel(packB, 'org-b/hash');
+      tamperIndexModel(packB, 'org-b/hash');
+      await manager.install(packB);
+      await manager.remove(packId);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(0);
+
+      const second = await pipeline.ingestFile({
+        name: 'second-model-a.txt',
+        data: Buffer.from('model a content after pack removal', 'utf8'),
+      });
+      expect(second.success).toBe(true);
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('org-a/hash');
+
+      const conflicting = await buildAndUnpackPack(
+        'ac2-org-b-after-reingest',
+        '1.0.0',
+        'qualified model b after model a reingest',
+      );
+      tamperManifestModel(conflicting, 'org-b/hash');
+      tamperIndexModel(conflicting, 'org-b/hash');
+      const beforeWrites = count(db, 'SELECT total_changes() AS n');
+      await expect(manager.install(conflicting)).rejects.toThrow(PackManagerError);
+      expect(count(db, 'SELECT total_changes() AS n')).toBe(beforeWrites);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(0);
+      expect(
+        (db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as { value: string }).value,
+      ).toBe('org-a/hash');
+    },
+  );
+
+  itReal(
     '[PR455-SEC-02] classic install uses the qualified manifest ID for the populated-store gate',
     { timeout: 120_000 },
     async () => {
