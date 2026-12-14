@@ -159,6 +159,53 @@ const writeAsarWithoutModule = (asarPath, removePrefix) => {
   return Buffer.concat([pickle, ...payloadFiles.map((file) => file.data)]);
 };
 const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
+// Tree termination that remains effective after the root has exited:
+// enumerate the live descendants of a root pid via WMI ParentProcessId
+// chains, taskkill each, then report survivors. Every CIM error is
+// TERMINATING ($ErrorActionPreference='Stop'), so an enumeration failure
+// can never read as a clean tree (R17).
+const TREE_KILL_SCRIPT = (rootPid) => `
+$ErrorActionPreference = 'Stop'
+try {
+  $killed = @()
+  for ($round = 0; $round -lt 10; $round++) {
+    $alive = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "Name='TrainingApp.exe'" |
+      Where-Object { $killed -notcontains $_.ProcessId }
+    $frontier = @(${rootPid})
+    if ($killed.Count -gt 0 -or $round -gt 0) { $frontier = @(${rootPid}) + $killed }
+    $desc = @()
+    foreach ($p in $alive) {
+      $walk = $_; $cur = $p
+      for ($depth = 0; $depth -lt 20 -and $cur; $depth++) {
+        if ($frontier -contains [int]$cur.ParentProcessId) { $desc += $p.ProcessId; break }
+        $cur = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "ProcessId=$($cur.ParentProcessId)" | Select-Object -First 1
+      }
+    }
+    if (-not $desc) { break }
+    foreach ($d in $desc) {
+      taskkill /PID $d /T /F 2>$null | Out-Null
+      $killed += $d
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  $survivors = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $killed -contains $_.ProcessId }
+  if ($survivors) { Write-Output ('TREE-SURVIVORS: ' + (($survivors | ForEach-Object ProcessId) -join ',')); exit 1 }
+  Write-Output ('TREE-CLEAN: ' + $killed.Count)
+} catch {
+  Write-Error ('TREE-PROBE-ERROR: ' + $_.Exception.Message)
+  exit 1
+}
+`;
+const terminateTreeByRoot = (rootPid) => {
+  const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', TREE_KILL_SCRIPT(rootPid)],
+    { encoding: 'utf8', timeout: 120000, windowsHide: true });
+  const output = `${probe.stdout || ''}\n${probe.stderr || ''}`;
+  if (probe.error || probe.status !== 0 || /TREE-PROBE-ERROR/.test(output)) {
+    return { ok: false, detail: `tree termination probe failed (exit ${probe.status}): ${output.slice(0, 300)}` };
+  }
+  if (/TREE-SURVIVORS/.test(output)) return { ok: false, detail: output.match(/TREE-SURVIVORS[^\n]*/)?.[0] ?? 'tree survivors observed' };
+  return { ok: true, detail: output.match(/TREE-CLEAN[^\n]*/)?.[0] ?? 'TREE-CLEAN' };
+};
 const OFFLINE_PROXY = 'http://127.0.0.1:9';
 const READ_TIMEOUT_MS = 10 * 60 * 1000;
 const findDiagnosticsLog = (userDataDir) => {
@@ -287,11 +334,15 @@ async function runGuest() {
     // (embedded single quotes doubled); a -like wildcard guards each end.
     const psPath = '*' + stage.replace(/'/g, "''") + '*';
     const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      `Get-CimInstance Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $_.CommandLine -like '${psPath}' } | Select-Object -ExpandProperty ProcessId`],
+      `$ErrorActionPreference='Stop'; try { Get-CimInstance -ErrorAction Stop Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $_.CommandLine -like '${psPath}' } | Select-Object -ExpandProperty ProcessId } catch { Write-Error ('SURVIVOR-PROBE-ERROR: ' + $_.Exception.Message); exit 1 }`],
       { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    const probeOutput = `${probe.stdout || ''}\n${probe.stderr || ''}`;
     if (probe.error) return `survivor probe failed: ${probe.error.message}`;
-    // FAIL-CLOSED: an unsuccessful probe can never read as 'no survivors'.
-    if (probe.status !== 0) return `survivor probe failed (exit ${probe.status}): ${probe.stderr || 'no stderr'}`;
+    // FAIL-CLOSED: an unsuccessful probe — nonzero status OR the emitted
+    // error marker from the terminating catch — can never read as clean.
+    if (probe.status !== 0 || /SURVIVOR-PROBE-ERROR/.test(probeOutput)) {
+      return `survivor probe failed (exit ${probe.status}): ${probeOutput.slice(0, 300)}`;
+    }
     const ids = (probe.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     return ids.length ? `surviving processes: ${ids.join(', ')}` : null;
   };
@@ -343,9 +394,12 @@ async function runGuest() {
   const brokenText = `${brokenLaunch.stderr || ''}\n${brokenLaunch.stdout || ''}`;
   if (brokenLaunch.pid) {
     launchedPids.push(brokenLaunch.pid);
-    // The parent exited (spawnSync waited), but descendants would survive
-    // it — terminate the whole tree like every other launch.
-    spawnSync('taskkill', ['/PID', String(brokenLaunch.pid), '/T', '/F'], { windowsHide: true });
+    // The parent exited (spawnSync waited), so taskkill /T on the dead pid
+    // cannot enumerate its descendants — terminate them via the WMI
+    // ancestor-chain enumeration (live children still record the dead
+    // parent pid) and REQUIRE the observed-clean result.
+    const tree = terminateTreeByRoot(brokenLaunch.pid);
+    if (!tree.ok) fail(`broken-copy process tree termination unverified: ${tree.detail}`);
   }
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
