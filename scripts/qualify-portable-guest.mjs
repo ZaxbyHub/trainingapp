@@ -362,11 +362,20 @@ async function runGuest() {
     if (r.error || r.status !== 0) fail(`7z ${args[0]} failed (${r.status}): ${r.stderr || r.error?.message || ''}`);
     return r.stdout || '';
   };
-  const candidateDir = path.join(stage, 'candidate');
+  let candidateDir = path.join(stage, 'candidate');
   fs.mkdirSync(candidateDir, { recursive: true });
   shx(['x', archive, `-o${candidateDir}`, '-y']);
-  const exe = path.join(candidateDir, 'TrainingApp.exe');
-  if (!fs.existsSync(exe)) fail('candidate tree is missing TrainingApp.exe');
+  let exe = path.join(candidateDir, 'TrainingApp.exe');
+  if (!fs.existsSync(exe)) {
+    // The archive may nest the payload (e.g. win-unpacked/...): re-root the
+    // candidate to the extracted directory that actually contains the exe.
+    const found = fs.readdirSync(candidateDir, { recursive: true })
+      .map((entry) => String(entry).replace(/"+chr(92)+chr(92)+"/g, '/'))
+      .find((rel) => rel === 'TrainingApp.exe' || rel.endsWith('/TrainingApp.exe'));
+    if (!found) fail('candidate tree is missing TrainingApp.exe');
+    candidateDir = path.join(candidateDir, path.dirname(found));
+    exe = path.join(candidateDir, 'TrainingApp.exe');
+  }
 
   // BROKEN-COPY CONTROL: rewrite resources/app.asar WITHOUT one required
   // production module (byte-flips are not acceptable evidence), digest it
