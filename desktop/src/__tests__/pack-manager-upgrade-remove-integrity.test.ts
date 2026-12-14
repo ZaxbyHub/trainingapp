@@ -138,6 +138,8 @@ class RenamedEmbedder {
 
 interface ManagerLike {
   install(source: string): Promise<unknown>;
+  rollback(packId: string, toVersion: string): Promise<void>;
+  supersede(packId: string, fromVersion: string, toVersion: string): Promise<void>;
   remove(packId: string, version?: string): Promise<number>;
 }
 
@@ -497,6 +499,56 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
       expect(count(db, 'SELECT COUNT(*) AS n FROM embeddings')).toBe(before.embeddings);
       expect(count(db, 'SELECT COUNT(*) AS n FROM links')).toBe(before.links);
       expect(count(db, "SELECT COUNT(*) AS n FROM links WHERE slide_id = 'rollback-V1'")).toBe(1);
+    },
+  );
+
+  itReal(
+    '[AC2] rollback and supersede refuse a foreign embedder without changing the live store',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const v1 = await buildAndUnpackPack('ac2-reactivate-model', '1.0.0', 'reactivate model v1');
+      const v2 = await buildAndUnpackPack('ac2-reactivate-model', '1.0.1', 'reactivate model v2');
+      stripIndex(v1);
+      stripIndex(v2);
+      await manager.install(v1);
+      await manager.install(v2);
+      const snapshot = () => ({
+        docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
+        chunks: count(db, 'SELECT COUNT(*) AS n FROM chunks'),
+        embeddings: count(db, 'SELECT COUNT(*) AS n FROM embeddings'),
+        fts: count(db, 'SELECT COUNT(*) AS n FROM chunks_fts'),
+        links: count(db, 'SELECT COUNT(*) AS n FROM links'),
+        active: (db.prepare('SELECT id, version FROM packs WHERE active = 1 ORDER BY id, version').all() as
+          Array<{ id: string; version: string }>).map((row) => `${row.id}@${row.version}`),
+        model: (db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as { value: string }).value,
+      });
+      const before = snapshot();
+      expect(before.chunks).toBeGreaterThan(0);
+      expect(before.active).toEqual(['ac2-reactivate-model@1.0.1']);
+
+      const foreignManager = await makeManager(store, root, 'other');
+      await expect(foreignManager.rollback('ac2-reactivate-model', '1.0.0')).rejects.toThrow(/embedding/i);
+      expect(snapshot()).toEqual(before);
+      await expect(foreignManager.supersede('ac2-reactivate-model', '1.0.1', '1.0.0')).rejects.toThrow(/embedding/i);
+      expect(snapshot()).toEqual(before);
+
+      // A later store-model change must also be rejected by the in-transaction
+      // gate, even when the pack manifest and current embedder agree.
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run('other-model');
+      const foreignStore = snapshot();
+      await expect(manager.rollback('ac2-reactivate-model', '1.0.0')).rejects.toThrow(/embedding model/i);
+      expect(snapshot()).toEqual(foreignStore);
+      await expect(manager.supersede('ac2-reactivate-model', '1.0.1', '1.0.0')).rejects.toThrow(/embedding model/i);
+      expect(snapshot()).toEqual(foreignStore);
+
+      // Same-model transitions remain available after the refused attempts.
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(before.model);
+      await manager.rollback('ac2-reactivate-model', '1.0.0');
+      expect(snapshot().active).toEqual(['ac2-reactivate-model@1.0.0']);
+      await manager.supersede('ac2-reactivate-model', '1.0.0', '1.0.1');
+      expect(snapshot().active).toEqual(['ac2-reactivate-model@1.0.1']);
     },
   );
 

@@ -605,17 +605,7 @@ export class PackManager {
       // Check provenance before replacing outgoing documents. If this pack is
       // the store's only owner, deleting its old chunks first would make an
       // incompatible model look like an empty-store adoption.
-      const incomingModel = imported?.modelId ?? this.embedder.modelId;
-      const storedModel = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
-        | { value: string }
-        | undefined;
-      const storedChunkCount = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
-      if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
-        throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
-      }
-      if (storedChunkCount.n > 0 && !modelIdMatches(storedModel?.value ?? '', incomingModel)) {
-        throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
-      }
+      this.assertIncomingModelMatchesPopulatedStoreLocked(imported?.modelId ?? this.embedder.modelId);
 
       // delete-before-reingest: for each outgoing row, drop docs whose content
       // changed at the same manifest path, or which the new manifest no longer
@@ -717,6 +707,9 @@ export class PackManager {
     // decision to a replacement connection.
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
+      if (activation !== null) {
+        this.assertIncomingModelMatchesPopulatedStoreLocked(activation.imported?.modelId ?? this.embedder.modelId);
+      }
       // Deactivate the from-version first, then activate the to-version. C2's
       // registry model applies the same two transitions in the opposite order
       // against in-memory rows saved once; on SQLite the deactivate-first
@@ -752,6 +745,7 @@ export class PackManager {
     // transaction against a replacement store.
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
+      this.assertIncomingModelMatchesPopulatedStoreLocked(activation.imported?.modelId ?? this.embedder.modelId);
       for (const row of actives) this.deactivateLocked(row);
       this.applyActivationLocked(activation);
       for (const row of actives) {
@@ -1153,6 +1147,22 @@ export class PackManager {
         `(${unreadable.length > 0 ? unreadable.join('; ') : 'no unreadable active manifest found since the marker was set'}); ` +
         'restore the manifest and restart so migration reconciles claims, then retry remove/supersede/rollback/install',
     );
+  }
+
+  /** Check the live vector space before a lifecycle transition can delete the
+   * outgoing version or write replacement vectors. An empty store may adopt
+   * the incoming model; a populated unstamped or different-model store may not. */
+  private assertIncomingModelMatchesPopulatedStoreLocked(incomingModel: string): void {
+    const storedModel = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+      | { value: string }
+      | undefined;
+    const storedChunkCount = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
+    if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
+      throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
+    }
+    if (storedChunkCount.n > 0 && !modelIdMatches(storedModel?.value ?? '', incomingModel)) {
+      throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
+    }
   }
 
   /** Release `claimant`'s claim on a doc and delete its live content only
