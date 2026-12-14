@@ -586,6 +586,7 @@ export class PackManager {
       chunks = imported.chunks;
       vectors = imported.vectors;
     } else {
+      this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
       chunks = this.buildChunks(managed, manifest);
       vectors = await this.embedChecked(chunks);
     }
@@ -606,7 +607,9 @@ export class PackManager {
       // Check provenance before replacing outgoing documents. If this pack is
       // the store's only owner, deleting its old chunks first would make an
       // incompatible model look like an empty-store adoption.
-      this.assertIncomingModelMatchesPopulatedStoreLocked(imported?.modelId ?? this.embedder.modelId);
+      this.assertIncomingModelMatchesPopulatedStoreLocked(
+        imported?.modelId ?? this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId),
+      );
 
       // delete-before-reingest: for each outgoing row, drop docs whose content
       // changed at the same manifest path, or which the new manifest no longer
@@ -709,7 +712,10 @@ export class PackManager {
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
       if (activation !== null) {
-        this.assertIncomingModelMatchesPopulatedStoreLocked(activation.imported?.modelId ?? this.embedder.modelId);
+        this.assertIncomingModelMatchesPopulatedStoreLocked(
+          activation.imported?.modelId ??
+            this.resolveEffectiveModelId(activation.manifest.embedding.model_id, this.embedder.modelId),
+        );
       }
       // Deactivate the from-version first, then activate the to-version. C2's
       // registry model applies the same two transitions in the opposite order
@@ -746,7 +752,10 @@ export class PackManager {
     // transaction against a replacement store.
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
-      this.assertIncomingModelMatchesPopulatedStoreLocked(activation.imported?.modelId ?? this.embedder.modelId);
+      this.assertIncomingModelMatchesPopulatedStoreLocked(
+        activation.imported?.modelId ??
+          this.resolveEffectiveModelId(activation.manifest.embedding.model_id, this.embedder.modelId),
+      );
       for (const row of actives) this.deactivateLocked(row);
       this.applyActivationLocked(activation);
       for (const row of actives) {
@@ -1150,6 +1159,25 @@ export class PackManager {
     );
   }
 
+  private resolveEffectiveModelId(manifestModelId: string, vectorModelId: string): string {
+    const manifestQualified = manifestModelId.includes('/');
+    const vectorQualified = vectorModelId.includes('/');
+    if (!manifestQualified && !vectorQualified && manifestModelId.trim() && vectorModelId.trim()) {
+      // With basename-only IDs there is no namespace to reconcile. Keep the
+      // physical embedder ID so HashEmbedder test doubles against another bare
+      // configured manifest alias retain their historical provenance behavior.
+      return vectorModelId;
+    }
+    if (!modelSpaceMatches(vectorModelId, manifestModelId)) {
+      throw new PackManagerError(
+        `embedding model '${vectorModelId}' does not match manifest model '${manifestModelId}'`,
+      );
+    }
+    // A bare alias may be supplied by either side; preserve whichever side
+    // carries the qualified identity so store checks retain its namespace.
+    return vectorQualified ? vectorModelId : manifestModelId;
+  }
+
   /** Check the live vector space before a lifecycle transition can delete the
    * outgoing version or write replacement vectors. An empty store may adopt
    * the incoming model; a populated unstamped or different-model store may not. */
@@ -1286,7 +1314,7 @@ export class PackManager {
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
     }
-    this.stampIncomingModelLocked(this.embedder.modelId);
+    this.stampIncomingModelLocked(this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId));
     return storeDocIdBySha;
   }
 
@@ -1593,6 +1621,7 @@ export class PackManager {
       const imported = this.readPrebuiltIndex(declaredIndex, manifest);
       return { row, manifest, chunks: imported.chunks, vectors: imported.vectors, imported };
     }
+    this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
     const chunks = this.buildChunks(row.install_path, manifest);
     const vectors = await this.embedChecked(chunks);
     return { row, manifest, chunks, vectors, imported: null };

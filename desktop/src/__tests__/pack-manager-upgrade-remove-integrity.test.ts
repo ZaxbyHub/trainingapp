@@ -769,6 +769,59 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
+    '[PR455-SEC-02] classic install uses the qualified manifest ID for the populated-store gate',
+    { timeout: 120_000 },
+    async () => {
+      const { PackManagerError } = await loadModules();
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const owner = await buildAndUnpackPack('ac2-classic-org-a-owner', '1.0.0', 'classic qualified store owner');
+      tamperManifestModel(owner, 'org-a/hash');
+      stripIndex(owner);
+      await manager.install(owner);
+
+      const beforeWrites = count(db, 'SELECT total_changes() AS n');
+      const conflicting = await buildAndUnpackPack('ac2-classic-org-b-conflict', '1.0.0', 'classic qualified namespace conflict');
+      tamperManifestModel(conflicting, 'org-b/hash');
+      stripIndex(conflicting);
+      await expect(manager.install(conflicting)).rejects.toThrow(PackManagerError);
+      expect(count(db, 'SELECT total_changes() AS n')).toBe(beforeWrites);
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('org-a/hash');
+    },
+  );
+
+  itReal(
+    '[PR455-SEC-02] rollback gates a classic activation against its qualified manifest ID',
+    { timeout: 120_000 },
+    async () => {
+      const { PackManagerError } = await loadModules();
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-classic-activation-model';
+      const first = await buildAndUnpackPack(packId, '1.0.0', 'classic activation version one');
+      tamperManifestModel(first, 'org-a/hash');
+      stripIndex(first);
+      await manager.install(first);
+
+      const second = await buildAndUnpackPack(packId, '2.0.0', 'classic activation version two');
+      stripIndex(second);
+      await manager.install(second);
+      tamperManifestModel(path.join(root, 'packs', packId, '1.0.0'), 'org-b/hash');
+
+      const beforeWrites = count(db, 'SELECT total_changes() AS n');
+      await expect(manager.rollback(packId, '1.0.0')).rejects.toThrow(PackManagerError);
+      expect(count(db, 'SELECT total_changes() AS n')).toBe(beforeWrites);
+      const active = db.prepare('SELECT version FROM packs WHERE id = ? AND active = 1').get(packId) as
+        | { version: string }
+        | undefined;
+      expect(active?.version).toBe('2.0.0');
+    },
+  );
+
+  itReal(
     '[AC2] a prebuilt install refuses an index without a model stamp',
     { timeout: 120_000 },
     async () => {
