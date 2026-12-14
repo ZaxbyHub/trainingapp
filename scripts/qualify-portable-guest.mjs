@@ -240,6 +240,7 @@ const launchInJob = (exe, args, cwd, env) => {
 const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
 const OFFLINE_PROXY = 'http://127.0.0.1:9';
 const READ_TIMEOUT_MS = 10 * 60 * 1000;
+const launchedPids = []; // module-scope so the failure-path cleanup can reach it
 const findDiagnosticsLog = (userDataDir) => {
   const base = path.join(userDataDir, 'logs');
   const found = fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('main')).sort().at(-1) : null;
@@ -355,7 +356,7 @@ async function runGuest() {
   if (!fs.existsSync(archive) || !validHead(head)) fail('--archive must exist and --head must be a 40-character commit');
   const digest = await hashFile(archive);
   const guestImage = process.env.TRAININGAPP_GUEST_IMAGE || `${os.hostname()}-${os.release()}`;
-  const launchedPids = [];
+
   const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
   const cleanupDirs = [stage];
   // Observed survivor check: any TrainingApp.exe process whose command
@@ -442,6 +443,7 @@ async function runGuest() {
   // main JS, so removing a node_modules module surfaces as a NAMED
   // startup error (Invalid package config ... <module>) while the app
   // degrades — either shape is a module-named startup failure.
+  const candidateAttempts = [];
   const rejectionRe = /Cannot find module ['"][^'"]*['"]|Invalid package config[^\n]*/;
   let brokenDigest = null;
   let startupRejection = null;
@@ -481,6 +483,7 @@ async function runGuest() {
     if (closeErr || !done) continue;
     brokenDigest = candidateDigest;
     const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
+    candidateAttempts.push({ dep: candidateDep, stderr: brokenAppStderr.slice(0, 300), protocol: brokenJob.getOutput().slice(0, 120) });
     const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
     const match = rejectionRe.exec(brokenText);
     if (match && brokenText.toLowerCase().includes(candidateDep.toLowerCase())) {
@@ -490,7 +493,7 @@ async function runGuest() {
   }
   if (!brokenDigest || !startupRejection) {
     const asarDeps = Object.keys(appManifest.dependencies ?? {}).sort().join(', ');
-    fail(`no candidate removal produced a startup rejection naming the missing module (tried: ${candidates.join(', ')}; asar deps: ${asarDeps.slice(0, 200)})`);
+    fail(`no candidate removal produced a startup rejection naming the missing module; attempts: ${JSON.stringify(candidateAttempts).slice(0, 1500)}`);
   }
   if (brokenDigest === digest) fail('broken-copy digest must differ from the joined digest');
 
@@ -715,6 +718,10 @@ if (validateFile) {
     // Failure paths must not leave the staged extraction behind; this must
     // not depend on re-parsing argv (an invalid option must not skip cleanup).
     try {
+      for (const pid of launchedPids) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      // Sweep the image name too: a dialog-hung member may sit outside a
+      // recorded tree (contained-testing hosts only; documented residual).
+      spawnSync('taskkill', ['/IM', 'TrainingApp.exe', '/T', '/F'], { windowsHide: true });
       const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
       if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
       if (fs.existsSync(stage)) console.error('qualify-portable-guest: stage removal could not be verified on the failure path');
