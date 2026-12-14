@@ -393,7 +393,14 @@ async function runGuest() {
   // the observed wrapper exit IS the tree-termination fact — no ancestry
   // reconstruction (R15 final).
   const brokenExe = exe.replace(candidateDir, brokenDir);
-  const brokenJob = launchInJob(brokenExe, [], brokenDir,
+  // The job wrapper cannot see the app's stderr, so the broken copy runs
+  // under cmd /c with its stderr REDIRECTED TO A FILE the driver reads —
+  // the named missing-module rejection must be observed there.
+  const brokenErrFile = path.join(stage, 'broken-copy-stderr.txt');
+  const cmdExe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'cmd.exe');
+  const brokenJob = launchInJob(cmdExe,
+    ['/c', '"' + brokenExe + '" 2> "' + brokenErrFile + '"'],
+    brokenDir,
     { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
   const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 120000);
   const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
@@ -403,7 +410,8 @@ async function runGuest() {
   const wrapperErrors = brokenJob.getErrors();
   if (/JOB-WRAPPER-ERROR/.test(wrapperErrors)) fail(`broken-copy job wrapper failed: ${wrapperErrors.slice(0, 300)}`);
   if (brokenJob.getPid()) launchedPids.push(brokenJob.getPid());
-  const brokenText = brokenJob.getOutput();
+  const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
+  const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
   if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
