@@ -44,7 +44,12 @@ const flagValue = (name) => {
 
 const outValue = flagValue('--out');
 const mxValue = flagValue('--mx');
-const OUT = path.resolve(outValue ?? path.join(ROOT, '.release-portable'));
+const emitDistribution = args.includes('--emit-distribution');
+const allowUnqualified = args.includes('--allow-unqualified');
+if (emitDistribution && allowUnqualified) fail('--allow-unqualified cannot be combined with --emit-distribution');
+const STAGING = path.join(ROOT, 'desktop/desktop-release/staging');
+const DISTRIBUTION = path.join(ROOT, 'desktop/desktop-release/distribution');
+const OUT = path.resolve(outValue ?? STAGING);
 const MX = mxValue ?? '5';
 const PART_BYTES = 1900 * 1024 * 1024; // under GitHub's 2 GiB per-asset cap
 
@@ -80,6 +85,53 @@ const npm = (cmd) => (process.platform === 'win32' ? `${cmd}.cmd` : cmd);
 
 if (!/^[0-9]$/.test(MX)) fail('--mx must be a single digit 0-9');
 
+if (emitDistribution) {
+  const archiveArg = flagValue('--archive');
+  if (!archiveArg) fail('distribution promotion requires --archive <staged-candidate.7z>');
+  const candidate = path.resolve(archiveArg);
+  if (!candidate.startsWith(`${STAGING}${path.sep}`)) fail('distribution promotion accepts candidates only from desktop/desktop-release/staging/');
+  const archiveName = path.basename(candidate);
+  const sidecar = path.join(path.dirname(candidate), `${archiveName}.sha256`);
+  const partsFile = path.join(path.dirname(candidate), 'SHA256SUMS-parts.txt');
+  const candidatePath = candidate;
+  const failPromotion = (message) => fail(`distribution promotion refused: ${message}`);
+  if (!fs.existsSync(candidatePath) || !fs.existsSync(partsFile) || !fs.existsSync(sidecar)) failPromotion('candidate archive and both checksum files are required');
+  const digestStream = async (file) => {
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    return hash.digest('hex');
+  };
+  const sidecarMatch = fs.readFileSync(sidecar, 'utf8').trim().match(/^([0-9a-f]{64})\s+/i);
+  if (!sidecarMatch || sidecarMatch[1].toLowerCase() !== await digestStream(candidatePath)) failPromotion('joined archive sidecar checksum mismatch');
+  const partRows = fs.readFileSync(partsFile, 'utf8').split(/\r?\n/).filter(Boolean);
+  if (!partRows.length) failPromotion('per-part checksum file is empty');
+  const joinedPartsHash = createHash('sha256');
+  for (let index = 0; index < partRows.length; index += 1) {
+    const row = partRows[index];
+    const match = row.match(/^([0-9a-f]{64})\s+\*?(.+)$/i);
+    if (!match) failPromotion(`malformed per-part checksum row: ${row}`);
+    const expectedName = `${archiveName}.part-${String(index).padStart(2, '0')}`;
+    if (path.basename(match[2]) !== expectedName) failPromotion(`unexpected or out-of-order part: ${match[2]}`);
+    const partPath = path.join(path.dirname(candidatePath), expectedName);
+    if (!fs.existsSync(partPath) || (await digestStream(partPath)) !== match[1].toLowerCase()) failPromotion(`part checksum mismatch: ${match[2]}`);
+    for await (const chunk of fs.createReadStream(partPath)) joinedPartsHash.update(chunk);
+  }
+  if (joinedPartsHash.digest('hex') !== sidecarMatch[1].toLowerCase()) failPromotion('verified parts do not join to the archive digest');
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8', timeout: STEP_TIMEOUT_MS });
+  if (head.status !== 0) failPromotion('cannot resolve current head');
+  const attemptFile = path.join(STAGING, 'portable-attempt.json');
+  if (!fs.existsSync(attemptFile)) failPromotion('portable-attempt.json is missing');
+  const validator = await import(pathToFileURL(path.join(ROOT, 'scripts/qualify-portable-guest.mjs')).href);
+  const attempt = JSON.parse(fs.readFileSync(attemptFile, 'utf8'));
+  validator.validatePortableAttempt(attempt, { expectedDigest: sidecarMatch[1].toLowerCase(), expectedHead: head.stdout.trim() });
+  fs.mkdirSync(DISTRIBUTION, { recursive: true });
+  const promoted = path.join(DISTRIBUTION, archiveName);
+  if (fs.existsSync(promoted)) failPromotion(`distribution archive already exists: ${archiveName}`);
+  if (await digestStream(candidatePath) !== sidecarMatch[1].toLowerCase()) failPromotion('candidate changed before promotion');
+  fs.renameSync(candidatePath, promoted);
+  console.log(`build-portable-release: promoted qualified archive ${promoted}`);
+  process.exit(0);
+}
 const { STAGED_MODELS } = await import(pathToFileURL(path.join(ROOT, 'desktop/scripts/stage-installer-resources.mjs')).href);
 for (const model of STAGED_MODELS) {
   for (const rel of model.files) {
@@ -107,6 +159,7 @@ const branchLabel = branch && branch !== 'HEAD' ? branch : 'detached HEAD';
 const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'desktop/package.json'), 'utf8')).version ?? '0.1.0';
 const archiveName = `TrainingApp-portable-${version}-${shortSha}-win64.7z`;
 const archive = path.join(OUT, archiveName);
+if (allowUnqualified && OUT !== STAGING) fail('--allow-unqualified is permitted only for the canonical staging directory');
 
 // A dirty tree means the shipped bytes do not match the named commit (the
 // staged weights and packs are not in git at all). Say so in the build log
@@ -117,6 +170,7 @@ if (isDirty) {
   console.warn(`build-portable-release: WARNING — the working tree is dirty; the archive does not match commit ${shortSha} exactly`);
 }
 
+if (OUT !== STAGING) fail('portable archive output is fixed at desktop/desktop-release/staging/; --out may only repeat that path');
 fs.mkdirSync(OUT, { recursive: true });
 // A previous run into the same OUT can leave an archive and split parts
 // behind. `7z a` UPDATES an existing archive (it keeps entries that are no
@@ -126,6 +180,7 @@ for (const stale of [
   archive,
   path.join(OUT, `${archiveName}.sha256`),
   path.join(OUT, 'SHA256SUMS-parts.txt'),
+  path.join(OUT, 'UNQUALIFIED-CANDIDATE.txt'),
   ...fs.readdirSync(OUT).filter((f) => f.startsWith(`${archiveName}.part-`)).map((f) => path.join(OUT, f)),
 ]) {
   if (fs.existsSync(stale)) fs.rmSync(stale, { force: true });
@@ -257,8 +312,16 @@ if (partStream) {
   partLines.push(`${partHash.digest('hex')}  ${archiveName}.part-${String(partIndex).padStart(2, '0')}`);
 }
 fs.writeFileSync(path.join(OUT, 'SHA256SUMS-parts.txt'), partLines.join('\n') + '\n');
-
-console.log(`\nbuild-portable-release: OK — ${archiveName} (${wholeHash})`);
-console.log(`Upload these ${partLines.length} parts + SHA256SUMS-parts.txt + ${archiveName}.sha256 + README-portable.txt to the release:`);
+const partsVerified = fs.readFileSync(path.join(OUT, 'SHA256SUMS-parts.txt'), 'utf8').trim().split(/\r?\n/);
+for (const line of partsVerified) {
+  const match = line.match(/^([0-9a-f]{64})  (.+)$/i);
+  if (!match) fail(`malformed part checksum row: ${line}`);
+  const partPath = path.join(OUT, path.basename(match[2]));
+  if (!fs.existsSync(partPath) || await hashFile(partPath) !== match[1].toLowerCase()) fail(`per-part checksum verification failed: ${match[2]}`);
+}
+if (await hashFile(archive) !== wholeHash || fs.readFileSync(path.join(OUT, `${archiveName}.sha256`), 'utf8').trim().split(/\s+/)[0] !== wholeHash) fail('joined archive checksum verification failed');
+if (allowUnqualified) fs.writeFileSync(path.join(OUT, 'UNQUALIFIED-CANDIDATE.txt'), `CANDIDATE — NOT QUALIFIED\nArchive: ${archiveName}\nSHA-256: ${wholeHash}\nHead: ${shortSha}\n`);
+console.log(`\nbuild-portable-release: CANDIDATE — NOT QUALIFIED — ${archiveName} (${wholeHash})`);
+console.log(`Staged ${partLines.length} checked parts + SHA256SUMS-parts.txt + ${archiveName}.sha256 + README-portable.txt in ${OUT}`);
 for (const line of partLines) console.log(`  ${line.split('  ')[1]}`);
 console.log(`Output directory: ${OUT}`);
