@@ -102,10 +102,14 @@ const option = (name) => {
 // ── asar reader/writer (self-contained; mirror of the distribution gate's) ──
 const readAsarDirectory = (asarPath) => {
   const buffer = fs.readFileSync(asarPath);
-  const headerSize = buffer.readUInt32LE(4); // pickle: 4-byte size, 4-byte header len
+  // @electron/asar layout: u32@0 = 4; u32@4 = header pickle size (JSON +
+  // padding + 8); u32@12 = the JSON length. File offsets are relative to
+  // the payload start = 8 + u32@4 (padding-inclusive).
+  const headerSize = buffer.readUInt32LE(4);
   const jsonSize = buffer.readUInt32LE(12);
+  const payloadStart = 8 + headerSize;
   const directory = JSON.parse(buffer.subarray(16, 16 + jsonSize).toString('utf8'));
-  return { buffer, headerSize, jsonSize, directory, stringOffset: 16 + jsonSize };
+  return { buffer, headerSize, jsonSize, directory, payloadStart };
 };
 const filesOf = (node, prefix, acc = []) => {
   for (const [name, child] of Object.entries(node.files ?? {})) {
@@ -119,7 +123,7 @@ const filesOf = (node, prefix, acc = []) => {
 // Buffer. File payloads are re-laid after the header and every offset is
 // recomputed, so the removed module's bytes are genuinely absent.
 const writeAsarWithoutModule = (asarPath, removePrefix) => {
-  const { buffer, jsonSize, directory } = readAsarDirectory(asarPath);
+  const { buffer, jsonSize, directory, payloadStart } = readAsarDirectory(asarPath);
   // Byte-order path sort: depth-first traversal of the rebuilt tree then
   // matches the payload append order exactly, so every header offset is the
   // offset of its own bytes.
@@ -130,7 +134,7 @@ const writeAsarWithoutModule = (asarPath, removePrefix) => {
     .map((file) => ({
       path: file.path,
       entry: file.entry,
-      data: buffer.subarray(16 + jsonSize + file.offset, 16 + jsonSize + file.offset + file.size),
+      data: buffer.subarray(payloadStart + file.offset, payloadStart + file.offset + file.size),
     }));
   const offsets = new Map();
   let offset = 0;
@@ -370,7 +374,7 @@ async function runGuest() {
     // The archive may nest the payload (e.g. win-unpacked/...): re-root the
     // candidate to the extracted directory that actually contains the exe.
     const found = fs.readdirSync(candidateDir, { recursive: true })
-      .map((entry) => String(entry).replace(/"+chr(92)+chr(92)+"/g, '/'))
+      .map((entry) => String(entry).replace(/\\/g, '/'))
       .find((rel) => rel === 'TrainingApp.exe' || rel.endsWith('/TrainingApp.exe'));
     if (!found) fail('candidate tree is missing TrainingApp.exe');
     candidateDir = path.join(candidateDir, path.dirname(found));
@@ -381,13 +385,11 @@ async function runGuest() {
   // production module (byte-flips are not acceptable evidence), digest it
   // separately, launch it, and require a startup rejection naming that module.
   const asarPath = path.join(candidateDir, 'resources', 'app.asar');
-  const appManifestSource = JSON.parse(JSON.stringify(readAsarDirectory(asarPath).directory));
-  void appManifestSource;
-  const appManifest = (() => {
-    const { buffer, jsonSize } = readAsarDirectory(asarPath);
-    const raw = buffer.subarray(16, 16 + jsonSize).toString('utf8');
-    return JSON.parse(raw).files['package.json'] ? JSON.parse(buffer.subarray(16 + jsonSize + Number(JSON.parse(raw).files['package.json'].offset), 16 + jsonSize + Number(JSON.parse(raw).files['package.json'].offset) + JSON.parse(raw).files['package.json'].size).toString('utf8')) : {};
-  })();
+  const asarLayout = readAsarDirectory(asarPath);
+  const { buffer, jsonSize, payloadStart } = asarLayout;
+  const directory = asarLayout.directory;
+  const raw = buffer.subarray(16, 16 + jsonSize).toString('utf8');
+  const appManifest = raw && JSON.parse(raw).files['package.json'] ? JSON.parse(buffer.subarray(payloadStart + Number(JSON.parse(raw).files['package.json'].offset), payloadStart + Number(JSON.parse(raw).files['package.json'].offset) + JSON.parse(raw).files['package.json'].size).toString('utf8')) : {};
   const requiredDep = Object.keys(appManifest.dependencies ?? {}).sort()[0];
   if (!requiredDep) fail('candidate asar names no production dependency to remove for the broken control');
   const brokenDir = path.join(stage, 'broken-copy');
