@@ -24,6 +24,7 @@
 //         * broken-copy control must reject startup NAMING the missing module.
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import readline from 'node:readline';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -164,18 +165,47 @@ const WRAPPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'qualify
 // kill-on-close terminates every member regardless of ancestry (R15
 // final). Node reads JOB-PID:<n> to address the app over CDP.
 const launchInJob = (exe, args, cwd, env) => {
+  // Args are quoted per Windows rules by the wrapper's command-line
+  // builder; each argument containing spaces MUST be pre-quoted by this
+  // caller (the user-data-dir below), matching CreateProcessW semantics.
+  const quoted = (args || []).map((arg) => (/\s/.test(arg) ? '"' + arg.replace(/"/g, '\\"') + '"' : arg));
   const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', WRAPPER, '-Exe', exe, '-Arguments', (args || []).join(' '), '-WorkingDirectory', cwd],
+    '-File', WRAPPER, '-Exe', exe, '-Arguments', quoted.join(' '), '-WorkingDirectory', cwd],
     { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  child.stdout.setEncoding('utf8');
+  // R22: parse the protocol LINE-BUFFERED (readline) — a chunk boundary can
+    // split the PID digits, so partial markers are never committed.
   let jobPid = null;
-  let wrapperOutput = '';
-  child.stdout.on('data', (chunk) => {
-    wrapperOutput += chunk;
-    const match = /JOB-PID:(\d+)/.exec(wrapperOutput);
-    if (match && jobPid === null) jobPid = Number(match[1]);
+  const lines = [];
+  const errorLines = [];
+  const waiters = [];
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    lines.push(line);
+    const pidMatch = /^JOB-PID:(\d+)$/.exec(line);
+    if (pidMatch && jobPid === null) jobPid = Number(pidMatch[1]);
+    for (const waiter of [...waiters]) {
+      if (waiter.pattern.test(line)) { waiters.splice(waiters.indexOf(waiter), 1); waiter.resolve(line); }
+    }
   });
-  return { child, getPid: () => jobPid, getOutput: () => wrapperOutput };
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => errorLines.push(chunk));
+  const waitFor = (pattern, timeoutMs) => new Promise((resolve) => {
+    const waiter = { pattern, resolve };
+    waiters.push(waiter);
+    const timer = setTimeout(() => {
+      const index = waiters.indexOf(waiter);
+      if (index >= 0) { waiters.splice(index, 1); resolve(null); }
+    }, timeoutMs);
+    const original = waiter.resolve;
+    waiter.resolve = (value) => { clearTimeout(timer); original(value); };
+  });
+  return {
+    child,
+    getPid: () => jobPid,
+    getOutput: () => lines.join('\n'),
+    getErrors: () => errorLines.join('\n'),
+    waitFor,
+  };
 };
 const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
 const OFFLINE_PROXY = 'http://127.0.0.1:9';
@@ -365,20 +395,15 @@ async function runGuest() {
   const brokenExe = exe.replace(candidateDir, brokenDir);
   const brokenJob = launchInJob(brokenExe, [], brokenDir,
     { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
-  const brokenWrapped = await new Promise((resolve) => {
-    const deadline = Date.now() + 120000;
-    const poll = () => {
-      if (brokenJob.child.exitCode !== null) resolve({ exited: true, code: brokenJob.child.exitCode, out: brokenJob.getOutput() });
-      else if (Date.now() > deadline) resolve({ exited: false, out: brokenJob.getOutput() });
-      else setTimeout(poll, 300);
-    };
-    poll();
-  });
-  if (!brokenWrapped.exited) fail('the broken-copy wrapper never exited; tree termination unobserved');
-  if (brokenWrapped.out.includes('JOB-WRAPPER-ERROR')) fail(`broken-copy job wrapper failed: ${brokenWrapped.out.slice(0, 300)}`);
-  if (!/JOB-DONE/.test(brokenWrapped.out)) fail('the broken-copy wrapper did not observe the app exit and release the job (no JOB-DONE)');
-  launchedPids.push(...(brokenWrapped.out.match(/JOB-PID:(\d+)/g) || []).map((m) => Number(m.split(':')[1])));
-  const brokenText = brokenWrapped.out;
+  const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 120000);
+  const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
+  const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
+  if (closeErr) fail(`broken-copy job handle release failed (${closeErr}); tree termination unverified`);
+  if (!appExit || !done) fail('the broken-copy wrapper never completed its protocol (JOB-APP-EXIT/JOB-DONE missing); tree termination unobserved');
+  const wrapperErrors = brokenJob.getErrors();
+  if (/JOB-WRAPPER-ERROR/.test(wrapperErrors)) fail(`broken-copy job wrapper failed: ${wrapperErrors.slice(0, 300)}`);
+  if (brokenJob.getPid()) launchedPids.push(brokenJob.getPid());
+  const brokenText = brokenJob.getOutput();
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
   if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
@@ -434,24 +459,21 @@ async function runGuest() {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
-      if (job.getPid()) launchedPids.push(job.getPid());
-      child.kill();
-      // OBSERVED tree termination: the wrapper releases the job handle in its
-      // finally (kernel kill-on-close) and prints JOB-DONE; waiting for the
-      // wrapper to exit proves the sweep happened.
-      const wrapped = await new Promise((resolve) => {
-        const deadline = Date.now() + 30000;
-        const poll = () => {
-          const out = job.getOutput();
-          if (child.exitCode !== null && out.includes('JOB-DONE')) resolve(true);
-          else if (Date.now() > deadline) resolve(false);
-          else setTimeout(poll, 300);
-        };
-        poll();
-      });
-      if (!wrapped || !job.getOutput().includes('JOB-DONE')) {
-        fail(`app process tree termination unobserved (${stepName}); the job wrapper never completed`);
-      }
+      const pid = job.getPid();
+      if (!pid) fail(`step ${stepName}: the job wrapper never reported the app pid`);
+      launchedPids.push(pid);
+      // R18: orderly shutdown — the DRIVER kills the APP root (alive, so the
+      // /T tree kill is valid) and then AWAITS the wrapper's own completion
+      // protocol (JOB-APP-EXIT -> job release -> JOB-DONE). The wrapper is
+      // never killed by the driver; killing it would skip the finally that
+      // performs the kernel sweep and emits the marker.
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 30000);
+      const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 30000);
+      const done = await job.waitFor(/^JOB-DONE$/, 30000);
+      if (closeErr) fail(`step ${stepName}: the job handle release failed (${closeErr}); tree termination unverified`);
+      if (!done) fail(`step ${stepName}: the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}`);
+      void appExit;
     }
   };
   // Real file import: locate the file input node over CDP and hand it the
