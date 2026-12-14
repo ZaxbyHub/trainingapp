@@ -121,42 +121,15 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Uint8Array {
 }
 
 // --------------------------------------------------------------------- //
-// base64 with Node Buffer semantics (lenient: both alphabets, characters
-// outside the alphabet skipped, decoding stops at '='), so a signature the
-// desktop accepts decodes to the same bytes here.
+// Strict standard Base64, matching Python's validate=True decoder.
 // --------------------------------------------------------------------- //
 
-const B64_VALUES = (() => {
-  const table = new Int16Array(128).fill(-1);
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < alphabet.length; i += 1) table[alphabet.charCodeAt(i)] = i;
-  table['-'.charCodeAt(0)] = 62;
-  table['_'.charCodeAt(0)] = 63;
-  return table;
-})();
-
-export function decodeBase64Lenient(text: string): Uint8Array {
-  const sextets: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 61 /* '=' */) break;
-    const value = code < 128 ? (B64_VALUES[code] ?? -1) : -1;
-    if (value >= 0) sextets.push(value);
+export function decodeBase64Strict(text: string): Uint8Array {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
+    throw new Error('invalid base64');
   }
-  const out: number[] = [];
-  let i = 0;
-  for (; i + 4 <= sextets.length; i += 4) {
-    const n = (sextets[i]! << 18) | (sextets[i + 1]! << 12) | (sextets[i + 2]! << 6) | sextets[i + 3]!;
-    out.push((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff);
-  }
-  const rest = sextets.length - i;
-  if (rest === 2) {
-    out.push(((sextets[i]! << 2) | (sextets[i + 1]! >> 4)) & 0xff);
-  } else if (rest === 3) {
-    const n = (sextets[i]! << 10) | (sextets[i + 1]! << 4) | (sextets[i + 2]! >> 2);
-    out.push((n >> 8) & 0xff, n & 0xff);
-  }
-  return new Uint8Array(out);
+  const decoded = atob(text);
+  return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
 }
 
 // --------------------------------------------------------------------- //
@@ -229,7 +202,7 @@ export async function verifyEd25519(
   signature: Uint8Array,
   spkiBase64: string,
 ): Promise<{ ok: boolean; keyType: string | null; error?: string }> {
-  const der = decodeBase64Lenient(spkiBase64);
+  const der = decodeBase64Strict(spkiBase64);
   const keyType = spkiKeyType(der);
   if (keyType !== 'ed25519') return { ok: false, keyType };
   try {
@@ -284,7 +257,12 @@ export async function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
-  const sig = decodeBase64Lenient(value);
+  let sig: Uint8Array;
+  try {
+    sig = decodeBase64Strict(value);
+  } catch {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let canonical: Uint8Array;
   try {
     canonical = canonicalManifestBytes(manifestBytes);

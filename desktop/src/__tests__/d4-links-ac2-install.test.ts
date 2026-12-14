@@ -142,6 +142,10 @@ describe('d4 AC2 (issue #80): links rows appear for newly ingested doc chunks', 
     try {
       const db = (store.db as unknown) as SqlDb;
       seedTrainingSlide(db);
+      // Seeded vectors must advertise their producing model, as a real built
+      // pack index does. Empty model metadata on a populated store is now an
+      // intentional safety failure in the runtime ingest path.
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(new FixedVectorEmbedder().modelId);
       // Sanity: the training slide is present and active in the store.
       const slide = db.prepare('SELECT id FROM chunks WHERE id = ?').get(SLIDE_CHUNK_ID);
       expect(slide).toBeTruthy();

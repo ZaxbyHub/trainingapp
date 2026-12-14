@@ -500,9 +500,9 @@ def canonical_model_id(model_id: str) -> str:
 
 
 def model_id_matches(declared: str, current: str) -> bool:
-    if not declared or not current:
-        return False
-    return canonical_model_id(declared) == canonical_model_id(current)
+    declared_canonical = canonical_model_id(declared)
+    current_canonical = canonical_model_id(current)
+    return bool(declared_canonical) and declared_canonical == current_canonical
 
 
 def check_pack_compat(

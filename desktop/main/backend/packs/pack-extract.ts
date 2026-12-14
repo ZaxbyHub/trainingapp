@@ -38,6 +38,7 @@
 import path from 'node:path';
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { PackManagerError } from '../store/pack-manager.js';
+import { modelIdMatches as canonicalModelIdMatches } from './pack-model-id.js';
 import {
   DEFAULT_PACKS_MAX_COMPRESSION_RATIO as SHARED_MAX_COMPRESSION_RATIO,
   DEFAULT_PACKS_MAX_ENTRIES as SHARED_MAX_ENTRIES,
@@ -309,13 +310,8 @@ export function enforceDeclaredLimits(
 // packtool/build/pack-json.ts; parity pinned by the frozen checks)
 // --------------------------------------------------------------------- //
 
-/** Canonical embedding-model comparison: strip through the last '/', casefold. */
 export function modelIdMatches(declared: string, expected: string): boolean {
-  const canonical = (value: string): string => {
-    const slash = value.lastIndexOf('/');
-    return (slash >= 0 ? value.slice(slash + 1) : value).trim().toLowerCase();
-  };
-  return canonical(declared) === canonical(expected);
+  return canonicalModelIdMatches(declared, expected);
 }
 
 /**
@@ -414,6 +410,9 @@ export function verifyPackSignature(
   const value = block['value'];
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
+  }
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    return { ok: false, detail: 'signature value is not valid base64' };
   }
   let sig: Buffer;
   try {

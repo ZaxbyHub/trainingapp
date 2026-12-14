@@ -438,7 +438,7 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
         if (chunk === undefined) throw new Error('pack index has no chunks to link from');
         indexDb
           .prepare('INSERT INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(chunk.id, 'slide-BAD', null, 5, 1, '2026-09-19T00:00:00.000Z');
+          .run(chunk.id, 'slide-BAD', 'c6-badlink', 5, 1, '2026-09-19T00:00:00.000Z');
       } finally {
         indexDb.close();
       }

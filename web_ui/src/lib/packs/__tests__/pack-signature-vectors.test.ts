@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { canonicalManifestBytes, decodeBase64Lenient, enforceSignaturePolicy, verifyPackSignature } from '../pack-verify';
+import { canonicalManifestBytes, decodeBase64Strict, enforceSignaturePolicy, verifyPackSignature } from '../pack-verify';
 
 const FILE = path.resolve(__dirname, '..', '..', '..', '..', '..', 'contracts', 'pack-signature-vectors.json');
 
@@ -63,15 +63,12 @@ describe('contracts/pack-signature-vectors.json (browser verifier)', () => {
   });
 });
 
-describe('decodeBase64Lenient (Node Buffer semantics)', () => {
-  it.each([
-    ['aGVsbG8=', 'hello'],
-    ['aGVs bG8=', 'hello'],
-    ['aGVs\nbG8', 'hello'],
-    ['aGVsbG8-_w', Buffer.from('aGVsbG8+/w', 'base64').toString('latin1')],
-    ['not base64 !!!', Buffer.from('not base64 !!!', 'base64').toString('latin1')],
-    ['', ''],
-  ])('%j decodes like Buffer.from(_, "base64")', (input, _expected) => {
-    expect(hex(decodeBase64Lenient(input))).toBe(Buffer.from(input, 'base64').toString('hex'));
+describe('decodeBase64Strict', () => {
+  it('decodes canonical padded Base64', () => {
+    expect(hex(decodeBase64Strict('aGVsbG8='))).toBe(Buffer.from('hello').toString('hex'));
+  });
+
+  it.each(['aGVs bG8=', 'aGVs\nbG8', 'aGVsbG8-_w', 'not base64 !!!', 'aGVsbG8'])('rejects noncanonical Base64 %j', (input) => {
+    expect(() => decodeBase64Strict(input)).toThrow('invalid base64');
   });
 });

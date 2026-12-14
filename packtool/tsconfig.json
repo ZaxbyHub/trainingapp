@@ -16,5 +16,5 @@
     "rootDir": "."
   },
   "include": ["cli.ts", "build/**/*.ts", "storyline/**/*.ts", "docs/**/*.ts"],
-  "exclude": ["storyline/__tests__", "docs/__tests__"]
+  "exclude": ["storyline/__tests__", "docs/__tests__", "links/__tests__", "build/__tests__"]
 }

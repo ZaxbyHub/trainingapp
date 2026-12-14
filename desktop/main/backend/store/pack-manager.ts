@@ -602,6 +602,21 @@ export class PackManager {
 
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
+      // Check provenance before replacing outgoing documents. If this pack is
+      // the store's only owner, deleting its old chunks first would make an
+      // incompatible model look like an empty-store adoption.
+      const incomingModel = imported?.modelId ?? this.embedder.modelId;
+      const storedModel = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+        | { value: string }
+        | undefined;
+      const storedChunkCount = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
+      if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
+        throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
+      }
+      if (storedChunkCount.n > 0 && !modelIdMatches(storedModel?.value ?? '', incomingModel)) {
+        throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
+      }
+
       // delete-before-reingest: for each outgoing row, drop docs whose content
       // changed at the same manifest path, or which the new manifest no longer
       // carries. Content-identical docs keep their chunks (same ids as the
@@ -619,13 +634,13 @@ export class PackManager {
         }
       }
 
-      const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
-
       // Deactivate outgoing rows (files retained on disk).
       for (const row of outgoing) {
         this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
         removeLinksForPack(this.db, row.id);
       }
+
+      const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
 
       // Drop any residue row for this exact id@version (failed attempt), then
       // record the new row active. install_path stays the managed dir for
@@ -767,6 +782,15 @@ export class PackManager {
     // kept the map in the row; this store derives it, so the read must precede
     // the delete). The transaction is idempotent on retry either way.
     const docMaps = rows.map((row) => ({ row, docs: this.docsMapForRow(row) }));
+    const remainingActiveRows = this.readPackRows().filter(
+      (row) => row.id === packId && row.active === 1 && !rows.some(
+        (removed) => removed.id === row.id && removed.version === row.version,
+      ),
+    );
+    const activeVersionRemains = remainingActiveRows.length > 0;
+    const remainingActiveDocIds = new Set(
+      remainingActiveRows.flatMap((row) => Object.values(this.docsMapForRow(row)).map((info) => info.doc_id)),
+    );
     // Rows FIRST, files after (#278 Fix A2): a failed directory delete must
     // never leave the store holding rows whose managed manifests are gone
     // (that is exactly the unreadable-manifest state the pending guard
@@ -775,11 +799,13 @@ export class PackManager {
     this.inTransaction(() => {
       for (const { row, docs } of docMaps) {
         for (const info of Object.values(docs)) {
-          this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+          if (!remainingActiveDocIds.has(info.doc_id)) {
+            this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+          }
         }
       }
       for (const { row } of docMaps) {
-        removeLinksForPack(this.db, row.id);
+        if (!activeVersionRemains) removeLinksForPack(this.db, row.id);
         this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(row.id, row.version);
       }
       pruneOrphanLinks(this.db);
@@ -1269,12 +1295,11 @@ export class PackManager {
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
     }
-    // Shipped links are authoritative (the shipped chunks just landed with
-    // the same ids, so every reference resolves).
+    // Only links validated as belonging to this imported pack are authoritative.
     for (const link of imported.links) {
       this.stmt(
         'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(link.chunk_id, link.slide_id, link.pack_id, link.score, link.rank, link.computed_at);
+      ).run(link.chunk_id, link.slide_id, manifest.id, link.score, link.rank, link.computed_at);
     }
     // Stamp the model the SHIPPED index was built with (never this.embedder's):
     // meta must describe where the stored vectors came from.
@@ -1353,12 +1378,18 @@ export class PackManager {
         );
       }
       const modelId = meta('embedding_model_id') ?? '';
+      if (modelId.trim().length === 0 || !modelIdMatches(modelId, manifest.embedding.model_id)) {
+        throw new PackManagerError(`prebuilt index embedding model '${modelId}' does not match manifest model '${manifest.embedding.model_id}'`);
+      }
       const storeModelRow = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
         | { value: string }
         | undefined;
       const storeModel = storeModelRow?.value ?? '';
       const storeChunkRow = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
-      if (storeChunkRow.n > 0 && modelId.length > 0 && storeModel.length > 0 && storeModel !== modelId) {
+      if (storeChunkRow.n > 0 && !storeModel.trim()) {
+        throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
+      }
+      if (storeChunkRow.n > 0 && !modelIdMatches(storeModel, modelId)) {
         throw new PackManagerError(
           `prebuilt index was built with embedding model '${modelId}' but the store already holds chunks for '${storeModel}'; refusing to mix embedding spaces`,
         );
@@ -1423,10 +1454,16 @@ export class PackManager {
       const links = db
         .prepare('SELECT chunk_id, slide_id, pack_id, score, rank, computed_at FROM links')
         .all() as PrebuiltLinkRow[];
+      const importedChunkIds = new Set(chunkRows.map((row) => row.id));
       // PRR-120-F2: imported link rows must satisfy the same per-row bounds
       // verify.ts enforces — a tampered/malformed index must be refused, not
       // imported into the live store where learn.ts consumes score directly.
       for (const link of links) {
+        if (!importedChunkIds.has(link.chunk_id) || link.pack_id !== manifest.id) {
+          throw new PackManagerError(
+            `prebuilt index link row (${link.chunk_id} -> ${link.slide_id}) is not owned by pack ${manifest.id}`,
+          );
+        }
         const score = Number(link.score);
         if (!Number.isFinite(score) || score < -1 || score > 1) {
           throw new PackManagerError(

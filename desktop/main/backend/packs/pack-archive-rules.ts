@@ -261,7 +261,7 @@ export function parseCentralDirectory(
       name,
       uncompressedSize,
       compressedSize,
-      isDirectory: name.endsWith('/') || (mode !== 0 && (mode & 0o170000) === 0o040000),
+      isDirectory: name.endsWith('/'),
       isSymlink: mode !== 0 && (mode & 0o170000) === 0o120000,
       flags: u16(buf, pos + 8),
       compressionMethod: u16(buf, pos + 10),
@@ -270,6 +270,9 @@ export function parseCentralDirectory(
       externalAttributes,
     });
     pos += CENTRAL_HEADER_SIZE + nameLength + extraLength + commentLength;
+  }
+  if (pos !== eocd) {
+    throw fail(`${filename}: malformed zip central directory (entry count does not match declared size)`);
   }
   return { entries, prefixBytes: bufStart + centralStart - declaredCentralOffset };
 }

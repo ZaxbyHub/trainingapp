@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Pack installation and verification reject malformed ZIP and manifest inputs consistently, retain active content and links during version changes, reject mixed embedding models, deduplicate slide links, and skip invalid nested video metadata (#411).
+- A pack upgrade built with a different embedding model is refused; rebuild the pack for the current model or clear and rebuild the local library to switch models. Document ingest and pack install also refuse a populated library with no recorded model until it is cleared and rebuilt. The two tagged tester builds record the model on normal writes; no tagged build is known to create that unstamped state in normal use. This guard covers legacy or damaged local databases (#411).
+
 - Desktop search and Chat recover after clearing the library and importing replacement documents. A request interrupted by clear reports that the document store is temporarily unavailable (#437).
 - Desktop batch uploads report an outcome for each selected file in order. The Documents page lets users retry selected failures without resubmitting successful files. If two uploads target the same document name with different content, the first successful upload is retained and the conflicting file can be renamed and added again (#438).
 
