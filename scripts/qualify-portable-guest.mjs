@@ -158,54 +158,26 @@ const writeAsarWithoutModule = (asarPath, removePrefix) => {
   jsonBytes.copy(pickle, 16);
   return Buffer.concat([pickle, ...payloadFiles.map((file) => file.data)]);
 };
-const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
-// Tree termination that remains effective after the root has exited:
-// enumerate the live descendants of a root pid via WMI ParentProcessId
-// chains, taskkill each, then report survivors. Every CIM error is
-// TERMINATING ($ErrorActionPreference='Stop'), so an enumeration failure
-// can never read as a clean tree (R17).
-const TREE_KILL_SCRIPT = (rootPid) => `
-$ErrorActionPreference = 'Stop'
-try {
-  $killed = @()
-  for ($round = 0; $round -lt 10; $round++) {
-    $alive = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "Name='TrainingApp.exe'" |
-      Where-Object { $killed -notcontains $_.ProcessId }
-    $frontier = @(${rootPid})
-    if ($killed.Count -gt 0 -or $round -gt 0) { $frontier = @(${rootPid}) + $killed }
-    $desc = @()
-    foreach ($p in $alive) {
-      $walk = $_; $cur = $p
-      for ($depth = 0; $depth -lt 20 -and $cur; $depth++) {
-        if ($frontier -contains [int]$cur.ParentProcessId) { $desc += $p.ProcessId; break }
-        $cur = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "ProcessId=$($cur.ParentProcessId)" | Select-Object -First 1
-      }
-    }
-    if (-not $desc) { break }
-    foreach ($d in $desc) {
-      taskkill /PID $d /T /F 2>$null | Out-Null
-      $killed += $d
-    }
-    Start-Sleep -Milliseconds 300
-  }
-  $survivors = Get-CimInstance -ErrorAction Stop Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $killed -contains $_.ProcessId }
-  if ($survivors) { Write-Output ('TREE-SURVIVORS: ' + (($survivors | ForEach-Object ProcessId) -join ',')); exit 1 }
-  Write-Output ('TREE-CLEAN: ' + $killed.Count)
-} catch {
-  Write-Error ('TREE-PROBE-ERROR: ' + $_.Exception.Message)
-  exit 1
-}
-`;
-const terminateTreeByRoot = (rootPid) => {
-  const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', TREE_KILL_SCRIPT(rootPid)],
-    { encoding: 'utf8', timeout: 120000, windowsHide: true });
-  const output = `${probe.stdout || ''}\n${probe.stderr || ''}`;
-  if (probe.error || probe.status !== 0 || /TREE-PROBE-ERROR/.test(output)) {
-    return { ok: false, detail: `tree termination probe failed (exit ${probe.status}): ${output.slice(0, 300)}` };
-  }
-  if (/TREE-SURVIVORS/.test(output)) return { ok: false, detail: output.match(/TREE-SURVIVORS[^\n]*/)?.[0] ?? 'tree survivors observed' };
-  return { ok: true, detail: output.match(/TREE-CLEAN[^\n]*/)?.[0] ?? 'TREE-CLEAN' };
+const WRAPPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'qualify-portable-guest-job-wrapper.ps1');
+// launchInJob: every app instance runs inside the kernel job object
+// wrapper. The wrapper's OBSERVED EXIT is the tree-termination fact —
+// kill-on-close terminates every member regardless of ancestry (R15
+// final). Node reads JOB-PID:<n> to address the app over CDP.
+const launchInJob = (exe, args, cwd, env) => {
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', WRAPPER, '-Exe', exe, '-Arguments', (args || []).join(' '), '-WorkingDirectory', cwd],
+    { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  child.stdout.setEncoding('utf8');
+  let jobPid = null;
+  let wrapperOutput = '';
+  child.stdout.on('data', (chunk) => {
+    wrapperOutput += chunk;
+    const match = /JOB-PID:(\d+)/.exec(wrapperOutput);
+    if (match && jobPid === null) jobPid = Number(match[1]);
+  });
+  return { child, getPid: () => jobPid, getOutput: () => wrapperOutput };
 };
+const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
 const OFFLINE_PROXY = 'http://127.0.0.1:9';
 const READ_TIMEOUT_MS = 10 * 60 * 1000;
 const findDiagnosticsLog = (userDataDir) => {
@@ -386,21 +358,27 @@ async function runGuest() {
   fs.writeFileSync(brokenAsar, writeAsarWithoutModule(asarPath, `node_modules/${requiredDep}`));
   const brokenDigest = await hashFile(brokenAsar);
   if (brokenDigest === digest) fail('broken-copy digest must differ from the joined digest');
+  // Broken-copy control launched through the job wrapper: when the wrapper
+  // exits, the KERNEL has already killed every member (kill-on-close), so
+  // the observed wrapper exit IS the tree-termination fact — no ancestry
+  // reconstruction (R15 final).
   const brokenExe = exe.replace(candidateDir, brokenDir);
-  const brokenLaunch = spawnSync(brokenExe, {
-    cwd: brokenDir, timeout: 120000, windowsHide: true, encoding: 'utf8',
-    env: { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY },
+  const brokenJob = launchInJob(brokenExe, [], brokenDir,
+    { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
+  const brokenWrapped = await new Promise((resolve) => {
+    const deadline = Date.now() + 120000;
+    const poll = () => {
+      if (brokenJob.child.exitCode !== null) resolve({ exited: true, code: brokenJob.child.exitCode, out: brokenJob.getOutput() });
+      else if (Date.now() > deadline) resolve({ exited: false, out: brokenJob.getOutput() });
+      else setTimeout(poll, 300);
+    };
+    poll();
   });
-  const brokenText = `${brokenLaunch.stderr || ''}\n${brokenLaunch.stdout || ''}`;
-  if (brokenLaunch.pid) {
-    launchedPids.push(brokenLaunch.pid);
-    // The parent exited (spawnSync waited), so taskkill /T on the dead pid
-    // cannot enumerate its descendants — terminate them via the WMI
-    // ancestor-chain enumeration (live children still record the dead
-    // parent pid) and REQUIRE the observed-clean result.
-    const tree = terminateTreeByRoot(brokenLaunch.pid);
-    if (!tree.ok) fail(`broken-copy process tree termination unverified: ${tree.detail}`);
-  }
+  if (!brokenWrapped.exited) fail('the broken-copy wrapper never exited; tree termination unobserved');
+  if (brokenWrapped.out.includes('JOB-WRAPPER-ERROR')) fail(`broken-copy job wrapper failed: ${brokenWrapped.out.slice(0, 300)}`);
+  if (!/JOB-DONE/.test(brokenWrapped.out)) fail('the broken-copy wrapper did not observe the app exit and release the job (no JOB-DONE)');
+  launchedPids.push(...(brokenWrapped.out.match(/JOB-PID:(\d+)/g) || []).map((m) => Number(m.split(':')[1])));
+  const brokenText = brokenWrapped.out;
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
   if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
@@ -441,11 +419,9 @@ async function runGuest() {
     return { client: await CdpClient.connect(page.webSocketDebuggerUrl) };
   };
   const withApp = async (stepName, fn) => {
-    const child = spawn(exe, ['--remote-debugging-port=0', `--user-data-dir=${userData}`], {
-      cwd: candidateDir,
-      env: { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY, TRAININGAPP_QUALIFY_OFFLINE: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-    });
+    const job = launchInJob(exe, ['--remote-debugging-port=0', `--user-data-dir=${userData}`], candidateDir,
+      { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY, TRAININGAPP_QUALIFY_OFFLINE: '1' });
+    const child = job.child;
     try {
       const { client } = await connectToApp(child);
       const result = await fn(client);
@@ -458,30 +434,23 @@ async function runGuest() {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
-      if (child.pid) launchedPids.push(child.pid);
-      // Terminate the WHOLE tree: descendants (GPU/utility processes)
-      // would otherwise survive the parent's exit.
-      if (child.pid) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-      const exited = await new Promise((resolve) => {
-        const deadline = Date.now() + 15000;
+      if (job.getPid()) launchedPids.push(job.getPid());
+      child.kill();
+      // OBSERVED tree termination: the wrapper releases the job handle in its
+      // finally (kernel kill-on-close) and prints JOB-DONE; waiting for the
+      // wrapper to exit proves the sweep happened.
+      const wrapped = await new Promise((resolve) => {
+        const deadline = Date.now() + 30000;
         const poll = () => {
-          if (child.exitCode !== null) resolve(true);
+          const out = job.getOutput();
+          if (child.exitCode !== null && out.includes('JOB-DONE')) resolve(true);
           else if (Date.now() > deadline) resolve(false);
-          else setTimeout(poll, 200);
+          else setTimeout(poll, 300);
         };
         poll();
       });
-      if (!exited) {
-        const killed = await new Promise((resolve) => {
-          const deadline = Date.now() + 5000;
-          const poll = () => {
-            if (child.exitCode !== null) resolve(true);
-            else if (Date.now() > deadline) resolve(false);
-            else setTimeout(poll, 200);
-          };
-          poll();
-        });
-        if (!killed) fail(`qualified app process ${child.pid} did not exit after taskkill /T /F; process-tree termination unverified`);
+      if (!wrapped || !job.getOutput().includes('JOB-DONE')) {
+        fail(`app process tree termination unobserved (${stepName}); the job wrapper never completed`);
       }
     }
   };
