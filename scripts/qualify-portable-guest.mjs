@@ -276,16 +276,22 @@ async function runGuest() {
   if (!fs.existsSync(archive) || !validHead(head)) fail('--archive must exist and --head must be a 40-character commit');
   const digest = await hashFile(archive);
   const guestImage = process.env.TRAININGAPP_GUEST_IMAGE || `${os.hostname()}-${os.release()}`;
+  const launchedPids = [];
   const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
   const cleanupDirs = [stage];
   // Observed survivor check: any TrainingApp.exe process whose command
   // line points into OUR candidate/broken dirs is a live member of a tree
   // this run launched — it must be gone before cleanup can verify.
   const verifyNoSurvivors = () => {
+    // Literal Windows separators inside a PowerShell single-quoted string
+    // (embedded single quotes doubled); a -like wildcard guards each end.
+    const psPath = '*' + stage.replace(/'/g, "''") + '*';
     const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      `Get-CimInstance Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $_.CommandLine -like '*${stage.replace(/\\/g, '\\\\')}*' } | Select-Object -ExpandProperty ProcessId`],
+      `Get-CimInstance Win32_Process -Filter "Name='TrainingApp.exe'" | Where-Object { $_.CommandLine -like '${psPath}' } | Select-Object -ExpandProperty ProcessId`],
       { encoding: 'utf8', timeout: 60000, windowsHide: true });
     if (probe.error) return `survivor probe failed: ${probe.error.message}`;
+    // FAIL-CLOSED: an unsuccessful probe can never read as 'no survivors'.
+    if (probe.status !== 0) return `survivor probe failed (exit ${probe.status}): ${probe.stderr || 'no stderr'}`;
     const ids = (probe.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     return ids.length ? `surviving processes: ${ids.join(', ')}` : null;
   };
@@ -335,7 +341,12 @@ async function runGuest() {
     env: { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY },
   });
   const brokenText = `${brokenLaunch.stderr || ''}\n${brokenLaunch.stdout || ''}`;
-  if (brokenLaunch.pid) launchedPids.push(brokenLaunch.pid);
+  if (brokenLaunch.pid) {
+    launchedPids.push(brokenLaunch.pid);
+    // The parent exited (spawnSync waited), but descendants would survive
+    // it — terminate the whole tree like every other launch.
+    spawnSync('taskkill', ['/PID', String(brokenLaunch.pid), '/T', '/F'], { windowsHide: true });
+  }
   const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
   const startupRejection = rejectionMatch?.[0] ?? '';
   if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
@@ -357,7 +368,6 @@ async function runGuest() {
   }
   const userData = path.join(stage, 'userdata');
   let docIdentity = null;
-  const launchedPids = [];
   const steps = [];
   // Connects to the app's CDP endpoint and returns the client. The caller
   // owns the client socket. Pre-start crash rejection: every launch must
