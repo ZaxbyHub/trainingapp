@@ -26,6 +26,6 @@ RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY . .
-RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
+RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
 CMD ["python", "-m", "pytest", "tests/", "-q", "--tb=short", "-ra", "--durations=25", "--timeout=600", "--timeout-method=thread"]
