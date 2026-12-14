@@ -19,6 +19,7 @@ vi.mock('../db/conversations', () => ({
 }));
 
 import * as conversationsDb from '../db/conversations';
+import * as conversationProtocol from '../db/conv-protocol';
 
 const mockListConversations = conversationsDb.listConversations as ReturnType<typeof vi.fn>;
 const mockGetConversation = conversationsDb.getConversation as ReturnType<typeof vi.fn>;
@@ -247,6 +248,65 @@ describe('useConversations', () => {
   });
 
   describe('CRUD Operations', () => {
+    it('reopens a recently interrupted conversation after its admitted terminal write commits', async () => {
+      const { result } = renderHook(() => useConversations());
+      await waitFor(() => expect(result.current.historyReady).toBe(true));
+      const owner = createMockConversation({ id: 'recent-owner' });
+      const partial: ChatMessage[] = [
+        { id: 'partial', role: 'assistant', content: 'accepted tail', timestamp: 1, interrupted: true },
+      ];
+      let releaseWrite!: () => void;
+      const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+      mockGetConversation.mockImplementation(async () => ({ ...owner }));
+      mockUpdateConversation.mockImplementationOnce(async () => {
+        await writeGate;
+        owner.messages = partial;
+        return true;
+      });
+      const scope = result.current.captureConversationSaveScope();
+      let write: void | Promise<void> = undefined;
+      let reopen = Promise.resolve();
+
+      try {
+        act(() => { write = scope.save(owner.id, partial, 'server', 'test-model'); });
+        await waitFor(() => expect(mockUpdateConversation).toHaveBeenCalledOnce());
+        act(() => { reopen = result.current.selectConversation(owner.id); });
+        expect(result.current.isSelectingConversation).toBe(true);
+        expect(mockGetConversation).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          releaseWrite();
+          await Promise.all([write, reopen]);
+        });
+        expect(result.current.currentMessages).toEqual(partial);
+      } finally {
+        releaseWrite();
+      }
+    });
+
+    it('keeps the displayed owner until a held selection resolves and rejects new admissions while it waits', async () => {
+      const { result } = renderHook(() => useConversations());
+      await waitFor(() => expect(result.current.historyReady).toBe(true));
+      const displayed = result.current.captureConversationSaveScope();
+      const incoming = createMockConversation({ id: 'incoming' });
+      let finishSelection!: () => void;
+      const held = new Promise<typeof incoming>((resolve) => { finishSelection = () => resolve(incoming); });
+      mockGetConversation.mockReturnValueOnce(held);
+      let selection!: Promise<void>;
+      act(() => { selection = result.current.selectConversation('incoming'); });
+
+      expect(result.current.isSelectingConversation).toBe(true);
+      expect(displayed.isCurrentView()).toBe(true);
+      expect(result.current.captureConversationSaveScope().isCurrentView()).toBe(false);
+
+      await act(async () => {
+        finishSelection();
+        await selection;
+      });
+      expect(result.current.isSelectingConversation).toBe(false);
+      expect(result.current.currentConversationId).toBe('incoming');
+      expect(displayed.isCurrentView()).toBe(false);
+    });
+
     it('selectConversation loads messages for given id', async () => {
       const mockConv = createMockConversation({
         id: 'conv-1',
@@ -564,6 +624,78 @@ describe('useConversations', () => {
   });
 
   describe('saveMessages', () => {
+    it.each(['after', 'during'])('keeps the old owner’s proven delete epoch when navigation occurs %s the delete', async (timing) => {
+      let epoch = 0;
+      const readEpoch = vi.spyOn(conversationProtocol, 'readConversationEpoch').mockImplementation(async () => epoch);
+      const { result } = renderHook(() => useConversations());
+      await waitFor(() => expect(result.current.historyReady).toBe(true));
+      const scope = result.current.captureConversationSaveScope();
+      const owner = createMockConversation({ id: 'interrupted-owner' });
+      const partial: ChatMessage[] = [
+        { id: 'partial', role: 'assistant', content: 'accepted prefix', timestamp: 1, interrupted: true },
+      ];
+      mockGetConversation.mockResolvedValue(owner);
+      let signalDeleteStarted!: () => void;
+      const deleteStarted = new Promise<void>((resolve) => { signalDeleteStarted = resolve; });
+      let commitDelete!: () => void;
+      const commitGate = new Promise<void>((resolve) => { commitDelete = resolve; });
+      mockDeleteConversation.mockImplementationOnce(async (_id, options) => {
+        expect(options.stateEpoch).toBe(epoch);
+        signalDeleteStarted();
+        await commitGate;
+        epoch += 1;
+        options.onCommittedEpoch(epoch);
+        return true;
+      });
+
+      try {
+        await act(async () => {
+          const deletion = result.current.removeConversation('different-conversation');
+          await deleteStarted;
+          let queuedSave: void | Promise<void> = undefined;
+          if (timing === 'during') {
+            result.current.newChat();
+            queuedSave = scope.save(owner.id, partial, 'server', 'test-model');
+          }
+          commitDelete();
+          expect(await deletion).toBe(true);
+          if (timing === 'after') result.current.newChat();
+          await (timing === 'during' ? queuedSave : scope.save(owner.id, partial, 'server', 'test-model'));
+        });
+
+        expect(scope.isCurrentView()).toBe(false);
+        expect(mockUpdateConversation).toHaveBeenCalledWith(owner.id,
+          expect.objectContaining({ messages: partial }),
+          expect.objectContaining({ stateEpoch: 1 }));
+      } finally {
+        readEpoch.mockRestore();
+      }
+    });
+
+    it('does not rebind another save from the same draft after an unknown epoch advance', async () => {
+      let epoch = 0;
+      const readEpoch = vi.spyOn(conversationProtocol, 'readConversationEpoch').mockImplementation(async () => epoch);
+      try {
+        const { result } = renderHook(() => useConversations());
+        await waitFor(() => expect(result.current.historyReady).toBe(true));
+        const messages: ChatMessage[] = [{ id: 'old', role: 'user', content: 'old draft', timestamp: 1 }];
+        const first = result.current.captureConversationSaveScope();
+        epoch = 1;
+
+        await act(async () => {
+          expect(await result.current.renameConversation('pre-clear-sidebar-entry', 'renamed')).toBe(false);
+          await first.save(undefined, messages, 'server', 'test-model');
+          await result.current.captureConversationSaveScope().save(undefined, messages, 'server', 'test-model');
+        });
+
+        expect(mockCreateConversation).not.toHaveBeenCalled();
+        expect(mockUpdateConversation).not.toHaveBeenCalled();
+        expect(result.current.persistenceError).toContain('Conversation history changed');
+      } finally {
+        readEpoch.mockRestore();
+      }
+    });
+
     it('returns early when messages array is empty', async () => {
       const { result } = renderHook(() => useConversations());
 

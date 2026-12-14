@@ -312,10 +312,9 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     renderChat();
     await act(async () => {});
     const input = screen.getByLabelText('Message input');
-    const send = screen.getByRole('button', { name: /send/i });
     // Send A; runGeneration reaches the pending settings await.
     fireEvent.change(input, { target: { value: 'first question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await act(async () => {});
     expect(captures.budgets.length, 'send A constructed its manager').toBe(1);
     // Stop A (terminalize nulls tokenStreamManagerRef).
@@ -333,7 +332,7 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     expect(captures.setterCalls, 'the stopped send must not publish its settings').toHaveLength(0);
     // Send B: read fails; B must construct at (and keep) the floor.
     fireEvent.change(input, { target: { value: 'second question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.budgets.length).toBe(2), { timeout: 10_000 });
     await act(async () => {});
     expect(captures.setterCalls, 'no stale 900000 ever reached the setter').toHaveLength(0);
@@ -353,9 +352,8 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     renderChat();
     await act(async () => {});
     const input = screen.getByLabelText('Message input');
-    const send = screen.getByRole('button', { name: /send/i });
     fireEvent.change(input, { target: { value: 'first question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.setterCalls.length).toBe(1), { timeout: 10_000 });
     expect(captures.setterCalls[0], 'send 1 applies the raised budget').toBe(900_000);
     // The mocked stream never completes, so send 1 stays busy: stop it before
@@ -363,7 +361,7 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
     await act(async () => {});
     fireEvent.change(input, { target: { value: 'second question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.budgets.length).toBe(2), { timeout: 10_000 });
     await act(async () => {});
     // A REJECTED read never reaches the sink (onSettings fires on resolution
@@ -386,15 +384,14 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     renderChat();
     await act(async () => {});
     const input = screen.getByLabelText('Message input');
-    const send = screen.getByRole('button', { name: /send/i });
     fireEvent.change(input, { target: { value: 'first question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.setterCalls.length).toBe(1), { timeout: 10_000 });
     expect(captures.setterCalls[0]).toBe(900_000);
     fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
     await act(async () => {});
     fireEvent.change(input, { target: { value: 'second question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.budgets.length).toBe(2), { timeout: 10_000 });
     await act(async () => {});
     expect(captures.setterCalls[1], 'the key-less read applies the LAST-KNOWN budget, never a reset to the floor').toBe(900_000);
@@ -414,15 +411,14 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     renderChat();
     await act(async () => {});
     const input = screen.getByLabelText('Message input');
-    const send = screen.getByRole('button', { name: /send/i });
     fireEvent.change(input, { target: { value: 'first question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.setterCalls.length).toBe(1), { timeout: 10_000 });
     expect(captures.setterCalls[0]).toBe(900_000);
     fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
     await act(async () => {});
     fireEvent.change(input, { target: { value: 'second question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.budgets.length).toBe(2), { timeout: 10_000 });
     await act(async () => {});
     expect(captures.setterCalls[1], 'an out-of-range response applies the LAST-KNOWN budget, never 999').toBe(900_000);
@@ -476,15 +472,14 @@ describe('#351 ChatPage uses the budget resolver at the desktop construction sit
     renderChat();
     await act(async () => {});
     const input = screen.getByLabelText('Message input');
-    const send = screen.getByRole('button', { name: /send/i });
     fireEvent.change(input, { target: { value: 'first question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.setterCalls.length).toBe(1), { timeout: 10_000 });
     expect(captures.setterCalls[0], 'send 1 (external active) raises the budget').toBe(900_000);
     fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
     await act(async () => {});
     fireEvent.change(input, { target: { value: 'second question' } });
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
     await waitFor(() => expect(captures.budgets.length).toBe(2), { timeout: 10_000 });
     await act(async () => {});
     expect(captures.setterCalls[1], 'send 2 (external off) must not raise the local watchdog').toBe(DESKTOP_FIRST_BYTE_TIMEOUT_MS);

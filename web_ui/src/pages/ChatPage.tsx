@@ -40,6 +40,7 @@ import { SAFETY_REFUSAL_TEXT } from '../lib/rag/safety-notice';
 import { downloadConversation } from '../lib/export/conversation-export';
 import { messagesForRegenerate } from '../lib/chat/message-ops';
 import { sequenceConversationSave } from '../lib/chat/save-sequencer';
+import type { ConversationSaveScope, SaveConversation } from '../hooks/useConversations';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { NEW_DRAFT_SENTINEL } from '../lib/chat/draft-store';
 import { fetchModelStatus, isElectron, modelsAbsentForRealEngine, useDesktopSession } from '../lib/desktop-session';
@@ -76,6 +77,21 @@ export const CHECKPOINT_INTERVAL_MS = 2000;
  */
 const NEW_CONVERSATION_RESERVED_KEY = '\u0000new';
 
+async function saveForTurn(
+  scope: ConversationSaveScope,
+  owner: string | undefined,
+  save: () => void | Promise<void>,
+): Promise<void> {
+  // Admitting a real save immediately orders it with deletes. Waiting in a
+  // second queue here can let a delete in the new view overtake this owner's
+  // terminal save. Standalone callers still need the per-owner sequencer.
+  if (scope.mutationsAreSequenced) {
+    await save();
+  } else {
+    await sequenceConversationSave(owner ?? NEW_CONVERSATION_RESERVED_KEY, save);
+  }
+}
+
 /**
  * #269 (R3): the single terminalization protocol's reason. Drives whether the
  * finalized partial is persisted (switch / stop / engine-switch / unmount
@@ -90,6 +106,18 @@ type TerminalReason =
   | 'session-clear'
   | 'messages-cleared'
   | 'clear-chat';
+
+function shouldSavePartial(reason: TerminalReason): boolean {
+  return reason === 'switch' || reason === 'stop' || reason === 'engine-switch' || reason === 'unmount';
+}
+
+function finalizePartial(thread: ChatMessage[], assistantId: string, reason: TerminalReason): ChatMessage[] {
+  return thread.map((msg) => {
+    if (msg.id !== assistantId) return msg;
+    const { isStreaming: _streaming, interrupted: _interrupted, ...rest } = msg;
+    return reason === 'stop' ? { ...rest, stopped: true } : { ...rest, interrupted: true };
+  });
+}
 
 /**
  * D7 (issue #83): the injected pinned-slide text — a header line with the
@@ -106,19 +134,9 @@ export function composePinnedContext(pinned: PinnedSlide): string {
 export interface ChatPageProps {
   messages: ChatMessage[];
   onMessagesChange: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
-  /** Persist `messages` into the conversation identified by `conversationId`.
-   *  The owning id is captured at send time (S1) so an in-flight stream can
-   *  never write to a conversation other than the one that produced it.
-   *  #269 (R2): may return a promise — ChatPage sequences every message save
-   *  per conversation and a save settles only when the persistence layer's
-   *  own promise settles. */
-  onSaveConversation: (
-    conversationId: string | undefined,
-    messages: ChatMessage[],
-    mode: 'server' | 'wllama',
-    modelUsed: string,
-    onCreate?: (newId: string) => void
-  ) => void | Promise<void>;
+  onSaveConversation: SaveConversation;
+  captureConversationSaveScope?: () => ConversationSaveScope;
+  isSelectingConversation?: boolean;
   /** The active conversation id (lifted state from useConversations). */
   currentConversationId: string | undefined;
   /** Set the active conversation id (also updates the ref mirror). Exposed so
@@ -189,7 +207,7 @@ function conversationStorageTag(mode: ReturnType<typeof useInferenceMode>['mode'
   return mode === 'api' ? 'server' : 'wllama';
 }
 
-function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConversation, currentConversationId, setCurrentConversationId, onNewChat, onOpenSettings, onNavigateToDocuments, onOpenTraining, pinnedSlide, onDismissPinnedSlide }: ChatPageProps) {
+function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConversation, captureConversationSaveScope, isSelectingConversation = false, currentConversationId, setCurrentConversationId, onNewChat, onOpenSettings, onNavigateToDocuments, onOpenTraining, pinnedSlide, onDismissPinnedSlide }: ChatPageProps) {
   const { mode, browserEngine, ragPreset, isModelReady, isServerConnected, modelLoadingProgress, setModelLoadingProgress } = useInferenceMode();
   // B9 (issue #67): desktop session drives the SSE endpoint/auth and the
   // first-run model gate. Both are inert outside Electron (session null,
@@ -240,6 +258,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   const messages = messagesProp;
   const setMessages = onMessagesChange;
   const [isLoading, setIsLoading] = useState(false);
+  const [isSettlingStoppedCreate, setIsSettlingStoppedCreate] = useState(false);
   // PRE-2: true once the in-flight turn was cancelled (Stop / clear / switch); reset when
   // the next turn starts. Lets the message list announce "Response stopped", not "complete".
   const [turnStopped, setTurnStopped] = useState(false);
@@ -313,12 +332,11 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     if (!isModelLoading) return undefined;
     const id = setInterval(() => setModelLoadNow(Date.now()), 1_000);
     return () => clearInterval(id);
-  }, [isModelLoading]);  const [clearConfirmState, setClearConfirmState] = useState<'idle' | 'confirming'>('idle');
+  }, [isModelLoading]);
+
+  const [clearConfirmState, setClearConfirmState] = useState<'idle' | 'confirming'>('idle');
   const tokenStreamManagerRef = useRef<TokenStreamManager | null>(null);
-  // #269 (R3): the ACTIVE stream's terminalizer (at most one stream at a time
-  // — handleSend blocks overlaps). Every stream-cancellation site (switch,
-  // Stop, engine switch, unmount, session clear, cleared messages, clear
-  // chat) cancels through terminalizeStream below, never an ad-hoc sequence.
+  const pendingTurnRef = useRef<((reason: TerminalReason) => void) | null>(null);
   const activeStreamRef = useRef<{
     manager: TokenStreamManager;
     terminalize: (reason: TerminalReason) => void;
@@ -386,40 +404,11 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   // non-empty→non-empty switch). This is ADDITIVE to the existing
   // non-empty→empty New-Chat guard below; both must be preserved.
   const prevConversationIdRef = useRef(currentConversationId);
-  // F1 (reviewer): owning-conversation-id ref for the in-flight stream. Set
-  // synchronously at send time and updated synchronously in the send-time
-  // save's onCreate callback, so runGeneration's onDone/onError read the
-  // CURRENT owning id (which may have just been created) rather than a stale
-  // closure value. Without this, a first-turn send captures
-  // owningConversationId===undefined and onDone later saves with undefined →
-  // a DUPLICATE conversation is created.
-  const owningConversationIdRef = useRef<string | undefined>(currentConversationId);
-  // Issue #118: live mirror of the current conversation id for the terminal
-  // stream callbacks. On a first turn the conversation id is adopted mid-send
-  // (below) AFTER runGeneration's memoized closure captured undefined — a
-  // closure compare in onDone/onError would then fail forever and the
-  // done-payload fields (sources/citations/grounding/learn) would never reach
-  // the live UI. Same pattern as pinnedSlideRef (D7): read through a ref so
-  // the check reflects the CURRENT conversation, never a stale closure.
-  const currentConversationIdRef = useRef<string | undefined>(currentConversationId);
+  const currentConversationIdRef = useRef(currentConversationId);
   currentConversationIdRef.current = currentConversationId;
-  // PRR-001: owning-messages ref for the in-flight stream. Mirrors runGeneration's
-  // local `snapshot` (the owning conversation's messages, updated on each token)
-  // so the switch / unmount / engine-switch effects can read the OWNING
-  // conversation's partial turn — NOT the live `messagesRef`, which a mid-stream
-  // conversation switch reassigns to the switched-TO conversation's messages
-  // (and which the messagesRef-mirror passive effect clobbers before the switch
-  // effect's create runs). Parallels owningConversationIdRef. nulled when the
-  // stream finalizes so stale data can't be re-persisted after completion.
-  const owningMessagesRef = useRef<ChatMessage[] | null>(null);
-  // #269 (R3): ONE terminalization entry point for every stream-cancellation
-  // site. The per-stream protocol itself lives in runGeneration (it owns the
-  // stream's snapshot + finalized flag); this just dispatches to the ACTIVE
-  // stream, if any.
   const terminalizeStream = useCallback((reason: TerminalReason) => {
-    const active = activeStreamRef.current;
-    if (!active) return;
-    active.terminalize(reason);
+    pendingTurnRef.current?.(reason);
+    activeStreamRef.current?.terminalize(reason);
   }, []);
 
   // Issue #34 item 6p (AC6, session-clear bus): register this page's clear
@@ -430,7 +419,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   // isBusy always reflects the live stream state. Cleanup unregisters on
   // unmount.
   useEffect(() => registerClearHandler({
-    isBusy: () => isLoading || tokenStreamManagerRef.current !== null || abortControllerRef.current !== null,
+    isBusy: () => isLoading || pendingTurnRef.current !== null || activeStreamRef.current !== null,
     onClear: () => {
       terminalizeStream('session-clear');
       setMessages([]);
@@ -438,7 +427,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   }), [isLoading, terminalizeStream, setMessages]);
 
   useEffect(() => {
-    if (prevConversationIdRef.current !== currentConversationId && tokenStreamManagerRef.current) {
+    if (prevConversationIdRef.current !== currentConversationId) {
       // A conversation switch happened while a stream is active — including a
       // switch to New Chat (A → undefined). #269 (R3): terminalize FIRST
       // (cancel, whose flush routes the buffered tail through the guarded
@@ -455,7 +444,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   const isBrowserMode = mode === 'browser-local';
   // The local browser model gates input only when it is the generator.
   const isModelBlocked = isBrowserMode && !isModelReady && !browserExternal && !desktopExternal;
-  const isInputDisabled = isLoading || isModelBlocked || isModelLoading;
+  const isInputDisabled = isLoading || isSelectingConversation || isSettlingStoppedCreate || isModelBlocked || isModelLoading;
   // (Issue #156: no image-attachment capability — the packaged browser LLM,
   // LFM2-1.2B-RAG, is text-only; the multimodal mmproj surface is gone.)
 
@@ -547,18 +536,14 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   // genuine unmount, NOT on every conversation switch. Previously the dep was
   // `[currentConversationId]`; because React runs pending effect DESTROYS
   // before CREATES on a dep change, that cleanup ran BEFORE the switch
-  // effect's create on an A->B switch — nulling `tokenStreamManagerRef.current`
-  // first and making the PRR-001 switch-effect persist line unreachable (dead
-  // code). With `[]`, the switch effect owns mid-stream persistence on a
-  // conversation switch; this cleanup owns only true unmount. Reads from refs
-  // (owningConversationIdRef + owningMessagesRef, both kept fresh) so the `[]`
-  // dep is safe — no stale closure values.
+  // effect's create on an A->B switch. Reads the terminalizers through refs.
   useEffect(() => {
     return () => {
       // S2/S3: if a stream was in flight, terminalize it (cancel-flush into
       // the owning snapshot, finalize, persist to the owning id) so unmount
       // (e.g. navigating away mid-generation) doesn't discard the turn or
       // leave a blinking cursor persisted.
+      pendingTurnRef.current?.('unmount');
       const active = activeStreamRef.current;
       if (active) {
         active.terminalize('unmount');
@@ -585,8 +570,9 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   const runGeneration = useCallback((
     text: string,
     assistantMessageId: string,
-    _owningConversationId: string | undefined,
-    owningMessages: ChatMessage[]
+    owningId: string | undefined,
+    owningMessages: ChatMessage[],
+    scope: ConversationSaveScope
   ) => {
     // Create TokenStreamManager for this request
     const streamManager = new TokenStreamManager(
@@ -602,91 +588,52 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     );
     tokenStreamManagerRef.current = streamManager;
 
-    // A local accumulator for the owning snapshot. onToken ALWAYS updates this
-    // snapshot (+ owningMessagesRef) and commits to the live view only when
-    // the view still belongs to the owner (#269 B2 — deriving from messagesRef
-    // let a mid-stream switch corrupt whichever conversation was on screen).
     let snapshot = owningMessages;
-    // #269 (R3): per-stream finalized flag — set by EVERY terminal path
-    // (onDone, onError, terminalize). Once set, checkpoints are refused both
-    // at issue time and at their sequenced turn.
     let finalized = false;
-    // #269 (AC5): checkpoint throttle anchor (Date.now-based, so fake-timer
-    // tests drive it). Anchored at stream start so the first tokens inside
-    // the window never fire an early checkpoint.
     let lastCheckpointAt = Date.now();
-    owningMessagesRef.current = snapshot;
+    const viewOwnsTurn = () => scope.isCurrentView() && currentConversationIdRef.current === owningId;
+    const saveThread = (thread: ChatMessage[]) =>
+      saveForTurn(scope, owningId, () =>
+        scope.save(owningId, thread, conversationStorageTag(mode), browserEngine)
+      ).catch((err) => console.error('[ChatPage] Turn save failed', err));
 
-    // #269 (R3): the single terminalization protocol for THIS stream. Order:
-    // (1) mark finalized (no further checkpoints); (2) cancel() FIRST — the
-    // buffered tail flushes through the GUARDED onToken into the OWNING
-    // snapshot (PRR-005: snapshot-before-cancel lost every buffered token),
-    // touching the view only when it still belongs to the owner; (3) read the
-    // owning snapshot (NO snapshot → no save; never fall back to messagesRef,
-    // which may belong to a different conversation by now); (4) finalize the
-    // thread (isStreaming stripped, interrupted cleared, stopped:true only
-    // for a user Stop); (5) persist through the module-scope per-conversation
-    // sequencer when the reason persists; (6) replace the view only for
-    // stop/engine-switch AND only when the view belongs to the owner;
-    // (7) null the stream refs.
+    const releaseStream = () => {
+      tokenStreamManagerRef.current = null;
+      activeStreamRef.current = null;
+      abortControllerRef.current = null;
+    };
+
     const terminalize = (reason: TerminalReason) => {
-      if (finalized) return;
+      if (finalized || tokenStreamManagerRef.current !== streamManager) return;
       finalized = true;
+      // cancel() flushes previously accepted bytes through onToken.
       streamManager.cancel();
-      if (tokenStreamManagerRef.current === streamManager) {
-        tokenStreamManagerRef.current = null;
-      }
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
-      // S7: also interrupt the LLM engine directly. web-llm's `signal` field
-      // is inert at runtime (web-llm-service wires an abort→interruptGenerate
-      // listener as the real mechanism), so the AbortController above is not
-      // sufficient for WebGPU generation. WllamaService.interrupt aborts its
-      // real internal controller (harmless + desired).
+      const controller = abortControllerRef.current;
+      releaseStream();
+      controller?.abort();
       try {
         getLLMService(browserEngine).interrupt();
       } catch (err) {
         console.warn('[ChatPage] LLM interrupt failed during stream cancel', err);
       }
-      // The unmount path never touches state (the component is going away).
       if (reason !== 'unmount') {
         setTurnStopped(true);
         setIsLoading(false);
       }
-      if (activeStreamRef.current && activeStreamRef.current.manager === streamManager) {
-        activeStreamRef.current = null;
+      const thread = finalizePartial(snapshot, assistantMessageId, reason);
+      if (shouldSavePartial(reason)) void saveThread(thread);
+      if ((reason === 'stop' || reason === 'engine-switch') && viewOwnsTurn()) {
+        messagesRef.current = thread;
+        setMessages(thread);
       }
-      const snapshotNow = owningMessagesRef.current;
-      if (snapshotNow === null) return; // no owning snapshot → nothing to persist
-      const owningId = owningConversationIdRef.current;
-      const finalizedThread = snapshotNow.map((msg) => {
-        if (!msg.isStreaming) return msg;
-        const { isStreaming: _isStreaming, interrupted: _interrupted, ...rest } = msg;
-        void _isStreaming;
-        void _interrupted;
-        // `stopped` marks a USER stop (#269 AC7) — the only reason that sets it.
-        return reason === 'stop' ? { ...rest, stopped: true } : rest;
-      });
-      const persist =
-        reason === 'switch' || reason === 'stop' || reason === 'engine-switch' || reason === 'unmount';
-      if (persist) {
-        sequenceConversationSave(owningId ?? NEW_CONVERSATION_RESERVED_KEY, () =>
-          onSaveConversation(owningId, finalizedThread, conversationStorageTag(mode), browserEngine)
-        ).catch((err) => {
-          console.error('[ChatPage] Terminal save failed', err);
-        });
-      }
-      if (
-        (reason === 'stop' || reason === 'engine-switch') &&
-        currentConversationIdRef.current === owningId
-      ) {
-        messagesRef.current = finalizedThread;
-        setMessages(finalizedThread);
-      }
-      // Clear the owning snapshot so a later switch/unmount can't re-persist it.
-      owningMessagesRef.current = null;
+    };
+
+    // Async producer routes can resume before React runs the switch effect.
+    const stillGenerating = () => {
+      if (finalized || tokenStreamManagerRef.current !== streamManager) return false;
+      if (viewOwnsTurn()) return true;
+      terminalize('switch');
+      return false;
     };
     activeStreamRef.current = { manager: streamManager, terminalize };
 
@@ -700,7 +647,6 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     const maybeCheckpoint = (thread: ChatMessage[]) => {
       if (finalized) return;
       if (tokenStreamManagerRef.current !== streamManager) return;
-      const owningId = owningConversationIdRef.current;
       if (owningId === undefined) return; // no owning conversation to checkpoint into
       const now = Date.now();
       if (now - lastCheckpointAt < CHECKPOINT_INTERVAL_MS) return;
@@ -708,9 +654,9 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       const checkpointThread = thread.map((msg) =>
         msg.isStreaming ? { ...msg, interrupted: true } : msg
       );
-      sequenceConversationSave(owningId, () => {
+      void saveForTurn(scope, owningId, () => {
         if (finalized) return; // terminalized while queued — drop
-        return onSaveConversation(owningId, checkpointThread, conversationStorageTag(mode), browserEngine);
+        return scope.save(owningId, checkpointThread, conversationStorageTag(mode), browserEngine);
       }).catch((err) => {
         console.error('[ChatPage] Checkpoint save failed', err);
       });
@@ -718,19 +664,14 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
 
     // Wire token callback - append tokens to assistant message.
     streamManager.onToken((token) => {
-      // #269 (B2): derive the next array from the closure OWNING snapshot —
-      // never the live messagesRef (a mid-stream switch reassigns it to the
-      // switched-TO conversation's messages). Always update the snapshot +
-      // its mirror; commit to the live view only when the view still belongs
-      // to the owning conversation (the same guard onDone/onError use).
+      if (tokenStreamManagerRef.current !== streamManager) return;
       const next = snapshot.map((msg) =>
         msg.id === assistantMessageId
           ? { ...msg, content: msg.content + token, timestamp: Date.now() }
           : msg
       );
       snapshot = next;
-      owningMessagesRef.current = snapshot;
-      if (currentConversationIdRef.current === owningConversationIdRef.current) {
+      if (viewOwnsTurn()) {
         messagesRef.current = next;
         setMessages(next);
       }
@@ -743,10 +684,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     // snapshot already reflects every streamed token here. Read from the
     // snapshot (NOT messagesRef) so a mid-stream switch cannot mis-target.
     streamManager.onDone((data) => {
-      // #269: mark terminal (no further checkpoints), but still process the
-      // payload — a late done racing a cancel (registered before the cancel)
-      // keeps its base behavior: the owning view/save still land (C13 pins
-      // this), sequenced behind any earlier save for the conversation.
+      if (!stillGenerating()) return;
       finalized = true;
       const updated = snapshot.map((msg) => {
         if (msg.id !== assistantMessageId) return msg;
@@ -777,59 +715,18 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           safety: data.safety,
         };
       });
-      snapshot = updated;
-      // PRR-001: keep the ref in sync, then null it once the turn is finalized
-      // so a later switch/unmount/engine-switch can't re-persist a completed
-      // turn (the stream manager ref is also nulled below).
-      owningMessagesRef.current = snapshot;
-      // F1: read the owning id from the REF (updated synchronously by the
-      // send-time save's onCreate callback when a first-turn conversation is
-      // created), NOT the captured `owningConversationId` param — which is
-      // undefined on a first turn and would cause a duplicate conversation.
-      const liveOwningId = owningConversationIdRef.current;
-      // Only update live UI state if the user is still on the owning
-      // conversation; otherwise leave the switched-to view untouched. The
-      // comparison reads the live mirror ref (#118): the closure-captured
-      // currentConversationId goes stale on a first turn, where the id is
-      // adopted mid-send after this closure was created.
-      if (currentConversationIdRef.current === liveOwningId) {
-        messagesRef.current = updated;
-        setMessages(updated);
-      }
-      // Save to Dexie — always to the OWNING id (S1), sequenced per
-      // conversation (#269). The VIEW, the busy state and the stream refs are
-      // all released synchronously above/below, so Send and Regenerate stay
-      // usable while an earlier save for this conversation is still in flight.
-      sequenceConversationSave(liveOwningId ?? NEW_CONVERSATION_RESERVED_KEY, () =>
-        onSaveConversation(liveOwningId, updated, conversationStorageTag(mode), browserEngine)
-      ).catch((err) => {
-        console.error('[ChatPage] Completion save failed', err);
-      });
-      if (tokenStreamManagerRef.current === streamManager) {
-        setIsLoading(false);
-        tokenStreamManagerRef.current = null;
-        owningMessagesRef.current = null;
-        activeStreamRef.current = null;
-        // PRR-102 (PR #264 review): release the busy signal's THIRD leg —
-        // the stream's AbortController. It was never nulled on completion, so
-        // the session-clear handler's isBusy stayed true forever after a
-        // normal turn in the default browser mode (the controller is only set
-        // on that path), which deadened AC6's auto-clear deferral exit, kept
-        // the origin-wide session-active lock held and spun the 30 s re-arm
-        // poll indefinitely. The terminalize path nulls both refs on CANCEL;
-        // this is the completion counterpart. Safe inside the same-manager
-        // guard: a newer stream (blocked from overlapping by handleSend)
-        // would have replaced tokenStreamManagerRef first.
-        abortControllerRef.current = null;
-      }
+      messagesRef.current = updated;
+      setMessages(updated);
+      void saveThread(updated);
+      releaseStream();
+      setIsLoading(false);
     });
 
     // Wire error callback. Like onDone, onError fires synchronously after
     // flushBuffer() inside TokenStreamManager.error(), so read from snapshot.
     // S6: set the structured `error` field instead of injecting into content.
     streamManager.onError((errorMessage) => {
-      // #269: mark terminal (no further checkpoints); like onDone, a late
-      // error still finalizes + persists (base behavior).
+      if (!stillGenerating()) return;
       finalized = true;
       const updated = snapshot.map((msg) => {
         if (msg.id !== assistantMessageId) return msg;
@@ -838,30 +735,11 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
         void _interrupted;
         return { ...rest, error: errorMessage };
       });
-      snapshot = updated;
-      owningMessagesRef.current = snapshot;
-      const liveOwningId = owningConversationIdRef.current;
-      if (currentConversationIdRef.current === liveOwningId) {
-        messagesRef.current = updated;
-        setMessages(updated);
-      }
-      // S2: persist the errored turn to the OWNING id so the partial answer +
-      // user question survive (the save layer strips isStreaming — S3),
-      // sequenced per conversation (#269).
-      sequenceConversationSave(liveOwningId ?? NEW_CONVERSATION_RESERVED_KEY, () =>
-        onSaveConversation(liveOwningId, updated, conversationStorageTag(mode), browserEngine)
-      ).catch((err) => {
-        console.error('[ChatPage] Error save failed', err);
-      });
-      if (tokenStreamManagerRef.current === streamManager) {
-        setIsLoading(false);
-        tokenStreamManagerRef.current = null;
-        owningMessagesRef.current = null;
-        activeStreamRef.current = null;
-        // PRR-102: the error path is a turn completion too — release the
-        // AbortController leg of the busy signal (see onDone above).
-        abortControllerRef.current = null;
-      }
+      messagesRef.current = updated;
+      setMessages(updated);
+      void saveThread(updated);
+      releaseStream();
+      setIsLoading(false);
     });
 
     // Issue #365 (WI4): PRE-ROUTE clinical safety branch. Runs before the
@@ -923,7 +801,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           // seed would masquerade as last-known data for later sends).
           // (Phase-4.5 review F-1; the failed/key-less/invalid contract keeps
           // the LAST SUCCESSFUL reading per the state block above.)
-          if (tokenStreamManagerRef.current !== streamManager) return;
+          if (!stillGenerating()) return;
           // Review finding reliability-performance-001: raise the watchdog only
           // when the backend is generating through the external endpoint. The
           // settings response always reports the effective first-byte value
@@ -937,7 +815,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           );
         });
         // Stopped, or superseded by a newer send, while the settings loaded.
-        if (tokenStreamManagerRef.current !== streamManager) return;
+        if (!stillGenerating()) return;
         try {
           // Issue #40 RC1: thread conversation history into the desktop backend
           // request so api mode benefits from multi-turn memory + retrieval
@@ -990,12 +868,12 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
               signal: abortController.signal,
             })) {
               if (abortController.signal.aborted) return;
-              if (tokenStreamManagerRef.current !== streamManager) return;
+              if (!stillGenerating()) return;
               fullAnswer += delta;
               streamManager.pushToken(delta);
             }
             if (abortController.signal.aborted) return;
-            if (tokenStreamManagerRef.current !== streamManager) return;
+            if (!stillGenerating()) return;
             streamManager.complete({
               sources: [],
               // Ungrounded by design: never emit 'grounded' provenance here.
@@ -1035,12 +913,12 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
             // first send shows progress instead of an apparent hang.
             setModelLoadingProgress(0);
             await llmService.initialize(initModelId, (p) => {
-              if (tokenStreamManagerRef.current !== streamManager) return;
+              if (!stillGenerating()) return;
               setModelLoadingProgress(Math.min(100, Math.max(0, Math.round((p.progress ?? 0) * 100))));
             });
           }
           if (abortController.signal.aborted) return;
-          if (tokenStreamManagerRef.current !== streamManager) return;
+          if (!stillGenerating()) return;
 
           const orchestrator = new RAGOrchestrator({ llmService });
           let fullAnswer = '';
@@ -1078,7 +956,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
               : {}),
           })) {
             if (abortController.signal.aborted) return;
-            if (tokenStreamManagerRef.current !== streamManager) return;
+            if (!stillGenerating()) return;
 
             switch (event.type) {
               case 'token':
@@ -1139,15 +1017,105 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
         }
       })();
     }
-  }, [mode, desktopSession, desktopModels, browserEngine, ragPreset, onSaveConversation, setModelLoadingProgress, currentConversationId, setMessages, externalFirstByteTimeoutMs, syncExternalFirstByteTimeout]);
+  }, [mode, desktopSession, desktopModels, browserEngine, ragPreset, setModelLoadingProgress, setMessages, externalFirstByteTimeoutMs, syncExternalFirstByteTimeout]);
+
+  const beginTurn = useCallback(async (
+    text: string,
+    assistantId: string,
+    thread: ChatMessage[],
+    saveBeforeGeneration: boolean,
+  ) => {
+    const scope = captureConversationSaveScope?.() ?? { save: onSaveConversation, isCurrentView: () => true };
+    const initialId = currentConversationIdRef.current;
+    let owningId = initialId;
+    let cancelled: TerminalReason | undefined;
+    let terminalSaveIssued = false;
+    const ownsView = () => scope.isCurrentView() && currentConversationIdRef.current === initialId &&
+      messagesRef.current.some((msg) => msg.id === assistantId);
+    const savePartial = () => {
+      if (!cancelled || !shouldSavePartial(cancelled) || owningId === undefined || terminalSaveIssued) return;
+      const id = owningId;
+      const partial = finalizePartial(thread, assistantId, cancelled);
+      terminalSaveIssued = true;
+      void saveForTurn(scope, id, () => scope.save(id, partial, conversationStorageTag(mode), browserEngine))
+        .catch((err) => console.error('[ChatPage] Pending turn save failed', err));
+    };
+    const cancel = (reason: TerminalReason) => {
+      if (!cancelled || !shouldSavePartial(reason)) cancelled = reason;
+      const retainView = (reason === 'stop' || reason === 'engine-switch') && ownsView();
+      const retainWhileCreating = retainView && initialId === undefined;
+      if (!retainWhileCreating && pendingTurnRef.current === cancel) pendingTurnRef.current = null;
+      if (retainView) {
+        const partial = finalizePartial(thread, assistantId, cancelled);
+        messagesRef.current = partial;
+        setMessages(partial);
+      }
+      savePartial();
+      if (reason !== 'unmount') {
+        setIsSettlingStoppedCreate(retainWhileCreating);
+        setTurnStopped(true);
+        setIsLoading(false);
+      }
+    };
+
+    // Register cancellation before the first save can wait on another turn.
+    pendingTurnRef.current = cancel;
+    messagesRef.current = thread;
+    setMessages(thread);
+    setTurnStopped(false);
+    setIsLoading(true);
+
+    if (saveBeforeGeneration || (captureConversationSaveScope && initialId === undefined)) {
+      try {
+        await saveForTurn(scope, initialId, () => {
+          if (cancelled && !shouldSavePartial(cancelled)) return;
+          return scope.save(initialId, thread, conversationStorageTag(mode), browserEngine, (id) => {
+            if (initialId === undefined) {
+              owningId = id;
+              savePartial();
+            }
+            // Only the owner can adopt the ID after the initial save settles.
+            return false;
+          });
+        });
+      } catch (err) {
+        console.error('[ChatPage] Initial turn save failed', err);
+      }
+    }
+    if (pendingTurnRef.current !== cancel) return;
+    pendingTurnRef.current = null;
+    setIsSettlingStoppedCreate(false);
+    if (!ownsView()) {
+      setIsLoading(false);
+      return;
+    }
+    if (initialId !== owningId) {
+      currentConversationIdRef.current = owningId;
+      prevConversationIdRef.current = owningId;
+      setAdoptedDraftKey(owningId);
+      setCurrentConversationId(owningId);
+    }
+    if (cancelled) return;
+    if (captureConversationSaveScope && owningId === undefined) {
+      const failed = thread.map((msg) => msg.id === assistantId
+        ? { ...msg, isStreaming: false, error: 'Could not save the conversation. Try again.' }
+        : msg);
+      messagesRef.current = failed;
+      setMessages(failed);
+      setIsLoading(false);
+      return;
+    }
+    runGeneration(text, assistantId, owningId, thread, scope);
+  }, [captureConversationSaveScope, onSaveConversation, mode, browserEngine, runGeneration, setCurrentConversationId, setMessages]);
+
 
   const handleSend = useCallback(async (text: string) => {
     // Prevent overlapping streams
-    if (tokenStreamManagerRef.current) return;
+    if (pendingTurnRef.current || activeStreamRef.current) return;
 
     // B9 first-run gate: with a real engine and no staged models the first
     // /ask would 503 — the informative overlay is shown instead.
-    if (desktopModelBlocked) return;
+    if (desktopModelBlocked || isSelectingConversation) return;
 
     const userMessage: ChatMessage = {
       id: generateId(),
@@ -1165,73 +1133,8 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       isStreaming: true,
     };
 
-    // S5: keep the FULL history in state. Windowing is render-only, handled
-    // in ChatMessageList, which paints at most the last MAX_RENDERED_MESSAGES
-    // messages behind a count indicator. An earlier send-time pruning was
-    // removed because pruned lists got persisted wholesale — deleting old
-    // messages from IndexedDB. Persistence now always sees the full array.
-    const appended = [...messagesRef.current, userMessage, assistantMessage];
-    messagesRef.current = appended;
-    setMessages(appended);
-    setTurnStopped(false);
-    setIsLoading(true);
-
-    // S1+S2: capture the owning conversation id + snapshot at send time, and
-    // persist the user message + placeholder immediately so the turn survives
-    // any later interruption (Stop, error, close, switch). For a first turn
-    // with no current conversation, create one and adopt its id as the owning
-    // id (H4 + F1: prevents a duplicate conversation when onDone later saves).
-    //
-    // F1 (corrected): the send-time save is AWAITED so the owning id ref is
-    // set BEFORE runGeneration starts. The prior approach set the ref
-    // synchronously and relied on saveMessages' onCreate callback to update
-    // it — but onCreate fires inside the async saveMessages after two awaits
-    // (a microtask), so on a fast-complete first turn (warm model / zero-doc
-    // abstain) onDone fired before onCreate resolved, read undefined, and
-    // created a duplicate conversation. Awaiting the save guarantees ordering.
-    //
-    // #269 (R2''/R3): the save joins the MODULE-scope per-conversation
-    // sequencer (reserved key for a first-turn create), so it is ISSUED to
-    // the persistence layer only after every earlier save to this
-    // conversation settled — a held terminal save of an OLD stream can never
-    // be overtaken by (and then overwrite) the newer turn.
-    owningConversationIdRef.current = currentConversationId;
-    let resolvedOwningId = currentConversationId;
-    try {
-      await sequenceConversationSave(
-        currentConversationId ?? NEW_CONVERSATION_RESERVED_KEY,
-        () =>
-          onSaveConversation(
-            currentConversationId,
-            appended,
-            conversationStorageTag(mode),
-            browserEngine,
-            (newId) => {
-              // First-turn creation: adopt the new id as both the owning id (for
-              // this stream's saves, via the ref) and the active conversation.
-              if (currentConversationId === undefined) {
-                resolvedOwningId = newId;
-              }
-            }
-          )
-      );
-    } catch (err) {
-      console.error('[ChatPage] Send-time persistence failed; streaming will proceed without a guaranteed owning id.', err);
-    }
-    if (resolvedOwningId !== currentConversationId) {
-      owningConversationIdRef.current = resolvedOwningId;
-      // Issue #118: mirror the adopted id into the live ref synchronously so
-      // the terminal callbacks' guard is correct even if no re-render has
-      // interleaved between the send-time save and done/error firing.
-      currentConversationIdRef.current = resolvedOwningId;
-      // Batched with the id adoption so ChatInput sees the adoption signal in
-      // the same render as the draftKey switch (COR-1).
-      setAdoptedDraftKey(resolvedOwningId);
-      setCurrentConversationId(resolvedOwningId);
-    }
-
-    runGeneration(text, assistantMessageId, resolvedOwningId, appended);
-  }, [runGeneration, onSaveConversation, mode, browserEngine, currentConversationId, setCurrentConversationId, desktopModelBlocked]);
+    await beginTurn(text, assistantMessageId, [...messagesRef.current, userMessage, assistantMessage], true);
+  }, [beginTurn, desktopModelBlocked, isSelectingConversation]);
 
   // Re-run the most recent user turn, replacing the last assistant response.
   // #269 (B3/AC4): the turn is DERIVED from the displayed thread (the last
@@ -1239,7 +1142,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   // switches and would re-run A's question against B's thread. Also restores
   // Try again on persisted failures after a reload.
   const handleRegenerate = useCallback(() => {
-    if (tokenStreamManagerRef.current) return; // a stream is in flight
+    if (isSelectingConversation || pendingTurnRef.current || activeStreamRef.current) return;
     const thread = messagesRef.current;
     const lastUser = [...thread].reverse().find((m) => m.role === 'user');
     if (!lastUser) return; // no regenerable turn
@@ -1253,32 +1156,10 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       timestamp: Date.now(),
       isStreaming: true,
     });
-    messagesRef.current = regenerated;
-    setMessages(regenerated);
-    setTurnStopped(false);
-    setIsLoading(true);
-    // F1: regenerate re-uses the current conversation; set the owning ref so
-    // runGeneration's saves target it.
-    owningConversationIdRef.current = currentConversationId;
-    runGeneration(lastUser.content, assistantMessageId, currentConversationId, regenerated);
-  }, [runGeneration, currentConversationId, setMessages]);
+    void beginTurn(lastUser.content, assistantMessageId, regenerated, false);
+  }, [beginTurn, isSelectingConversation]);
 
-  const handleCancel = useCallback(() => {
-    // #269 (R3): Stop goes through the single terminalization protocol — the
-    // cancel flush lands in the OWNING snapshot first (PRR-005: every
-    // buffered tail token survives), then the finalized turn (stopped:true,
-    // #269 AC7) persists to the owning id through the sequencer and replaces
-    // the view (which belongs to the owner by definition of Stop).
-    if (activeStreamRef.current) {
-      terminalizeStream('stop');
-    } else {
-      // No registered stream (e.g. Stop inside the send-time-save window):
-      // nothing to flush or persist — just release the busy state so the
-      // composer doesn't wedge.
-      setTurnStopped(true);
-      setIsLoading(false);
-    }
-  }, [terminalizeStream]);
+  const handleCancel = useCallback(() => terminalizeStream('stop'), [terminalizeStream]);
 
   // If messages are cleared while a stream is in flight (e.g. the sidebar
   // "New Chat" button calls newChat() in App, which empties currentMessages
@@ -1294,7 +1175,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   useEffect(() => {
     const prev = prevMessagesLengthRef.current;
     prevMessagesLengthRef.current = messages.length;
-    if (prev > 0 && messages.length === 0 && tokenStreamManagerRef.current) {
+    if (prev > 0 && messages.length === 0) {
       terminalizeStream('messages-cleared');
     }
   }, [messages.length, terminalizeStream]);
@@ -1339,7 +1220,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       // Mirror the ChatInput Send button's guard so Ctrl+Enter can't bypass
       // the model-blocked overlay or send while a response is in flight.
       // (PR #28 F-CTRL-ENTER-BYPASS)
-      if (draft && !tokenStreamManagerRef.current && !isInputDisabled) {
+      if (draft && !pendingTurnRef.current && !activeStreamRef.current && !isInputDisabled) {
         handleSend(draft);
       }
     },
@@ -1384,7 +1265,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   // streaming. Derived per render (no send-time ref), so the button follows
   // whatever conversation is on screen.
   const canRegenerate =
-    !isLoading &&
+    !isLoading && !isSelectingConversation && !isSettlingStoppedCreate &&
     messages.length > 0 &&
     messages[messages.length - 1].role === 'assistant' &&
     messages.some((m) => m.role === 'user');

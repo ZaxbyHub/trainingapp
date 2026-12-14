@@ -1,5 +1,14 @@
 import { db, CONV_WRITE_LOCK, migrationReady, requireKeyForWrite } from './index';
-import { readConversationEpoch, readClearRecord, readEpochOf, withConversationWriteLock, withEpochGate, withAdvancingDeleteGate } from './conv-protocol';
+import {
+  readConversationEpoch,
+  readClearRecord,
+  readEpochOf,
+  withConversationWriteLock,
+  withEpochGate,
+  withAdvancingDeleteGate,
+  conversationStoreBindingMatches,
+  ConversationStoreBindingChangedError,
+} from './conv-protocol';
 import { CONVERSATION_QUERY_MAX_LENGTH } from './conversation-query';
 import {
   ConversationConflictError,
@@ -41,6 +50,10 @@ export interface Conversation {
  */
 export interface ConversationMutationOptions {
   stateEpoch?: number;
+  profilePrefix?: string;
+  databaseName?: string;
+  /** Called after a delete commits with the epoch visible at commit. */
+  onCommittedEpoch?: (epoch: number) => void;
 }
 
 /** The active profile db's prefix (key derivation is per-database, #367). */
@@ -61,6 +74,8 @@ export async function createConversation(
 ): Promise<boolean> {
   try {
     await migrationReady(db.name);
+    const binding = { profilePrefix: options?.profilePrefix, databaseName: options?.databaseName };
+    if (!conversationStoreBindingMatches(binding)) return false;
     await requireKeyForWrite(db);
     // Crypto OUTSIDE the transaction (PC-06): the envelope is fully built
     // before the epoch-gated add opens.
@@ -72,6 +87,7 @@ export async function createConversation(
     // keyless helper.
     const stateEpoch = options?.stateEpoch ?? (await readConversationEpoch());
     return withConversationWriteLock(async () => {
+      if (!conversationStoreBindingMatches(binding)) return false;
       await requireKeyForWrite(db);
       const record = readClearRecord();
       const tagged: Conversation = {
@@ -84,9 +100,10 @@ export async function createConversation(
           : {}),
       };
       const envelope = await encryptRow(tagged, undefined, activePrefix());
-      return withEpochGate(stateEpoch, () => db.conversations.add(envelope));
+      return withEpochGate(stateEpoch, () => db.conversations.add(envelope), binding);
     });
   } catch (error) {
+    if (error instanceof ConversationStoreBindingChangedError) return false;
     console.error('[conversations] Failed to create conversation:', error);
     throw error;
   }
@@ -152,9 +169,12 @@ export async function updateConversation(
 ): Promise<boolean> {
   try {
     await migrationReady(db.name);
+    const binding = { profilePrefix: options?.profilePrefix, databaseName: options?.databaseName };
+    if (!conversationStoreBindingMatches(binding)) return false;
     const prefix = activePrefix();
     const stateEpoch = options?.stateEpoch ?? (await readConversationEpoch());
     return await withExclusiveLock(CONV_WRITE_LOCK, async () => {
+      if (!conversationStoreBindingMatches(binding)) return false;
       // Gate INSIDE the lock (review round 2 finding 3): a fresh matrix
       // probe immediately governs this write's retry loop.
       await requireKeyForWrite(db);
@@ -163,6 +183,7 @@ export async function updateConversation(
         let snapshot: unknown;
         let phase1Applied = false;
         await db.transaction('rw', [db.conversations, db.meta], async () => {
+          if (!conversationStoreBindingMatches(binding)) return;
           const current = await readEpochOf(db);
           if (current !== stateEpoch) return;
           snapshot = await db.conversations.get(id);
@@ -194,12 +215,14 @@ export async function updateConversation(
         if (typeof stored['sawPendingGoal'] === 'number') merged.sawPendingGoal = stored['sawPendingGoal'];
         else delete merged.sawPendingGoal;
         const envelope = await encryptRow(merged, undefined, prefix);
+        if (!conversationStoreBindingMatches(binding)) return false;
 
         // Phase 3: tx{epoch recheck + optimistic byte-compare + write}. No
         // async crypto inside this scope — every statement is IDB work.
         let conflict = false;
         let written = false;
         await db.transaction('rw', [db.conversations, db.meta], async () => {
+          if (!conversationStoreBindingMatches(binding)) return;
           const current = await readEpochOf(db);
           if (current !== stateEpoch) return; // stale: gate aborts (false)
           const nowStored = await db.conversations.get(id);
@@ -209,6 +232,7 @@ export async function updateConversation(
             return;
           }
           await db.conversations.put(envelope);
+          if (!conversationStoreBindingMatches(binding)) throw new ConversationStoreBindingChangedError();
           written = true;
         });
         if (conflict) continue; // fresh phase-1 read on the next attempt
@@ -218,6 +242,7 @@ export async function updateConversation(
       throw new ConversationConflictError(id);
     });
   } catch (error) {
+    if (error instanceof ConversationStoreBindingChangedError) return false;
     console.error('[conversations] Failed to update conversation:', error);
     throw error;
   }
@@ -237,9 +262,15 @@ export async function deleteConversation(
 ): Promise<boolean> {
   try {
     await migrationReady(db.name);
+    const binding = { profilePrefix: options?.profilePrefix, databaseName: options?.databaseName };
+    if (!conversationStoreBindingMatches(binding)) return false;
     const stateEpoch = options?.stateEpoch ?? (await readConversationEpoch());
-    return withConversationWriteLock(() => withAdvancingDeleteGate(stateEpoch, id));
+    return await withConversationWriteLock(() => withAdvancingDeleteGate(stateEpoch, id, {
+      ...binding,
+      onCommittedEpoch: options?.onCommittedEpoch,
+    }));
   } catch (error) {
+    if (error instanceof ConversationStoreBindingChangedError) return false;
     console.error('[conversations] Failed to delete conversation:', error);
     throw error;
   }

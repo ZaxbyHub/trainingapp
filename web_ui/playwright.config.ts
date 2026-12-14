@@ -1,5 +1,10 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// This acceptance test loads the full bundled Fast model and is a separate,
+// explicitly opted-in Windows gate. Ordinary weights-less browser CI must not
+// report it as a pass or silently skip it.
+const realModelAudit = process.env.TRAININGAPP_REAL_MODEL_E2E === '1';
+
 /**
  * web_ui browser-mode e2e harness (issue #76; browser packs per ADR-0012).
  *
@@ -21,18 +26,23 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './e2e',
+  ...(realModelAudit ? { testMatch: '**/audit-turn-export-restart.spec.ts' } : {}),
   // Lumen visual specs live under e2e/visual and run only through
   // playwright.visual.config.ts. CI runs the a11y subset there (axe, tooltip-overflow,
   // doc-row-reflow, doc-list-scroll: npm run test:visual:a11y:ci); the screenshot spec is a manual Windows gate
   // (e2e/visual/README.md). Never run them in this default harness.
-  testIgnore: ['**/visual/**'],
+  testIgnore: realModelAudit
+    ? ['**/visual/**']
+    : ['**/visual/**', '**/audit-turn-export-restart.spec.ts'],
   fullyParallel: false,
   workers: 1,
   retries: 0,
   reporter: [['list']],
   use: {
     baseURL: 'http://127.0.0.1:4174',
-    trace: 'retain-on-failure',
+    // The real-model acceptance can stream a 700+ MB GGUF. Tracing that asset
+    // would create huge failure artifacts and read no useful UI evidence.
+    trace: realModelAudit ? 'off' : 'retain-on-failure',
   },
   projects: [
     {

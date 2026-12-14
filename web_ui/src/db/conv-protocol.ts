@@ -233,6 +233,33 @@ export async function readConversationEpoch(): Promise<number> {
   return readEpochOf(db);
 }
 
+/** A captured mutation may only touch the profile database it was admitted on. */
+export interface ConversationStoreBinding {
+  profilePrefix?: string;
+  databaseName?: string;
+}
+
+/** Raised inside a transaction so Dexie rolls back if the live store changed. */
+export class ConversationStoreBindingChangedError extends Error {
+  constructor() {
+    super('Conversation store changed during mutation');
+    this.name = 'ConversationStoreBindingChangedError';
+  }
+}
+
+export function conversationStoreBindingMatches(binding?: ConversationStoreBinding): boolean {
+  if (binding === undefined) return true;
+  try {
+    const profile = getProfilePrefix();
+    const databaseName = db.name;
+    return (binding.profilePrefix === undefined ||
+      (binding.profilePrefix === profile && binding.profilePrefix === prefixOfDbName(databaseName))) &&
+      (binding.databaseName === undefined || binding.databaseName === databaseName);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Run `mutate` in ONE Dexie rw transaction over conversations+meta, gated on
  * the epoch still equaling `stateEpoch` (R4-3/R5-3): the epoch is re-read
@@ -248,12 +275,15 @@ export async function readConversationEpoch(): Promise<number> {
 export async function withEpochGate(
   stateEpoch: number,
   mutate: () => unknown,
+  binding?: ConversationStoreBinding,
 ): Promise<boolean> {
   let applied = false;
   await db.transaction('rw', db.conversations, db.meta, async () => {
+    if (!conversationStoreBindingMatches(binding)) return;
     const current = await readEpochOf(db);
     if (current !== stateEpoch) return;
     await mutate();
+    if (!conversationStoreBindingMatches(binding)) throw new ConversationStoreBindingChangedError();
     applied = true;
   });
   return applied;
@@ -267,13 +297,17 @@ export async function withEpochGate(
 export async function withAdvancingDeleteGate(
   stateEpoch: number,
   id: string,
+  binding?: ConversationStoreBinding & { onCommittedEpoch?: (epoch: number) => void },
 ): Promise<boolean> {
   let applied = false;
+  let committedEpoch: number | undefined;
   await db.transaction('rw', db.conversations, db.meta, async () => {
+    if (!conversationStoreBindingMatches(binding)) return;
     const current = await readEpochOf(db);
     if (current !== stateEpoch) return;
     if ((await db.conversations.get(id)) === undefined) {
       applied = true;
+      committedEpoch = current;
       return;
     }
     await db.conversations.delete(id);
@@ -294,8 +328,11 @@ export async function withAdvancingDeleteGate(
         await db.meta.put({ key, value: { preEpoch: current, at: Date.now() } });
       }
     }
+    if (!conversationStoreBindingMatches(binding)) throw new ConversationStoreBindingChangedError();
     applied = true;
+    committedEpoch = current + 1;
   });
+  if (applied && committedEpoch !== undefined) binding?.onCommittedEpoch?.(committedEpoch);
   return applied;
 }
 

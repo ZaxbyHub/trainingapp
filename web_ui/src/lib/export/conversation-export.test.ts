@@ -33,6 +33,22 @@ describe('exportAsJSON', () => {
     expect(() => JSON.parse(json)).not.toThrow();
     expect(json).toContain('\n'); // pretty-printed
   });
+
+  it('preserves text and distinguishes stopped, interrupted, and completed answers', () => {
+    const content = '  answer\t \n';
+    const assistant = { ...messages[2], content };
+    const exported = toConversationExport([
+      { ...assistant, stopped: true, interrupted: true },
+      { ...assistant, interrupted: true },
+      assistant,
+    ]).messages;
+    expect(exported.map((message) => message.content)).toEqual([content, content, content]);
+    expect(exported[0]).toHaveProperty('stopped', true);
+    expect(exported[0]).not.toHaveProperty('interrupted');
+    expect(exported[1]).toHaveProperty('interrupted', true);
+    expect(exported[2]).not.toHaveProperty('interrupted');
+    expect(exported[2]).not.toHaveProperty('stopped');
+  });
 });
 
 describe('exportAsMarkdown', () => {
