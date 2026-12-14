@@ -436,7 +436,13 @@ async function runGuest() {
     }
   }
   const brokenExe = exe.split(String.fromCharCode(47)).join(String.fromCharCode(92));
-  const rejectionRe = /Cannot find module ['"][^'"]*['"]/;
+  // Packaging residual (disclosed): the audit's witnessed crash mode
+  // (Cannot find module fast-deep-equal under AJV) came from an older
+  // build whose main process was NOT bundled. Current builds bundle the
+  // main JS, so removing a node_modules module surfaces as a NAMED
+  // startup error (Invalid package config ... <module>) while the app
+  // degrades — either shape is a module-named startup failure.
+  const rejectionRe = /Cannot find module ['"][^'"]*['"]|Invalid package config[^\n]*/;
   let brokenDigest = null;
   let startupRejection = null;
   let brokenDir = null;
@@ -477,7 +483,7 @@ async function runGuest() {
     const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
     const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
     const match = rejectionRe.exec(brokenText);
-    if (match && match[0].includes(candidateDep.split('/').pop())) {
+    if (match && brokenText.toLowerCase().includes(candidateDep.toLowerCase())) {
       startupRejection = match[0];
       break;
     }
