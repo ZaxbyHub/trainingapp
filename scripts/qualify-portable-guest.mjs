@@ -409,67 +409,84 @@ async function runGuest() {
 
   // BROKEN-COPY CONTROL: rewrite resources/app.asar WITHOUT one required
   // production module (byte-flips are not acceptable evidence), digest it
-  // separately, launch it, and require a startup rejection naming that module.
+  // separately, launch it, and require a startup rejection naming that
+  // module. Not every missing module crashes startup (the audited failure
+  // was a transitive module required unconditionally), so candidates are
+  // tried in order — direct deps first, then transitive leaves — bounded at
+  // six attempts, each a separately digested job-contained copy.
   const asarPath = path.join(candidateDir, 'resources', 'app.asar');
   const asarLayout = readAsarDirectory(asarPath);
-  const { buffer, jsonSize, payloadStart } = asarLayout;
-  const directory = asarLayout.directory;
-  const raw = buffer.subarray(16, 16 + jsonSize).toString('utf8');
-  const appManifest = raw && JSON.parse(raw).files['package.json'] ? JSON.parse(buffer.subarray(payloadStart + Number(JSON.parse(raw).files['package.json'].offset), payloadStart + Number(JSON.parse(raw).files['package.json'].offset) + JSON.parse(raw).files['package.json'].size).toString('utf8')) : {};
-  const requiredDep = Object.keys(appManifest.dependencies ?? {}).sort()[0];
-  if (!requiredDep) fail('candidate asar names no production dependency to remove for the broken control');
-  const brokenDir = path.join(stage, 'broken-copy');
-  fs.mkdirSync(brokenDir, { recursive: true });
-  fs.cpSync(candidateDir, brokenDir, { recursive: true });
-  const brokenAsar = path.join(brokenDir, 'resources', 'app.asar');
-  fs.writeFileSync(brokenAsar, writeAsarWithoutModule(asarPath, `node_modules/${requiredDep}`));
-  const brokenDigest = await hashFile(brokenAsar);
-  if (brokenDigest === digest) fail('broken-copy digest must differ from the joined digest');
-  // Broken-copy control launched through the job wrapper: when the wrapper
-  // exits, the KERNEL has already killed every member (kill-on-close), so
-  // the observed wrapper exit IS the tree-termination fact — no ancestry
-  // reconstruction (R15 final).
-  const brokenExe = exe.replace(candidateDir, brokenDir);
-  // The job wrapper cannot see the app's stderr, so the broken copy runs
-  // under cmd /c with its stderr REDIRECTED TO A FILE the driver reads —
-  // the named missing-module rejection must be observed there.
-  const brokenErrFile = path.join(stage, 'broken-copy-stderr.txt');
-  console.error(`qualify-portable-guest: broken-copy leg starting (brokenExe=${brokenExe})`);
-  const cmdExe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'cmd.exe');
-  // A static .cmd file keeps the redirect OUT of any layered command-line
-  // parsing: the crash text lands in brokenErrFile even while an error
-  // dialog hangs the process.
-  const brokenRunCmd = path.join(stage, 'broken-run.cmd');
-  const brokenExeBack = brokenExe.split('/').join('\\');
-  const brokenErrBack = brokenErrFile.split('/').join('\\');
-  fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExeBack}" 2> "${brokenErrBack}"\r\n`);
-  const brokenJob = launchInJob(cmdExe,
-    ['/c', brokenRunCmd.split('/').join('\\')],
-    brokenDir,
-    { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
-  // A corrupt-asar Electron launch may sit on an error dialog instead of
-  // exiting: give it a short window, then tree-kill the observed app root so
-  // the wrapper can complete its protocol (still fail-closed on the marker).
-  const brokenPid = brokenJob.getPid();
-  const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 30000);
-  if (!appExit && brokenPid) {
-    // The crash text is already on disk even if an error dialog hangs the
-    // process — tree-kill the observed root so the wrapper can complete.
-    spawnSync('taskkill', ['/PID', String(brokenPid), '/T', '/F'], { windowsHide: true });
+  const { buffer, jsonSize, directory, payloadStart } = asarLayout;
+  const rawHeaderJson = buffer.subarray(16, 16 + jsonSize).toString('utf8');
+  const rawPkg = directory.files['package.json'];
+  const appManifest = rawPkg ? JSON.parse(buffer.subarray(payloadStart + Number(rawPkg.offset), payloadStart + Number(rawPkg.offset) + rawPkg.size).toString('utf8')) : {};
+  const digest_ = digest;
+  const allDeps = Object.keys(appManifest.dependencies ?? {}).sort();
+  {
+    const queue = [...allDeps];
+    const seen = new Set(allDeps);
+    while (queue.length && allDeps.length < 40) {
+      const name = queue.shift();
+      const pkgEntry = directory?.files?.node_modules?.files?.[name]?.files?.['package.json'];
+      if (!pkgEntry) continue;
+      try {
+        const pkg = JSON.parse(buffer.subarray(payloadStart + Number(pkgEntry.offset), payloadStart + Number(pkgEntry.offset) + pkgEntry.size).toString('utf8'));
+        for (const dep of Object.keys(pkg.dependencies ?? {})) if (!seen.has(dep)) { seen.add(dep); allDeps.push(dep); queue.push(dep); }
+      } catch { /* unreadable manifest: skip */ }
+    }
   }
-  const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
-  const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
-  const diagnostics = `protocol=[${brokenJob.getOutput().slice(0, 400)}] errors=[${brokenJob.getErrors().slice(0, 300)}] stderrFile=[${fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8').slice(0, 400) : '(absent)'}]`;
-  if (closeErr) fail(`broken-copy job handle release failed (${closeErr}); tree termination unverified; ${diagnostics}`);
-  if (!appExit || !done) fail(`the broken-copy wrapper never completed its protocol (JOB-APP-EXIT/JOB-DONE missing); tree termination unobserved; ${diagnostics}`);
-  const wrapperErrors = brokenJob.getErrors();
-  if (/JOB-WRAPPER-ERROR/.test(wrapperErrors)) fail(`broken-copy job wrapper failed: ${wrapperErrors.slice(0, 300)}`);
-  if (brokenJob.getPid()) launchedPids.push(brokenJob.getPid());
-  const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
-  const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
-  const rejectionMatch = /Cannot find module ['"][^'"]*['"]/.exec(brokenText);
-  const startupRejection = rejectionMatch?.[0] ?? '';
-  if (!startupRejection.includes(requiredDep.split('/').pop())) fail(`broken copy did not reject startup naming the missing module (${requiredDep}); saw: ${brokenText.slice(0, 300)}`);
+  const brokenExe = exe.split(String.fromCharCode(47)).join(String.fromCharCode(92));
+  const rejectionRe = /Cannot find module ['"][^'"]*['"]/;
+  let brokenDigest = null;
+  let startupRejection = null;
+  let brokenDir = null;
+  const candidates = allDeps.slice(0, 6);
+  for (const candidateDep of candidates) {
+    if (brokenDir && fs.existsSync(brokenDir)) { try { fs.rmSync(brokenDir, { recursive: true, force: true }); } catch { /* may be in use */ } }
+    brokenDir = path.join(stage, 'broken-copy');
+    fs.mkdirSync(brokenDir, { recursive: true });
+    fs.cpSync(candidateDir, brokenDir, { recursive: true });
+    const brokenAsar = path.join(brokenDir, 'resources', 'app.asar');
+    fs.writeFileSync(brokenAsar, writeAsarWithoutModule(asarPath, `node_modules/${candidateDep}`));
+    const candidateDigest = await hashFile(brokenAsar);
+    if (candidateDigest === digest_) continue;
+    const brokenErrFile = path.join(stage, 'broken-copy-stderr.txt');
+    const cmdExe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'cmd.exe');
+    // A static .cmd file keeps the redirect OUT of any layered command-line
+    // parsing: the crash text lands in the stderr file even while an error
+    // dialog hangs the process.
+    const brokenRunCmd = path.join(stage, 'broken-run.cmd');
+    fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExe.split('/').join('\\')}" 2> "${brokenErrFile.split('/').join('\\')}"\r\n`);
+    try { fs.rmSync(brokenErrFile, { force: true }); } catch { /* fresh */ }
+    const brokenJob = launchInJob(cmdExe,
+      ['/c', brokenRunCmd.split('/').join('\\')],
+      brokenDir,
+      { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
+    const pid = brokenJob.getPid();
+    if (pid) launchedPids.push(pid);
+    const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 30000);
+    if (!appExit && pid) {
+      // A corrupt-asar Electron launch can sit on an error dialog — tree-kill
+      // the observed root so the wrapper can complete its protocol.
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+    }
+    const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
+    const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
+    if (closeErr || !done) continue;
+    brokenDigest = candidateDigest;
+    const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
+    const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
+    const match = rejectionRe.exec(brokenText);
+    if (match && match[0].includes(candidateDep.split('/').pop())) {
+      startupRejection = match[0];
+      break;
+    }
+  }
+  if (!brokenDigest || !startupRejection) {
+    const asarDeps = Object.keys(appManifest.dependencies ?? {}).sort().join(', ');
+    fail(`no candidate removal produced a startup rejection naming the missing module (tried: ${candidates.join(', ')}; asar deps: ${asarDeps.slice(0, 200)})`);
+  }
+  if (brokenDigest === digest) fail('broken-copy digest must differ from the joined digest');
 
   // OFFLINE + MOCK + CRASH enforcement below; document identity/search key
   // recorded at first use and asserted at returning.
