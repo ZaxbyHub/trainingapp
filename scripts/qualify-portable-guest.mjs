@@ -141,20 +141,21 @@ const writeAsarWithoutModule = (asarPath, removePrefix) => {
   for (const file of payloadFiles) {
     const parts = file.path.split('/');
     let node = rebuild;
-    for (const part of parts.slice(0, -1)) node = (node[part] ??= { files: {} });
+    for (const part of parts.slice(0, -1)) node = (node.files[part] ??= { files: {} });
     const clone = JSON.parse(JSON.stringify(file.entry));
     clone.size = file.data.length;
     clone.offset = String(offsets.get(file.path));
-    node[parts.at(-1)] = clone;
+    node.files[parts.at(-1)] = clone;
   }
-  const json = JSON.stringify(rebuild);
-  const jsonPadded = json.length + ((4 - (json.length % 4)) % 4);
+  const jsonBytes = Buffer.from(JSON.stringify(rebuild), 'utf8');
+  const jsonLen = jsonBytes.length;
+  const jsonPadded = jsonLen + ((4 - (jsonLen % 4)) % 4);
   const pickle = Buffer.alloc(8 + 8 + jsonPadded);
   pickle.writeUInt32LE(4, 0);
   pickle.writeUInt32LE(jsonPadded + 8, 4);
   pickle.writeUInt32LE(jsonPadded + 4, 8);
-  pickle.writeUInt32LE(json.length, 12);
-  Buffer.from(json, 'utf8').copy(pickle, 16);
+  pickle.writeUInt32LE(jsonLen, 12);
+  jsonBytes.copy(pickle, 16);
   return Buffer.concat([pickle, ...payloadFiles.map((file) => file.data)]);
 };
 const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'mock-embedder', 'hash-embedder'];
@@ -278,10 +279,11 @@ async function runGuest() {
   const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
   const cleanupDirs = [stage];
   const cleanup = () => {
+    if (!processTreeTerminated) return { verified: false, mode: 'process-tree + stage removal', detail: 'the app process tree termination was not observed' };
     for (const dir of cleanupDirs) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* retried below */ } }
     const survivors = cleanupDirs.filter((dir) => fs.existsSync(dir));
     if (survivors.length) return { verified: false, mode: 'process-tree + stage removal', detail: `stage removal failed for: ${survivors.join(', ')}` };
-    return { verified: true, mode: 'process-tree + stage removal', detail: 'stage removal verified' };
+    return { verified: true, mode: 'process-tree + stage removal', detail: 'process tree exited and stage removal verified' };
   };
   const sevenZip = option('--seven-zip') ?? '7z';
   const shx = (args) => {
@@ -341,6 +343,7 @@ async function runGuest() {
   }
   const userData = path.join(stage, 'userdata');
   let docIdentity = null;
+  let processTreeTerminated = false;
   const steps = [];
   // Connects to the app's CDP endpoint and returns the client. The caller
   // owns the client socket. Pre-start crash rejection: every launch must
@@ -378,25 +381,29 @@ async function runGuest() {
       throw error;
     } finally {
       child.kill();
-      await new Promise((resolve) => {
+      const exited = await new Promise((resolve) => {
         const deadline = Date.now() + 15000;
         const poll = () => {
-          if (child.exitCode !== null || Date.now() > deadline) resolve();
+          if (child.exitCode !== null) resolve(true);
+          else if (Date.now() > deadline) resolve(false);
           else setTimeout(poll, 200);
         };
         poll();
       });
-      if (child.exitCode === null) {
+      if (!exited) {
         child.kill('SIGKILL');
-        await new Promise((resolve) => {
+        const killed = await new Promise((resolve) => {
           const deadline = Date.now() + 5000;
           const poll = () => {
-            if (child.exitCode !== null || Date.now() > deadline) resolve();
+            if (child.exitCode !== null) resolve(true);
+            else if (Date.now() > deadline) resolve(false);
             else setTimeout(poll, 200);
           };
           poll();
         });
+        if (!killed) fail(`qualified app process ${child.pid} did not exit after SIGKILL; process-tree termination unverified`);
       }
+      processTreeTerminated = true;
     }
   };
   // Real file import: locate the file input node over CDP and hand it the
@@ -549,13 +556,15 @@ if (validateFile) {
   runGuest().catch((error) => {
     console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
-    // Failure paths must not leave the staged extraction behind.
+    // Failure paths must not leave the staged extraction behind; this must
+    // not depend on re-parsing argv (an invalid option must not skip cleanup).
     try {
-      const archive = path.resolve(option('--archive') ?? '');
       const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
-      if (stage && fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
-      void archive;
-    } catch { /* best effort; the failure is already reported */ }
+      if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
+      if (fs.existsSync(stage)) console.error('qualify-portable-guest: stage removal could not be verified on the failure path');
+    } catch (cleanupError) {
+      console.error(`qualify-portable-guest: failure-path cleanup error: ${cleanupError instanceof Error ? cleanupError.message : cleanupError}`);
+    }
   });
 } else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   console.error('usage: node scripts/qualify-portable-guest.mjs --validate <attempt.json> | --run --archive <candidate.7z> --head <commit> [--document <path>]');
