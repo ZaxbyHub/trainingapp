@@ -14,7 +14,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv | Out-Null; `
     python -m venv C:\venv; `
     C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
 
-RUN setx /M PATH "C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;$env:PATH" | Out-Null; `
+RUN $containerPath = 'C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY requirements.txt .github/ci/llama-cpp-constraints.txt .github/ci/llama-cpp-wheel.txt ./
