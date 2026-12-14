@@ -34,7 +34,7 @@ jobs:
       - name: Require cold Docker store
         if: github.run_attempt == '1'
         shell: pwsh
-        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -ExpectedBaseImage '${{ matrix.image }}'
+        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
       - name: Build pinned test image
         shell: pwsh
         run: docker build --no-cache --pull --build-arg PYTHON_IMAGE='${{ matrix.image }}' --tag trainingapp-windows-tests:${{ matrix.python }} --file scripts/ci/windows-container/Dockerfile .
