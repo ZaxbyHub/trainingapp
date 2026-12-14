@@ -209,7 +209,11 @@ const launchInJob = (exe, args, cwd, env) => {
     waiter.resolve = (value) => { clearTimeout(timer); original(value); };
   });
   const protocolLines = () => {
-    try { return fs.readFileSync(protocolFile, 'utf8').split(/\r?\n/).filter(Boolean); } catch { return []; }
+    try {
+      // PS5.1 Add-Content utf8 prefixes a BOM (\uFEFF) on the first line,
+      // which would break the ^JOB-PID anchor — strip it.
+      return fs.readFileSync(protocolFile, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(Boolean);
+    } catch { return []; }
   };
   const drainProtocol = () => {
     for (const line of protocolLines()) {
@@ -430,9 +434,10 @@ async function runGuest() {
   // under cmd /c with its stderr REDIRECTED TO A FILE the driver reads —
   // the named missing-module rejection must be observed there.
   const brokenErrFile = path.join(stage, 'broken-copy-stderr.txt');
+  console.error(`qualify-portable-guest: broken-copy leg starting (brokenExe=${brokenExe})`);
   const cmdExe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'cmd.exe');
   const brokenJob = launchInJob(cmdExe,
-    ['/c', '"' + brokenExe + '" 2> "' + brokenErrFile + '"'],
+    ['/c', '"' + brokenExe.split('/').join('\\') + '" 2> "' + brokenErrFile.split('/').join('\\') + '"'],
     brokenDir,
     { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
   // A corrupt-asar Electron launch may sit on an error dialog instead of
@@ -445,8 +450,9 @@ async function runGuest() {
   }
   const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
   const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
-  if (closeErr) fail(`broken-copy job handle release failed (${closeErr}); tree termination unverified`);
-  if (!appExit || !done) fail('the broken-copy wrapper never completed its protocol (JOB-APP-EXIT/JOB-DONE missing); tree termination unobserved');
+  const diagnostics = `protocol=[${brokenJob.getOutput().slice(0, 400)}] errors=[${brokenJob.getErrors().slice(0, 300)}] stderrFile=[${fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8').slice(0, 400) : '(absent)'}]`;
+  if (closeErr) fail(`broken-copy job handle release failed (${closeErr}); tree termination unverified; ${diagnostics}`);
+  if (!appExit || !done) fail(`the broken-copy wrapper never completed its protocol (JOB-APP-EXIT/JOB-DONE missing); tree termination unobserved; ${diagnostics}`);
   const wrapperErrors = brokenJob.getErrors();
   if (/JOB-WRAPPER-ERROR/.test(wrapperErrors)) fail(`broken-copy job wrapper failed: ${wrapperErrors.slice(0, 300)}`);
   if (brokenJob.getPid()) launchedPids.push(brokenJob.getPid());
