@@ -37,15 +37,15 @@ jobs:
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
       - name: Build pinned test image
         shell: pwsh
-        run: docker build --no-cache --pull --build-arg PYTHON_IMAGE='${{ matrix.image }}' --tag trainingapp-windows-tests:${{ matrix.python }} --file scripts/ci/windows-container/Dockerfile .
+        run: docker build --isolation process --no-cache --pull --build-arg PYTHON_IMAGE='${{ matrix.image }}' --tag trainingapp-windows-tests:${{ matrix.python }} --file scripts/ci/windows-container/Dockerfile .
       - name: Verify non-admin test identity
         shell: pwsh
-        run: docker run --rm trainingapp-windows-tests:${{ matrix.python }} python -c "import getpass; assert getpass.getuser() == 'ContainerUser', getpass.getuser(); print('identity=ContainerUser')"
+        run: docker run --rm --isolation process trainingapp-windows-tests:${{ matrix.python }} python -c "import getpass; assert getpass.getuser() == 'ContainerUser', getpass.getuser(); print('identity=ContainerUser')"
       - name: Run documented pytest matrix with coverage
         if: matrix.coverage
         shell: pwsh
         run: |
-          docker run --name trainingapp-tests trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --cov=. --cov-report=xml --junitxml=C:\src\pytest-junit.xml
+          docker run --name trainingapp-tests --isolation process trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --cov=. --cov-report=xml --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker cp trainingapp-tests:C:\src\coverage.xml coverage.xml
@@ -55,7 +55,7 @@ jobs:
         if: ${{ !matrix.coverage }}
         shell: pwsh
         run: |
-          docker run --name trainingapp-tests trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --junitxml=C:\src\pytest-junit.xml
+          docker run --name trainingapp-tests --isolation process trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker rm trainingapp-tests | Out-Null
