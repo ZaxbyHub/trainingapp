@@ -332,7 +332,9 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     if (!isModelLoading) return undefined;
     const id = setInterval(() => setModelLoadNow(Date.now()), 1_000);
     return () => clearInterval(id);
-  }, [isModelLoading]);  const [clearConfirmState, setClearConfirmState] = useState<'idle' | 'confirming'>('idle');
+  }, [isModelLoading]);
+
+  const [clearConfirmState, setClearConfirmState] = useState<'idle' | 'confirming'>('idle');
   const tokenStreamManagerRef = useRef<TokenStreamManager | null>(null);
   const pendingTurnRef = useRef<((reason: TerminalReason) => void) | null>(null);
   const activeStreamRef = useRef<{
