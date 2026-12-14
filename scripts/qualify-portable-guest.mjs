@@ -28,7 +28,17 @@ export function validatePortableAttempt(record, { expectedDigest, expectedHead }
   if (!['Fast', 'Quality'].includes(profile)) fail('attempt profile must be Fast or Quality');
   const packAliases = ['packs', 'packIdentities'].filter(name => record[name] !== undefined);
   const packs = first(record, packAliases);
-  if (!Array.isArray(packs) || packs.length < 2 || packs.some((pack) => !pack || typeof pack.id !== 'string' || !validDigest(pack.digest)) || packAliases.some(name => JSON.stringify(record[name]) !== JSON.stringify(packs))) fail('attempt must identify both packs with digests');
+  // The two REQUIRED knowledge-pack identities (mirrors the distribution
+  // checker's REQUIRED_PACK_CLASSES): each must be present, distinct, and
+  // digest-valid, so a record listing one pack twice or two unrelated packs
+  // can never authorize promotion.
+  const REQUIRED_PACK_CLASSES = [
+    { cls: 'bundled-docs', id: 'opmed-initial' },
+    { cls: 'training', id: 'opmed-cdp-mlc' },
+  ];
+  const packOk = (pack, cls, id) => Boolean(pack) && typeof pack.id === 'string' && pack.id.startsWith(cls + '/') && pack.id.split('/').pop().startsWith(id) && validDigest(pack.digest);
+  const hasBothRequiredPacks = REQUIRED_PACK_CLASSES.every(({ cls, id }) => packs.some((pack) => packOk(pack, cls, id)));
+  if (!Array.isArray(packs) || packs.length < 2 || new Set(packs.map((pack) => pack && pack.id)).size < 2 || !hasBothRequiredPacks || packs.some((pack) => !pack || typeof pack.id !== 'string' || !validDigest(pack.digest)) || packAliases.some(name => JSON.stringify(record[name]) !== JSON.stringify(packs))) fail('attempt must identify both required knowledge packs (bundled-docs/opmed-initial and training/opmed-cdp-mlc) with distinct ids and digests');
   const stepAliases = ['steps', 'stepResults', 'perStepResults'].filter(name => record[name] !== undefined);
   const steps = first(record, stepAliases);
   if (!Array.isArray(steps) || !STEP_NAMES.every((name) => steps.some((step) => step && step.name === name && ['pass', 'passed', 'ok'].includes(String(step.status).toLowerCase()) && typeof step.answer === 'string' && step.answer.trim())) || stepAliases.some(name => JSON.stringify(record[name]) !== JSON.stringify(steps))) fail('attempt step results must contain the wizard and four supported answers');

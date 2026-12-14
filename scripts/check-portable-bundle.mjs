@@ -136,8 +136,8 @@ const asarPackageName = (name) => `node_modules/${name}/package.json`;
 const moduleFailures = [];
 const optionalNotShipped = [];
 const entrylessTypeOnly = [];
-const packageJson = (moduleName) => {
-  const raw = asarText(asarPackageName(moduleName));
+const packageJson = (moduleName, packageDir) => {
+  const raw = asarText(`${packageDir}/package.json`);
   if (raw === null) return null;
   try {
     const pkg = JSON.parse(raw);
@@ -203,20 +203,20 @@ const resolveAppEntry = (entry) => {
   for (const index of ['index.js', 'index.json', 'index.node']) if (asarHasFile(index)) return index;
   return null;
 };
-const packageEntry = (moduleName, pkg) => {
+const packageEntry = (moduleName, pkg, packageDir) => {
   let exportsValue = pkg.exports;
   if (exportsValue && typeof exportsValue === 'object' && !Array.isArray(exportsValue)) {
     if (Object.keys(exportsValue).some((key) => key.startsWith('.'))) exportsValue = exportsValue['.'];
   }
   const exported = exportTarget(exportsValue);
-  if (exported && resolveFile(`node_modules/${moduleName}/${exported}`)) return { entry: exported };
+  if (exported && resolveFile(`${packageDir}/${exported}`)) return { entry: exported };
   if (typeof pkg.main === 'string' && pkg.main.trim()) {
     const main = pkg.main.trim();
-    if (resolveFile(`node_modules/${moduleName}/${main}`)) return { entry: main };
+    if (resolveFile(`${packageDir}/${main}`)) return { entry: main };
     return { failure: `package ${moduleName}: unresolved main entry ${main}` };
   }
   for (const fallback of ['index.js', 'index.json', 'index.node']) {
-    if (asarHasFile(`node_modules/${moduleName}/${fallback}`)) return { entry: fallback };
+    if (asarHasFile(`${packageDir}/${fallback}`)) return { entry: fallback };
   }
   if (pkg.main === undefined || pkg.main === null || pkg.main === '') {
     if (pkg.types || pkg.typings) {
@@ -248,24 +248,39 @@ const verifyRuntimeDependencies = () => {
       const queue = Object.entries(appManifest.dependencies ?? {}).map(([name]) => ({ name, optional: rootOptional.has(name) }));
       for (const [name] of Object.entries(appManifest.optionalDependencies ?? {})) if (!queue.some(item => item.name === name)) queue.push({ name, optional: true });
       const visited = new Map();
+      // Node resolution walks the node_modules chain UP from the requiring
+      // package's directory: a dependency may resolve nested
+      // (node_modules/a/node_modules/b) rather than hoisted (node_modules/b),
+      // and distinct instances are distinct identities.
+      const resolvePackageDir = (depName, fromDir) => {
+        let base = fromDir;
+        for (;;) {
+          const candidate = base ? `${base}/node_modules/${depName}` : `node_modules/${depName}`;
+          if (asarHasFile(`${candidate}/package.json`)) return candidate;
+          const next = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
+          if (next === base) return null;
+          base = next;
+        }
+      };
       while (queue.length) {
-        const { name, optional } = queue.shift();
-        const previous = visited.get(name);
-        if (previous === false || previous === true && optional) continue;
-        visited.set(name, optional);
-        const packagePath = asarPackageName(name);
-        if (!asarHasFile(packagePath)) {
+        const { name, optional, fromDir } = queue.shift();
+        const packageDir = resolvePackageDir(name, fromDir ?? '');
+        if (!packageDir) {
           if (optional) { optionalNotShipped.push(name); continue; }
           moduleFailures.push(`module ${name}: required production dependency is absent`);
           continue;
         }
-        const pkg = packageJson(name);
+        const visitKey = packageDir;
+        const previous = visited.get(visitKey);
+        if (previous === false || previous === true && optional) continue;
+        visited.set(visitKey, optional);
+        const pkg = packageJson(name, packageDir);
         if (!pkg) continue;
-        const entry = packageEntry(name, pkg);
+        const entry = packageEntry(name, pkg, packageDir);
         if (entry.failure) moduleFailures.push(entry.failure);
         const optionalDeps = new Set(Object.keys(pkg.optionalDependencies ?? {}));
         const dependencies = { ...(pkg.dependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
-        for (const dep of Object.keys(dependencies)) queue.push({ name: dep, optional: optionalDeps.has(dep) });
+        for (const dep of Object.keys(dependencies)) queue.push({ name: dep, optional: optionalDeps.has(dep), fromDir: packageDir });
       }
     }
   }

@@ -369,7 +369,8 @@ def test_checker_source_pins_runtime_resolution_legs():
     source = _code(CHECKER.read_text(encoding="utf-8"))
     for pin in [
         "const readAsar = () => {",
-        "const packageEntry = (moduleName, pkg) => {",
+        "const packageEntry = (moduleName, pkg, packageDir) => {",
+        "const resolvePackageDir = (depName, fromDir) => {",
         "moduleFailures.push(`module ${name}: required production dependency is absent`)",
         "const optionalNotShipped = []",
         "const entrylessTypeOnly = []",
