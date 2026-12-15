@@ -953,6 +953,7 @@ export class PackManager {
       if (activation !== null) this.applyActivationLocked(activation);
       this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(packId, fromVersion);
       this.stmt('UPDATE packs SET active = 1 WHERE id = ? AND version = ?').run(packId, toVersion);
+      this.reconcilePackOwnerLinksLocked([fromRow, toRow]);
     });
   }
 
@@ -988,6 +989,7 @@ export class PackManager {
         this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
       }
       this.stmt('UPDATE packs SET active = 1 WHERE id = ? AND version = ?').run(packId, toVersion);
+      this.reconcilePackOwnerLinksLocked([...actives, toRow]);
     });
   }
 
@@ -1546,25 +1548,17 @@ export class PackManager {
     );
     if (departingIds.length === 0) return;
 
-    // Snapshot every chunk eligible for link transfer before changing any link
-    // ownership. A correlated survivor check inside UPDATE is sensitive to
-    // SQLite's row visitation order: links transferred for one departing pack
-    // can otherwise look like surviving rows while processing the next pack.
+    // Snapshot each outgoing link before changing ownership. The preceding
+    // active claimant check determines whether this pack still owns the doc;
+    // an active version of the same pack may no longer claim this particular
+    // doc after rollback.
     const eligibleLinksByPack = new Map<string, Array<{ chunk_id: string; slide_id: string }>>();
     for (const departingId of departingIds) {
       const candidates = this.stmt(
         `SELECT DISTINCT outgoing.chunk_id AS chunk_id, outgoing.slide_id AS slide_id
          FROM links AS outgoing
          JOIN chunks AS c ON c.id = outgoing.chunk_id
-         WHERE outgoing.pack_id = ? AND c.doc_id = ?
-           AND NOT EXISTS (
-             SELECT 1 FROM links AS survivor
-             WHERE survivor.chunk_id = outgoing.chunk_id
-                AND survivor.slide_id = outgoing.slide_id
-               AND (survivor.pack_id IS NULL OR EXISTS (
-                 SELECT 1 FROM packs AS p WHERE p.id = survivor.pack_id AND p.active = 1
-               ))
-           )`,
+         WHERE outgoing.pack_id = ? AND c.doc_id = ?`,
       ).all(departingId, docId) as Array<{ chunk_id: string; slide_id: string }>;
       const eligible: Array<{ chunk_id: string; slide_id: string }> = [];
       for (const link of candidates) {
@@ -1589,6 +1583,21 @@ export class PackManager {
           ...batch.flatMap(({ chunk_id, slide_id }) => [chunk_id, slide_id]),
         );
       }
+    }
+  }
+
+  /** Reconcile retained documents after a version transition has settled its active rows. */
+  private reconcilePackOwnerLinksLocked(rows: readonly PacksRow[]): void {
+    if (rows.length === 0) return;
+    const affectedDocIds = new Set(
+      rows.flatMap((row) => Object.values(this.docsMapForRow(row)).map((info) => info.doc_id)),
+    );
+    if (affectedDocIds.size === 0) return;
+
+    const survivingSlideIds = this.survivingTrainingSlideIdsLocked();
+    const packIds = [...new Set(rows.map((row) => row.id))];
+    for (const docId of affectedDocIds) {
+      this.reconcileDocPackOwnerLocked(docId, packIds, survivingSlideIds);
     }
   }
 

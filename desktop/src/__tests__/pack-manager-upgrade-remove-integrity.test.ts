@@ -813,6 +813,108 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
   );
 
   itReal(
+    '[AC2] rollback transfers retained shared-document links before the old version is removed',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const target = await buildAndUnpackPack('ac2-rollback-target', '1.0.0', 'rollback slide', {
+        sourceClass: 'training',
+        slideId: 'rollback-slide',
+      });
+      await manager.install(target);
+
+      await manager.install(await buildAndUnpackPack('ac2-rollback-link', '1.0.0', 'unrelated old content'));
+      await manager.install(
+        await buildAndUnpackPack('ac2-rollback-owner', '1.0.0', 'shared rollback document'),
+      );
+      const upgraded = await buildAndUnpackPack(
+        'ac2-rollback-link',
+        '1.0.1',
+        'shared rollback document',
+      );
+      injectShippedLinkFromDoc(upgraded, 'docs/beta.json', 'rollback-slide');
+      await manager.install(upgraded);
+
+      const sharedDoc = db
+        .prepare("SELECT id FROM docs WHERE path = 'docs/beta.json' AND pack_id = ?")
+        .get('ac2-rollback-owner') as { id: string } | undefined;
+      if (sharedDoc === undefined) throw new Error('shared rollback document was not retained for Y');
+      const sharedChunk = db
+        .prepare('SELECT id FROM chunks WHERE doc_id = ? ORDER BY id LIMIT 1')
+        .get(sharedDoc.id) as { id: string } | undefined;
+      if (sharedChunk === undefined) throw new Error('shared rollback document has no chunks');
+      expect(
+        db
+          .prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?')
+          .get(sharedChunk.id, 'rollback-slide'),
+      ).toEqual({ pack_id: 'ac2-rollback-link' });
+
+      await manager.rollback('ac2-rollback-link', '1.0.0');
+      expect(
+        db
+          .prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?')
+          .get(sharedChunk.id, 'rollback-slide'),
+      ).toEqual({ pack_id: 'ac2-rollback-owner' });
+
+      await manager.remove('ac2-rollback-link', '1.0.0');
+      expect(
+        db
+          .prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?')
+          .get(sharedChunk.id, 'rollback-slide'),
+      ).toEqual({ pack_id: 'ac2-rollback-owner' });
+      expect(db.prepare('SELECT id FROM docs WHERE id = ?').get(sharedDoc.id)).toEqual({ id: sharedDoc.id });
+      expect(
+        db
+          .prepare("SELECT claimant FROM doc_claims WHERE doc_id = ? AND claimant = 'pack:ac2-rollback-owner'")
+          .get(sharedDoc.id),
+      ).toEqual({ claimant: 'pack:ac2-rollback-owner' });
+    },
+  );
+
+  itReal(
+    '[AC2] supersede transfers retained shared-document links before the old version is removed',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const target = await buildAndUnpackPack('ac2-supersede-target', '1.0.0', 'supersede slide', {
+        sourceClass: 'training',
+        slideId: 'supersede-slide',
+      });
+      await manager.install(target);
+
+      await manager.install(await buildAndUnpackPack('ac2-supersede-link', '1.0.0', 'unrelated old content'));
+      await manager.install(await buildAndUnpackPack('ac2-supersede-owner', '1.0.0', 'shared supersede document'));
+      const v2 = await buildAndUnpackPack('ac2-supersede-link', '1.0.1', 'shared supersede document');
+      injectShippedLinkFromDoc(v2, 'docs/beta.json', 'supersede-slide');
+      await manager.install(v2);
+
+      const sharedDoc = db
+        .prepare("SELECT id FROM docs WHERE path = 'docs/beta.json' AND pack_id = ?")
+        .get('ac2-supersede-owner') as { id: string } | undefined;
+      if (sharedDoc === undefined) throw new Error('shared supersede document was not retained for Y');
+      const sharedChunk = db.prepare('SELECT id FROM chunks WHERE doc_id = ? ORDER BY id LIMIT 1').get(sharedDoc.id) as
+        | { id: string }
+        | undefined;
+      if (sharedChunk === undefined) throw new Error('shared supersede document has no chunks');
+
+      expect(
+        db.prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?').get(
+          sharedChunk.id,
+          'supersede-slide',
+        ),
+      ).toEqual({ pack_id: 'ac2-supersede-link' });
+      await manager.supersede('ac2-supersede-link', '1.0.1', '1.0.0');
+      expect(db.prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?').get(sharedChunk.id, 'supersede-slide'))
+        .toEqual({ pack_id: 'ac2-supersede-owner' });
+      await manager.remove('ac2-supersede-link', '1.0.0');
+      expect(db.prepare('SELECT pack_id FROM links WHERE chunk_id = ? AND slide_id = ?').get(sharedChunk.id, 'supersede-slide'))
+        .toEqual({ pack_id: 'ac2-supersede-owner' });
+    },
+  );
+
+  itReal(
     '[AC2] rollback and supersede refuse a foreign embedder without changing the live store',
     { timeout: 120_000 },
     async () => {
