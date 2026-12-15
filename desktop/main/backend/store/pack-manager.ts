@@ -777,11 +777,11 @@ export class PackManager {
         for (const row of outgoing) {
           this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
         }
-        // Reconcile only docs.pack_id for retained docs. Links preserve their
-        // publisher attribution and the pack-wide cleanup below removes only
-        // links published by outgoing pack versions.
+        // Retained docs may still be claimed by another pack or the user.
+        // Transfer only links owned by the outgoing packs before pack-wide
+        // cleanup; links already owned by a surviving pack stay untouched.
         for (const docId of retainedOutgoingDocIds) {
-          this.reconcileDocPackOwnerLocked(docId);
+          this.reconcileDocPackOwnerLocked(docId, outgoing.map((row) => row.id));
         }
         for (const row of outgoing) {
           removeLinksForPack(this.db, row.id);
@@ -1036,12 +1036,14 @@ export class PackManager {
         }
       }
       // doc_claims can retain shared content after this pack is removed.
-      // Reconcile docs.pack_id independently; links remain attributed to their
-      // publishers and only this pack's links are removed below.
+      // Transfer departing-pack links to the surviving document owner before
+      // pack-wide cleanup, leaving other packs' links untouched.
       const affectedDocIds = new Set(
         docMaps.flatMap(({ docs }) => Object.values(docs).map((info) => info.doc_id)),
       );
-      for (const docId of affectedDocIds) this.reconcileDocPackOwnerLocked(docId);
+      for (const docId of affectedDocIds) {
+        this.reconcileDocPackOwnerLocked(docId, docMaps.map(({ row }) => row.id));
+      }
       for (const { row } of docMaps) {
         if (!activeVersionRemains) removeLinksForPack(this.db, row.id);
         this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(row.id, row.version);
@@ -1491,8 +1493,9 @@ export class PackManager {
   /** Keep scalar document ownership aligned with surviving active claims.
    * Inactive pack versions have no doc_claims row: deactivation releases the
    * old version's claim and activation adds the selected version's claims in
-   * the same transaction. Link attribution remains tied to its publisher. */
-  private reconcileDocPackOwnerLocked(docId: string): void {
+   * the same transaction. Only links attributed to departing packs are
+   * transferred; links of a different surviving publisher remain theirs. */
+  private reconcileDocPackOwnerLocked(docId: string, departingPackIds: readonly string[]): void {
     const doc = this.stmt('SELECT pack_id FROM docs WHERE id = ?').get(docId) as
       | { pack_id: string | null }
       | undefined;
@@ -1506,9 +1509,25 @@ export class PackManager {
       : (activePackOwners[0]?.id ?? null);
 
     this.stmt('UPDATE docs SET pack_id = ? WHERE id = ?').run(owner, docId);
-    // Link attribution records which pack published each link. Keep it
-    // independent from docs.pack_id: the lifecycle caller removes links for a
-    // departing pack, while links published by a surviving claimant stay put.
+    for (const departingId of new Set(departingPackIds)) {
+      // Removing one inactive version does not retire links belonging to a
+      // different active version of the same pack ID.
+      if (activePackOwners.some((candidate) => candidate.id === departingId)) continue;
+      // When a surviving publisher already links a chunk, retire the outgoing
+      // publisher's link instead of relabeling it. Otherwise transfer the link
+      // so a retained document with only a user/other-pack claim keeps it.
+      this.stmt(
+        `UPDATE links SET pack_id = ?
+         WHERE pack_id = ? AND chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM links AS survivor
+             WHERE survivor.chunk_id = links.chunk_id
+               AND (survivor.pack_id IS NULL OR EXISTS (
+                 SELECT 1 FROM packs AS p WHERE p.id = survivor.pack_id AND p.active = 1
+               ))
+           )`,
+      ).run(owner, departingId, docId);
+    }
   }
 
   /**

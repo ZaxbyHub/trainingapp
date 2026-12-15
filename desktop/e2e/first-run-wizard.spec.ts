@@ -125,6 +125,7 @@ async function launchApp(workspace: WizardWorkspace, extraEnv: Record<string, st
       TRAININGAPP_DESKTOP_DEV_ORIGINS: 'http://127.0.0.1:4173',
       TRAININGAPP_DESKTOP_ENGINE: 'stub',
       TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+      TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
       TRAININGAPP_DESKTOP_STORE_PATH: workspace.storePath,
       TRAININGAPP_DESKTOP_PACKS_DIR: workspace.packsRoot,
       TRAININGAPP_DESKTOP_MANIFEST: workspace.manifestPath,

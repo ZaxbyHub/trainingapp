@@ -531,6 +531,7 @@ const appEnv = (storePath, packsDir) => ({
   // invisible. Proven safe for firstWindow locally.
   ELECTRON_ENABLE_LOGGING: '1',
   TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+  TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
   TRAININGAPP_DESKTOP_STORE_PATH: storePath,
   TRAININGAPP_DESKTOP_PACKS_DIR: packsDir,
   // issue #276 G3b: run one device-only GPU probe through the utilityProcess

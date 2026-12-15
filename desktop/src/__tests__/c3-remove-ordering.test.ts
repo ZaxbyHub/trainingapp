@@ -109,11 +109,12 @@ describe('c3 remove ordering: rows before managed dirs (issue #278)', () => {
         },
         (err: unknown) => err,
       );
-      // The error names the failed directory path and discloses the retry
-      // semantics (rows gone -> a retry reports nothing installed).
+      // The error names the failed directory path and explains that the
+      // registry rows are gone, so the managed directory needs manual cleanup.
       expect(failure).toBeInstanceOf(managerMod.PackManagerError);
       expect(String(failure)).toContain(managedDir);
-      expect(String(failure)).toMatch(/retry reports nothing installed/);
+      expect(String(failure)).toMatch(/registry rows are already removed/);
+      expect(String(failure)).toMatch(/remove the listed managed directories manually/);
     } finally {
       rmSpy.mockRestore();
     }
