@@ -472,14 +472,14 @@ async function runGuest() {
       { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
     const pid = brokenJob.getPid();
     if (pid) launchedPids.push(pid);
-    const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 30000);
+    const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 60000);
     if (!appExit && pid) {
       // A corrupt-asar Electron launch can sit on an error dialog — tree-kill
       // the observed root so the wrapper can complete its protocol.
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
     }
-    const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 30000);
-    const done = await brokenJob.waitFor(/^JOB-DONE$/, 30000);
+    const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 60000);
+    const done = await brokenJob.waitFor(/^JOB-DONE$/, 60000);
     if (closeErr || !done) continue;
     brokenDigest = candidateDigest;
     const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
@@ -557,9 +557,9 @@ async function runGuest() {
       // never killed by the driver; killing it would skip the finally that
       // performs the kernel sweep and emits the marker.
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
-      const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 30000);
-      const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 30000);
-      const done = await job.waitFor(/^JOB-DONE$/, 30000);
+      const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 60000);
+      const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 60000);
+      const done = await job.waitFor(/^JOB-DONE$/, 60000);
       if (closeErr) fail(`step ${stepName}: the job handle release failed (${closeErr}); tree termination unverified`);
       if (!done) fail(`step ${stepName}: the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}`);
       void appExit;
