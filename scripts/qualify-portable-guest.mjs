@@ -473,7 +473,7 @@ async function runGuest() {
     // SEQUENCING (executed-run finding): the sidecar flushes are only
     // observable through the poller, so every gate waits on its own
     // marker; the escalation uses the OBSERVED pid.
-    const pidLine = await brokenJob.waitFor(/^JOB-PID:(\d+)$/, 60000);
+    const pidLine = await brokenJob.waitFor(/^JOB-PID:(\d+)$/, 240000);
     const pid = pidLine ? Number(/^JOB-PID:(\d+)$/.exec(pidLine)[1]) : brokenJob.getPid();
     if (pid) launchedPids.push(pid);
     const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 60000);
