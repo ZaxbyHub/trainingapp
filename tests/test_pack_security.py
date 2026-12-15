@@ -451,6 +451,18 @@ def test_wrong_embedding_refused_with_remedy(monkeypatch, tmp_path):
     assert manager.list_installed() == []
 
 
+@pytest.mark.parametrize("model_id", ["org/", " "])
+def test_empty_canonical_embedding_refused_before_install(model_id, monkeypatch, tmp_path):
+    import config as config_module
+
+    set_limits(monkeypatch, config_module, embedding_model=model_id)
+    pack = make_pack_dir(tmp_path, pack_id="p75-empty-model", model_id=model_id)
+    manager = make_manager(tmp_path / "ws")
+    with pytest.raises(PackManagerError, match="pack embedding model mismatch"):
+        manager.install(pack)
+    assert manager.list_installed() == []
+
+
 def test_org_prefixed_model_id_accepted(monkeypatch, tmp_path):
     import config as config_module
 

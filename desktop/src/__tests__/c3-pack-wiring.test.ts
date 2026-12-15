@@ -61,6 +61,7 @@ describe('c3 pack wiring (issue #70 AC5)', () => {
       env: {
         TRAININGAPP_DESKTOP_ENGINE: 'stub',
         TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+        TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
       },
     });
     startedHosts.push(host);
@@ -85,6 +86,12 @@ describe('c3 pack wiring (issue #70 AC5)', () => {
     // Drive the full lifecycle through the attached instance.
     const fixture = path.join(root, 'versioned-a-1.0.0');
     fs.cpSync(path.join(FIXTURES, 'versioned-a-1.0.0'), fixture, { recursive: true });
+    const firstManifestPath = path.join(fixture, 'pack.json');
+    const firstManifest = JSON.parse(fs.readFileSync(firstManifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    firstManifest.embedding.model_id = 'hash';
+    fs.writeFileSync(firstManifestPath, JSON.stringify(firstManifest, null, 2), 'utf8');
     const installed = await manager!.install(fixture);
     expect(installed.chunksAdded).toBeGreaterThan(0);
 
@@ -95,6 +102,12 @@ describe('c3 pack wiring (issue #70 AC5)', () => {
     // Supersede/rollback through the wired manager (shared fixtures).
     const v2 = path.join(root, 'versioned-a-2.0.0');
     fs.cpSync(path.join(FIXTURES, 'versioned-a-2.0.0'), v2, { recursive: true });
+    const secondManifestPath = path.join(v2, 'pack.json');
+    const secondManifest = JSON.parse(fs.readFileSync(secondManifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    secondManifest.embedding.model_id = 'hash';
+    fs.writeFileSync(secondManifestPath, JSON.stringify(secondManifest, null, 2), 'utf8');
     await manager!.install(v2);
     await manager!.rollback('versioned-a', '1.0.0');
     records = await manager!.listInstalled();

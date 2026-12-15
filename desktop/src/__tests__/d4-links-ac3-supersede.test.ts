@@ -174,6 +174,9 @@ describe('d4 AC3 (issue #80): superseding content removes its stale links rows',
     try {
       const db = (store.db as unknown) as SqlDb;
       seedPreState(db);
+      // The hand-seeded embeddings were produced by this fixed model. Keep
+      // store metadata consistent with the real pack/index writer contract.
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(new FixedVectorEmbedder().modelId);
       const seededLink = db
         .prepare('SELECT COUNT(*) AS n FROM links WHERE chunk_id = ?')
         .get(OLD_CHUNK_ID) as { n: number };

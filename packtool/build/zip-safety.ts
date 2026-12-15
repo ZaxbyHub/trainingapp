@@ -69,6 +69,9 @@ export function assertArchiveSafety(zipPath: string, buffer?: Buffer): void {
   if (eocd < 0) {
     throw new Error('archive is not a readable zip (no end-of-central-directory record)');
   }
+  if (eocd + EOCD_SIZE + data.readUInt16LE(eocd + 20) !== data.length) {
+    throw new Error('archive end-of-central-directory comment length does not match archive end');
+  }
   const entryCount = data.readUInt16LE(eocd + 10);
   const cdSize = data.readUInt32LE(eocd + 12);
   const cdOffset = data.readUInt32LE(eocd + 16);
@@ -101,8 +104,9 @@ export function assertArchiveSafety(zipPath: string, buffer?: Buffer): void {
   let totalCompressed = 0;
   let cursor = cdStart;
   const cdEnd = eocd;
+  const seenNames = new Set<string>();
   for (let index = 0; index < entryCount; index += 1) {
-    if (cursor + 46 > data.length || data.readUInt32LE(cursor) !== 0x02014b50) {
+    if (cursor + 46 > cdEnd || data.readUInt32LE(cursor) !== 0x02014b50) {
       throw new Error('archive central directory is malformed');
     }
     const compressedSize = data.readUInt32LE(cursor + 20);
@@ -110,8 +114,15 @@ export function assertArchiveSafety(zipPath: string, buffer?: Buffer): void {
     const nameLength = data.readUInt16LE(cursor + 28);
     const extraLength = data.readUInt16LE(cursor + 30);
     const commentLength = data.readUInt16LE(cursor + 32);
+    if (cursor + 46 + nameLength + extraLength + commentLength > cdEnd) {
+      throw new Error('archive central directory is malformed');
+    }
     const externalAttrs = data.readUInt32LE(cursor + 38);
     const name = data.toString('utf8', cursor + 46, cursor + 46 + nameLength);
+    if (seenNames.has(name)) {
+      throw new Error(`duplicate archive entry ${name} is not allowed`);
+    }
+    seenNames.add(name);
     if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
       throw new Error(`archive entry ${JSON.stringify(name)} uses ZIP64 sizes`);
     }

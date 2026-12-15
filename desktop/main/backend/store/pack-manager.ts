@@ -42,10 +42,12 @@ import {
   recomputeLinksForDocs,
   removeLinksForPack,
   pruneOrphanLinks,
+  slideIdFromDocPath,
   type LinksDb,
 } from './links.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import { normalizeForSearch } from '../ingest/normalize.js';
+import { modelSpaceMatches } from '../packs/pack-model-id.js';
 import { findRepoRoot, unpackAsarPath } from './sqlite-store.js';
 import {
   modelIdMatches,
@@ -195,7 +197,7 @@ interface PackManifest {
   chunking: { strategy?: string; size?: number; overlap?: number };
   docs: PackManifestDoc[];
   supersedes?: string[];
-  index?: { path: string; schema_version: number; sqlite_vec_version: string };
+  index?: { path: string; schema_version: number; sqlite_vec_version: string; sha256?: string };
   signature?: unknown;
 }
 
@@ -236,6 +238,22 @@ export function normalizeText(text: string): string {
 
 export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** Hash large prebuilt indexes with fixed memory before opening their SQLite bytes. */
+function sha256FileSync(file: string): string {
+  const handle = fs.openSync(file, 'r');
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    let count: number;
+    while ((count = fs.readSync(handle, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, count));
+    }
+  } finally {
+    fs.closeSync(handle);
+  }
+  return hash.digest('hex');
 }
 
 /** ADR-0004 chunk identity; the ':' separators are part of the formula. */
@@ -512,6 +530,7 @@ export class PackManager {
         `${source}: folder-form packs only; zip ingestion (and prebuilt indexes) land with C6 packtool / C8 hardening`,
       );
     }
+    const sourceIdentity = fs.statSync(source, { bigint: true });
     const manifest = this.validatedManifest(source);
     const packId = manifest.id;
     const version = manifest.version;
@@ -557,124 +576,340 @@ export class PackManager {
     }
 
     // Managed copy; the source path is never referenced again.
-    const managed = path.join(this.packsRoot, packId, version);
-    try {
-      fs.rmSync(managed, { recursive: true, force: true }); // failed-attempt residue
-      fs.mkdirSync(path.dirname(managed), { recursive: true });
-      this.copyPackTreeRejectingLinks(source, managed);
-    } catch (error) {
-      throw new PackManagerError(
-        `failed to stage managed copy of ${packId}@${version}: ${error instanceof Error ? error.message : String(error)}`,
+    const existingVersion = rows.find((row) => row.id === packId && row.version === version);
+    const canonicalManaged = path.join(this.packsRoot, packId, version);
+    const isAtOrBelow = (parent: string, candidate: string): boolean => {
+      const relative = path.relative(parent, candidate);
+      return (
+        relative === '' ||
+        (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
       );
+    };
+    const isSamePath = (left: string, right: string): boolean =>
+      path.relative(left, right) === '' && path.relative(right, left) === '';
+    const resolveCanonicalPath = (candidate: string): string => {
+      const missingParts: string[] = [];
+      let existingAncestor = path.resolve(candidate);
+      while (!fs.existsSync(existingAncestor)) {
+        const parent = path.dirname(existingAncestor);
+        if (parent === existingAncestor) return existingAncestor;
+        missingParts.unshift(path.basename(existingAncestor));
+        existingAncestor = parent;
+      }
+      return path.resolve(fs.realpathSync(existingAncestor), ...missingParts);
+    };
+    const canonicalSource = fs.realpathSync(source);
+    const canonicalManagedTarget = resolveCanonicalPath(canonicalManaged);
+    const canonicalManagedStat = fs.lstatSync(canonicalManaged, { throwIfNoEntry: false });
+    const canonicalManagedIsLink = canonicalManagedStat?.isSymbolicLink() === true;
+    const canonicalManagedIsDirectory = canonicalManagedStat?.isDirectory() === true && !canonicalManagedIsLink;
+    if (canonicalManagedIsLink && existingVersion === undefined) {
+      throw new PackManagerError('managed staging path is not a real directory');
+    }
+    let managed = canonicalManaged;
+    // Even an unregistered source already at the canonical managed path must
+    // pass through the link-rejecting copy below. Reusing it in place would
+    // skip that check and allow linked document paths to be read.
+    if (
+      existingVersion !== undefined ||
+      canonicalManagedIsDirectory ||
+      (!canonicalManagedIsLink && isSamePath(canonicalManagedTarget, canonicalSource))
+    ) {
+      do {
+        managed = path.join(this.packsRoot, packId, `${version}.generation-${randomUUID()}`);
+      } while (fs.existsSync(managed));
     }
 
-    // Build chunks + embed BEFORE any write: an embedder that cannot produce
-    // one correctly-sized vector per chunk fails the install explicitly, so a
-    // pack is never recorded as complete with borrowed or missing vectors.
-    // Issue #73: a pack that SHIPS a prebuilt index (manifest.index pointing
-    // at an index file that is actually present) imports its rows wholesale
-    // instead — zero client-side re-embedding. A declared-but-absent index
-    // falls back to the classic rebuild path (existing C3 fixtures set the
-    // index block while carrying no index file and must keep installing).
-    let imported: ImportedPrebuilt | null = null;
-    let chunks: ChunkPayload[];
-    let vectors: number[][];
-    const declaredIndex = this.resolveContainedPrebuiltIndex(managed, manifest);
-    if (declaredIndex !== null) {
-      imported = this.readPrebuiltIndex(declaredIndex, manifest);
-      chunks = imported.chunks;
-      vectors = imported.vectors;
-    } else {
-      chunks = this.buildChunks(managed, manifest);
-      vectors = await this.embedChecked(chunks);
+    const canonicalManagedPath = resolveCanonicalPath(managed);
+    const managedStat = fs.lstatSync(managed, { throwIfNoEntry: false });
+    const managedIsLink = managedStat?.isSymbolicLink() === true;
+    const sourceIsPhysicalAncestorOf = (candidate: string): boolean => {
+      let current = path.resolve(candidate);
+      while (true) {
+        const currentStat = fs.statSync(current, { bigint: true, throwIfNoEntry: false });
+        if (
+          currentStat !== undefined &&
+          currentStat.dev === sourceIdentity.dev &&
+          currentStat.ino === sourceIdentity.ino
+        ) {
+          return true;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) return false;
+        current = parent;
+      }
+    };
+    if (
+      isAtOrBelow(managed, source) ||
+      isAtOrBelow(source, managed) ||
+      (!managedIsLink &&
+        (isAtOrBelow(canonicalManagedPath, canonicalSource) ||
+          isAtOrBelow(canonicalSource, canonicalManagedPath) ||
+          sourceIsPhysicalAncestorOf(managed) ||
+          sourceIsPhysicalAncestorOf(canonicalManagedPath)))
+    ) {
+      throw new PackManagerError('refusing to stage a pack from a path that overlaps its managed destination');
     }
 
-    // The embedder may yield while clear-cache/recovery swaps the live store.
-    // Check before deriving rows or entering the synchronous mutation.
-    this.assertStoreHandleUnchanged(startingStore);
+    let stagingCreated = false;
+    let installCommitted = false;
+    const isSafeManagedPath = (candidate: string): boolean => {
+      const packsRoot = path.resolve(this.packsRoot);
+      const resolved = path.resolve(candidate);
+      const packDir = path.join(packsRoot, packId);
+      const relativeToRoot = path.relative(packsRoot, resolved);
+      const relativeToPack = path.relative(packDir, resolved);
+      const rootStat = fs.lstatSync(packsRoot, { throwIfNoEntry: false });
+      const packDirStat = fs.lstatSync(packDir, { throwIfNoEntry: false });
+      const candidateStat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+      const canonicalRoot = fs.realpathSync(packsRoot);
+      const canonicalPackDir = fs.realpathSync(packDir);
+      const canonicalCandidate =
+        candidateStat === undefined
+          ? path.join(canonicalPackDir, path.basename(resolved))
+          : fs.realpathSync(resolved);
+      const isDirectChild = (parent: string, child: string): boolean => {
+        const relative = path.relative(parent, child);
+        return (
+          relative !== '' &&
+          relative !== '.' &&
+          relative !== '..' &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative) &&
+          path.dirname(relative) === '.'
+        );
+      };
+      return (
+        relativeToRoot !== '' &&
+        relativeToRoot !== '..' &&
+        !relativeToRoot.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relativeToRoot) &&
+        relativeToPack !== '' &&
+        relativeToPack !== '.' &&
+        path.dirname(relativeToPack) === '.' &&
+        isDirectChild(canonicalRoot, canonicalPackDir) &&
+        isDirectChild(canonicalPackDir, canonicalCandidate) &&
+        rootStat?.isDirectory() === true &&
+        !rootStat.isSymbolicLink() &&
+        packDirStat?.isDirectory() === true &&
+        !packDirStat.isSymbolicLink() &&
+        (candidateStat === undefined || (candidateStat.isDirectory() && !candidateStat.isSymbolicLink()))
+      );
+    };
+    try {
+      try {
+        fs.mkdirSync(path.dirname(managed), { recursive: true });
+        if (!isSafeManagedPath(managed)) {
+          throw new PackManagerError('managed staging path is not a real directory under the packs root');
+        }
+        this.copyPackTreeRejectingLinks(source, managed, undefined, () => {
+          stagingCreated = true;
+        });
+      } catch (error) {
+        throw new PackManagerError(
+          `failed to stage managed copy of ${packId}@${version}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
 
-    // Outgoing docs maps (derived from each row's retained managed manifest —
-    // sha values are the install-validated ones).
-    const outgoingDocs = outgoing.map((row) => ({ row, docs: this.docsMapForRow(row) }));
+      // Build chunks + embed BEFORE any write: an embedder that cannot produce
+      // one correctly-sized vector per chunk fails the install explicitly, so a
+      // pack is never recorded as complete with borrowed or missing vectors.
+      // Issue #73: a pack that SHIPS a prebuilt index (manifest.index pointing
+      // at an index file that is actually present) imports its rows wholesale
+      // instead — zero client-side re-embedding. A declared-but-absent index
+      // falls back to the classic rebuild path (existing C3 fixtures set the
+      // index block while carrying no index file and must keep installing).
+      let imported: ImportedPrebuilt | null = null;
+      let chunks: ChunkPayload[];
+      let vectors: number[][];
+      const declaredIndex = this.resolveContainedPrebuiltIndex(managed, manifest);
+      if (declaredIndex !== null) {
+        imported = this.readPrebuiltIndex(declaredIndex, manifest);
+        chunks = imported.chunks;
+        vectors = imported.vectors;
+      } else {
+        this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
+        chunks = this.buildChunks(managed, manifest);
+        vectors = await this.embedChecked(chunks);
+      }
 
-    const replacedDocIds: string[] = [];
-    const supersededNames: string[] = outgoing.map((r) => `${r.id}@${r.version}`);
+      // The embedder may yield while clear-cache/recovery swaps the live store.
+      // Check before deriving rows or entering the synchronous mutation.
+      this.assertStoreHandleUnchanged(startingStore);
 
-    this.assertStoreHandleUnchanged(startingStore);
-    this.inTransaction(() => {
-      // delete-before-reingest: for each outgoing row, drop docs whose content
-      // changed at the same manifest path, or which the new manifest no longer
-      // carries. Content-identical docs keep their chunks (same ids as the
-      // incoming inserts; the delete-then-insert below dedupes). #278: the
-      // deletion releases only the OUTGOING pack's claim — a doc another pack
-      // or the user still claims keeps its content and is NOT "replaced".
-      for (const { row, docs } of outgoingDocs) {
-        for (const [relPath, info] of Object.entries(docs)) {
-          const incoming = manifest.docs.find((entry) => entry.path === relPath);
-          if (incoming === undefined || incoming.sha256 !== info.doc_sha256) {
-            if (this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`) === 'deleted') {
-              replacedDocIds.push(info.doc_id);
+      // Outgoing docs maps (derived from each row's retained managed manifest —
+      // sha values are the install-validated ones).
+      const outgoingDocs = outgoing.map((row) => ({ row, docs: this.docsMapForRow(row) }));
+
+      const replacedDocIds: string[] = [];
+      const retainedOutgoingDocIds = new Set<string>();
+      const supersededNames: string[] = outgoing.map((r) => `${r.id}@${r.version}`);
+
+      this.assertStoreHandleUnchanged(startingStore);
+      this.inTransaction(() => {
+        // Check provenance before replacing outgoing documents. If this pack is
+        // the store's only owner, deleting its old chunks first would make an
+        // incompatible model look like an empty-store adoption.
+        this.assertIncomingModelMatchesPopulatedStoreLocked(
+          imported?.modelId ?? this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId),
+        );
+
+        // delete-before-reingest: for each outgoing row, drop docs whose content
+        // changed at the same manifest path, or which the new manifest no longer
+        // carries. Content-identical docs keep their chunks (same ids as the
+        // incoming inserts; the delete-then-insert below dedupes). #278: the
+        // deletion releases only the OUTGOING pack's claim — a doc another pack
+        // or the user still claims keeps its content and is NOT "replaced".
+        for (const { row, docs } of outgoingDocs) {
+          for (const [relPath, info] of Object.entries(docs)) {
+            const incoming = manifest.docs.find((entry) => entry.path === relPath);
+            if (incoming === undefined || incoming.sha256 !== info.doc_sha256) {
+              const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+              if (outcome === 'deleted') {
+                replacedDocIds.push(info.doc_id);
+              } else if (outcome === 'kept-for-claimant') {
+                retainedOutgoingDocIds.add(info.doc_id);
+              }
             }
           }
         }
+
+        // Deactivate outgoing rows (files retained on disk).
+        for (const row of outgoing) {
+          this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
+        }
+        // Retained docs may still be claimed by another pack or the user.
+        // Transfer only links owned by the outgoing packs before pack-wide
+        // cleanup; links already owned by a surviving pack stay untouched.
+        const survivingSlideIds = this.survivingTrainingSlideIdsLocked(
+          manifest.source_class === 'training' ? manifest.docs.map((doc) => doc.path) : [],
+        );
+        for (const docId of retainedOutgoingDocIds) {
+          this.reconcileDocPackOwnerLocked(docId, outgoing.map((row) => row.id), survivingSlideIds);
+        }
+        for (const row of outgoing) {
+          removeLinksForPack(this.db, row.id);
+        }
+
+        const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
+
+        // Drop any residue row for this exact id@version (failed attempt), then
+        // record the new row active. install_path stays the managed dir for
+        // prebuilt rows too (NOT packtool's wholesale NULL): deactivate and
+        // activate are managed-dir-based and must keep working.
+        this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(packId, version);
+        this.stmt(
+          'INSERT INTO packs (id, version, name, published_at, source_class, active, install_path, supersedes) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        ).run(
+          packId,
+          version,
+          manifest.name,
+          manifest.published_at ?? null,
+          manifest.source_class,
+          managed,
+          JSON.stringify(manifest.supersedes ?? []),
+        );
+
+        // D4 contract: link maintenance inside the same transaction — prune the
+        // orphans the deletions left, recompute for the incoming docs. A
+        // prebuilt index ships AUTHORITATIVE links; recomputing would clobber
+        // them, so recompute runs only for the rebuild path (issue #73).
+        // recompute keys on the resolved store doc ids (#278 PC2-5).
+        pruneOrphanLinks(this.db);
+        if (imported === null && storeDocIds.size > 0) {
+          recomputeLinksForDocs(this.db, [...storeDocIds.values()]);
+        }
+        this.auditSink?.emit({
+          eventId: randomUUID(),
+          event: 'pack_install',
+          subject: packId,
+          occurredAt: Date.now(),
+        });
+      });
+
+      installCommitted = true;
+
+      if (existingVersion?.install_path != null) {
+        try {
+          const oldPath = path.resolve(existingVersion.install_path);
+          const newPath = path.resolve(managed);
+          const samePath = (left: string, right: string): boolean => path.relative(left, right) === '';
+          const stillReferenced = this.readPackRows().some((row) =>
+            row.install_path !== null && samePath(path.resolve(row.install_path), oldPath),
+          );
+          const packsRoot = path.resolve(this.packsRoot);
+          const relativeToRoot = path.relative(packsRoot, oldPath);
+          const relativeToPack = path.relative(path.join(packsRoot, packId), oldPath);
+          const oldName = path.basename(oldPath);
+          const generationPrefix = `${version}.generation-`;
+          const generationSuffix = oldName.startsWith(generationPrefix)
+            ? oldName.slice(generationPrefix.length)
+            : '';
+          const isGenerationName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            generationSuffix,
+          );
+          const rootStat = fs.lstatSync(packsRoot, { throwIfNoEntry: false });
+          const packDir = path.join(packsRoot, packId);
+          const packDirStat = fs.lstatSync(packDir, { throwIfNoEntry: false });
+          const contained =
+            relativeToRoot !== '' &&
+            relativeToRoot !== '..' &&
+            !relativeToRoot.startsWith(`..${path.sep}`) &&
+            !path.isAbsolute(relativeToRoot);
+          const knownManagedPath =
+            relativeToPack !== '' &&
+            relativeToPack !== '.' &&
+            path.dirname(relativeToPack) === '.' &&
+            (oldName === version || isGenerationName);
+
+          if (
+            !samePath(oldPath, newPath) &&
+            !stillReferenced &&
+            contained &&
+            knownManagedPath &&
+            isSafeManagedPath(oldPath) &&
+            rootStat?.isDirectory() &&
+            !rootStat.isSymbolicLink() &&
+            packDirStat?.isDirectory() &&
+            !packDirStat.isSymbolicLink()
+          ) {
+            fs.rmSync(oldPath, { recursive: true, force: true });
+          }
+        } catch (error) {
+          console.warn(
+            `[pack-manager] install ${packId}@${version}: failed to clean the retired managed generation: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
 
-      const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
-
-      // Deactivate outgoing rows (files retained on disk).
-      for (const row of outgoing) {
-        this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
-        removeLinksForPack(this.db, row.id);
+      for (const warning of warnings) {
+        console.warn(`[pack-manager] install ${packId}@${version}: ${warning}`);
       }
-
-      // Drop any residue row for this exact id@version (failed attempt), then
-      // record the new row active. install_path stays the managed dir for
-      // prebuilt rows too (NOT packtool's wholesale NULL): deactivate and
-      // activate are managed-dir-based and must keep working.
-      this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(packId, version);
-      this.stmt(
-        'INSERT INTO packs (id, version, name, published_at, source_class, active, install_path, supersedes) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-      ).run(
+      return {
         packId,
         version,
-        manifest.name,
-        manifest.published_at ?? null,
-        manifest.source_class,
-        managed,
-        JSON.stringify(manifest.supersedes ?? []),
-      );
-
-      // D4 contract: link maintenance inside the same transaction — prune the
-      // orphans the deletions left, recompute for the incoming docs. A
-      // prebuilt index ships AUTHORITATIVE links; recomputing would clobber
-      // them, so recompute runs only for the rebuild path (issue #73).
-      // recompute keys on the resolved store doc ids (#278 PC2-5).
-      pruneOrphanLinks(this.db);
-      if (imported === null && storeDocIds.size > 0) {
-        recomputeLinksForDocs(this.db, [...storeDocIds.values()]);
+        sourcePath: source,
+        installPath: managed,
+        docsInstalled: manifest.docs.length,
+        chunksAdded: chunks.length,
+        replacedDocIds,
+        superseded: supersededNames,
+        warnings,
+      };
+    } catch (error) {
+      if (stagingCreated && !installCommitted) {
+        try {
+          if (isSafeManagedPath(managed)) {
+            fs.rmSync(managed, { recursive: true, force: true });
+          }
+        } catch (cleanupError) {
+          console.warn(
+            `[pack-manager] install ${packId}@${version}: failed to remove rejected staging directory: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+          );
+        }
       }
-      this.auditSink?.emit({
-        eventId: randomUUID(),
-        event: 'pack_install',
-        subject: packId,
-        occurredAt: Date.now(),
-      });
-    });
-
-    for (const warning of warnings) {
-      console.warn(`[pack-manager] install ${packId}@${version}: ${warning}`);
+      throw error;
     }
-    return {
-      packId,
-      version,
-      sourcePath: source,
-      installPath: managed,
-      docsInstalled: manifest.docs.length,
-      chunksAdded: chunks.length,
-      replacedDocIds,
-      superseded: supersededNames,
-      warnings,
-    };
   }
 
   supersede(packId: string, fromVersion: string, toVersion: string): Promise<void> {
@@ -702,6 +937,12 @@ export class PackManager {
     // decision to a replacement connection.
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
+      if (activation !== null) {
+        this.assertIncomingModelMatchesPopulatedStoreLocked(
+          activation.imported?.modelId ??
+            this.resolveEffectiveModelId(activation.manifest.embedding.model_id, this.embedder.modelId),
+        );
+      }
       // Deactivate the from-version first, then activate the to-version. C2's
       // registry model applies the same two transitions in the opposite order
       // against in-memory rows saved once; on SQLite the deactivate-first
@@ -712,6 +953,7 @@ export class PackManager {
       if (activation !== null) this.applyActivationLocked(activation);
       this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(packId, fromVersion);
       this.stmt('UPDATE packs SET active = 1 WHERE id = ? AND version = ?').run(packId, toVersion);
+      this.reconcilePackOwnerLinksLocked([fromRow, toRow]);
     });
   }
 
@@ -737,12 +979,17 @@ export class PackManager {
     // transaction against a replacement store.
     this.assertStoreHandleUnchanged(startingStore);
     this.inTransaction(() => {
+      this.assertIncomingModelMatchesPopulatedStoreLocked(
+        activation.imported?.modelId ??
+          this.resolveEffectiveModelId(activation.manifest.embedding.model_id, this.embedder.modelId),
+      );
       for (const row of actives) this.deactivateLocked(row);
       this.applyActivationLocked(activation);
       for (const row of actives) {
         this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
       }
       this.stmt('UPDATE packs SET active = 1 WHERE id = ? AND version = ?').run(packId, toVersion);
+      this.reconcilePackOwnerLinksLocked([...actives, toRow]);
     });
   }
 
@@ -767,19 +1014,49 @@ export class PackManager {
     // kept the map in the row; this store derives it, so the read must precede
     // the delete). The transaction is idempotent on retry either way.
     const docMaps = rows.map((row) => ({ row, docs: this.docsMapForRow(row) }));
+    const remainingActiveRows = this.readPackRows().filter(
+      (row) => row.id === packId && row.active === 1 && !rows.some(
+        (removed) => removed.id === row.id && removed.version === row.version,
+      ),
+    );
+    const activeVersionRemains = remainingActiveRows.length > 0;
+    const remainingActiveDocIds = new Set(
+      remainingActiveRows.flatMap((row) => Object.values(this.docsMapForRow(row)).map((info) => info.doc_id)),
+    );
     // Rows FIRST, files after (#278 Fix A2): a failed directory delete must
     // never leave the store holding rows whose managed manifests are gone
     // (that is exactly the unreadable-manifest state the pending guard
     // exists to refuse). The claimant-scoped deletes below release this
     // pack's claims; docs another claimant holds keep their content.
     this.inTransaction(() => {
+      // Make rows being removed invisible to owner reconciliation before it
+      // selects a surviving active claimant for shared documents.
+      for (const { row } of docMaps) {
+        this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
+      }
       for (const { row, docs } of docMaps) {
         for (const info of Object.values(docs)) {
-          this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+          if (!remainingActiveDocIds.has(info.doc_id)) {
+            this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+          }
         }
       }
+      // doc_claims can retain shared content after this pack is removed.
+      // Transfer departing-pack links to the surviving document owner before
+      // pack-wide cleanup, leaving other packs' links untouched.
+      const affectedDocIds = new Set(
+        docMaps.flatMap(({ docs }) => Object.values(docs).map((info) => info.doc_id)),
+      );
+      const survivingSlideIds = this.survivingTrainingSlideIdsLocked();
+      for (const docId of affectedDocIds) {
+        this.reconcileDocPackOwnerLocked(
+          docId,
+          docMaps.map(({ row }) => row.id),
+          survivingSlideIds,
+        );
+      }
       for (const { row } of docMaps) {
-        removeLinksForPack(this.db, row.id);
+        if (!activeVersionRemains) removeLinksForPack(this.db, row.id);
         this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(row.id, row.version);
       }
       pruneOrphanLinks(this.db);
@@ -791,9 +1068,8 @@ export class PackManager {
       });
     });
     // Best-effort managed-dir removal AFTER the rows are gone: collect every
-    // failure and throw ONE error listing them, disclosing the retry
-    // semantics (the registry rows are already deleted, so a retry reports
-    // nothing installed; the next install of the same pack clears residue).
+    // failure and throw ONE error listing them. The registry rows are already
+    // deleted, so cleanup must be performed manually at the reported path.
     const failedDirs: string[] = [];
     for (const { row } of docMaps) {
       if (row.install_path !== null) {
@@ -809,7 +1085,7 @@ export class PackManager {
     if (failedDirs.length > 0) {
       throw new PackManagerError(
         `removed ${rows.length} pack row(s) but failed to delete managed dir(s): ${failedDirs.join('; ')}; ` +
-          'a retry reports nothing installed and the next install of the same pack heals the residue',
+          'the registry rows are already removed; after closing any process holding these paths, remove the listed managed directories manually',
       );
     }
     return rows.length;
@@ -969,7 +1245,7 @@ export class PackManager {
     // enabled, a pack without a valid trusted ed25519 signature over the
     // canonical manifest bytes is refused; unsigned installs stay fine when
     // the policy is off (the default).
-    if (!options.activation && this.packsSecurity.requireSignature) {
+    if (this.packsSecurity.requireSignature) {
       const verification = verifyPackSignature(raw, manifest.signature, this.packsSecurity.trustedKeys);
       if (!verification.ok) {
         throw new PackManagerError(
@@ -1129,6 +1405,64 @@ export class PackManager {
     );
   }
 
+  private resolveEffectiveModelId(manifestModelId: string, vectorModelId: string): string {
+    if (!modelSpaceMatches(vectorModelId, manifestModelId)) {
+      throw new PackManagerError(
+        `embedding model '${vectorModelId}' does not match manifest model '${manifestModelId}'`,
+      );
+    }
+    // Classic installs always rebuild vectors with this embedder. A qualified
+    // manifest ID can alias its bare physical model, but it cannot establish
+    // namespace provenance for vectors the embedder actually produced.
+    return vectorModelId;
+  }
+
+  /** Check the live vector space before a lifecycle transition can delete the
+   * outgoing version or write replacement vectors. An empty store may adopt
+   * the incoming model; a populated unstamped or different-model store may not. */
+  private assertIncomingModelMatchesPopulatedStoreLocked(incomingModel: string): void {
+    const storedModel = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+      | { value: string }
+      | undefined;
+    const storedChunkCount = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
+    if (storedChunkCount.n === 0) {
+      // This gate runs at the start of the lifecycle transaction. A stale
+      // qualified stamp can remain after the last pack is removed, so an
+      // empty store must adopt the incoming model before any new vectors are
+      // written (and before stampIncomingModelLocked preserves a bare alias).
+      this.stmt("INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model_id', ?)").run(incomingModel);
+      return;
+    }
+    if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
+      throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
+    }
+    // Once vectors are populated, a bare stamp cannot establish which qualified
+    // namespace produced them. Require the complete persisted identity to match;
+    // basename aliases remain valid only between an incoming manifest and its
+    // own prebuilt index, before comparing that pack to the live store.
+    if (
+      storedChunkCount.n > 0 &&
+      (storedModel?.value ?? '').trim().toLowerCase() !== incomingModel.trim().toLowerCase()
+    ) {
+      throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
+    }
+  }
+
+  /** Preserve the store's existing spelling for a bare/qualified alias. A
+   * bare stamp cannot prove a namespace, and a qualified stamp must not be
+   * erased by an incoming bare alias. */
+  private stampIncomingModelLocked(incomingModel: string): void {
+    const stored = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+      | { value: string }
+      | undefined;
+    if (
+      stored?.value.trim() &&
+      stored.value.includes('/') !== incomingModel.includes('/') &&
+      modelSpaceMatches(stored.value, incomingModel)
+    ) return;
+    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(incomingModel);
+  }
+
   /** Release `claimant`'s claim on a doc and delete its live content only
    * when NO other claimant remains (#278): chunks + embeddings + fts + links
    * + the docs row (chunk cascade mirrors ingest/pipeline.ts; the docs row is
@@ -1165,6 +1499,106 @@ export class PackManager {
     // design; this delete is the ordering guarantee).
     this.stmt('DELETE FROM doc_claims WHERE doc_id = ?').run(docId);
     return 'deleted';
+  }
+
+  /** Collect live target IDs once per lifecycle transaction, using the same
+   * slide-path parser as link generation and Learn result assembly. */
+  private survivingTrainingSlideIdsLocked(additionalSlidePaths: readonly string[] = []): Set<string> {
+    const slideIds = new Set<string>();
+    const rows = this.stmt("SELECT path FROM docs WHERE source_class = 'training'").all() as Array<{
+      path: string;
+    }>;
+    for (const { path: docPath } of rows) {
+      const slideId = slideIdFromDocPath(docPath);
+      if (slideId !== null) slideIds.add(slideId);
+    }
+    for (const docPath of additionalSlidePaths) {
+      const slideId = slideIdFromDocPath(docPath);
+      if (slideId !== null) slideIds.add(slideId);
+    }
+    return slideIds;
+  }
+
+  /** Keep scalar document ownership aligned with surviving active claims.
+   * Inactive pack versions have no doc_claims row: deactivation releases the
+   * old version's claim and activation adds the selected version's claims in
+   * the same transaction. Only links attributed to departing packs are
+   * transferred; links of a different surviving publisher remain theirs.
+   * Link targets must also still resolve to a training slide after removal. */
+  private reconcileDocPackOwnerLocked(
+    docId: string,
+    departingPackIds: readonly string[],
+    survivingSlideIds: ReadonlySet<string>,
+  ): void {
+    const doc = this.stmt('SELECT pack_id FROM docs WHERE id = ?').get(docId) as
+      | { pack_id: string | null }
+      | undefined;
+    if (doc === undefined) return;
+
+    const activePackOwners = this.stmt(
+      "SELECT p.id FROM packs p JOIN doc_claims c ON c.claimant = 'pack:' || p.id WHERE c.doc_id = ? AND p.active = 1 ORDER BY p.id",
+    ).all(docId) as Array<{ id: string }>;
+    const owner = activePackOwners.some((candidate) => candidate.id === doc.pack_id)
+      ? doc.pack_id
+      : (activePackOwners[0]?.id ?? null);
+
+    this.stmt('UPDATE docs SET pack_id = ? WHERE id = ?').run(owner, docId);
+    const departingIds = [...new Set(departingPackIds)].filter(
+      (departingId) => !activePackOwners.some((candidate) => candidate.id === departingId),
+    );
+    if (departingIds.length === 0) return;
+
+    // Snapshot each outgoing link before changing ownership. The preceding
+    // active claimant check determines whether this pack still owns the doc;
+    // an active version of the same pack may no longer claim this particular
+    // doc after rollback.
+    const eligibleLinksByPack = new Map<string, Array<{ chunk_id: string; slide_id: string }>>();
+    for (const departingId of departingIds) {
+      const candidates = this.stmt(
+        `SELECT DISTINCT outgoing.chunk_id AS chunk_id, outgoing.slide_id AS slide_id
+         FROM links AS outgoing
+         JOIN chunks AS c ON c.id = outgoing.chunk_id
+         WHERE outgoing.pack_id = ? AND c.doc_id = ?`,
+      ).all(departingId, docId) as Array<{ chunk_id: string; slide_id: string }>;
+      const eligible: Array<{ chunk_id: string; slide_id: string }> = [];
+      for (const link of candidates) {
+        if (survivingSlideIds.has(link.slide_id)) eligible.push(link);
+      }
+      eligibleLinksByPack.set(departingId, eligible);
+    }
+
+    // Update only links whose target survived. Batch row predicates below the
+    // SQLite bind-variable limit so large retained documents stay bounded.
+    const linkBatchSize = 400;
+    for (const departingId of departingIds) {
+      const eligible = eligibleLinksByPack.get(departingId) ?? [];
+      for (let offset = 0; offset < eligible.length; offset += linkBatchSize) {
+        const batch = eligible.slice(offset, offset + linkBatchSize);
+        const pairPredicates = batch.map(() => '(chunk_id = ? AND slide_id = ?)').join(' OR ');
+        this.stmt(
+          `UPDATE links SET pack_id = ? WHERE pack_id = ? AND (${pairPredicates})`,
+        ).run(
+          owner,
+          departingId,
+          ...batch.flatMap(({ chunk_id, slide_id }) => [chunk_id, slide_id]),
+        );
+      }
+    }
+  }
+
+  /** Reconcile retained documents after a version transition has settled its active rows. */
+  private reconcilePackOwnerLinksLocked(rows: readonly PacksRow[]): void {
+    if (rows.length === 0) return;
+    const affectedDocIds = new Set(
+      rows.flatMap((row) => Object.values(this.docsMapForRow(row)).map((info) => info.doc_id)),
+    );
+    if (affectedDocIds.size === 0) return;
+
+    const survivingSlideIds = this.survivingTrainingSlideIdsLocked();
+    const packIds = [...new Set(rows.map((row) => row.id))];
+    for (const docId of affectedDocIds) {
+      this.reconcileDocPackOwnerLocked(docId, packIds, survivingSlideIds);
+    }
   }
 
   /**
@@ -1227,7 +1661,7 @@ export class PackManager {
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
     }
-    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(this.embedder.modelId);
+    this.stampIncomingModelLocked(this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId));
     return storeDocIdBySha;
   }
 
@@ -1269,16 +1703,15 @@ export class PackManager {
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
     }
-    // Shipped links are authoritative (the shipped chunks just landed with
-    // the same ids, so every reference resolves).
+    // Only links validated as belonging to this imported pack are authoritative.
     for (const link of imported.links) {
       this.stmt(
         'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(link.chunk_id, link.slide_id, link.pack_id, link.score, link.rank, link.computed_at);
+      ).run(link.chunk_id, link.slide_id, manifest.id, link.score, link.rank, link.computed_at);
     }
     // Stamp the model the SHIPPED index was built with (never this.embedder's):
     // meta must describe where the stored vectors came from.
-    this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(imported.modelId);
+    this.stampIncomingModelLocked(imported.modelId);
     return storeDocIdBySha;
   }
 
@@ -1311,18 +1744,49 @@ export class PackManager {
    * pull outside files into the managed pack copy as regular files — invisible
    * to the realpath containment check downstream. Same stance as packtool's
    * copyTreeRejectingLinks (build/compose.ts). */
-  private copyPackTreeRejectingLinks(src: string, dest: string): void {
-    const stat = fs.lstatSync(src);
+  private copyPackTreeRejectingLinks(
+    src: string,
+    dest: string,
+    destinationIdentity?: { dev: bigint; ino: bigint },
+    onStagingRootCreated?: () => void,
+  ): void {
+    const stat = fs.lstatSync(src, { bigint: true });
     if (stat.isSymbolicLink()) {
       throw new PackManagerError(`refusing symlink/junction in pack source: ${src}`);
     }
+    if (
+      destinationIdentity !== undefined &&
+      stat.dev === destinationIdentity.dev &&
+      stat.ino === destinationIdentity.ino
+    ) {
+      throw new PackManagerError('refusing to copy a pack tree into its own staging destination');
+    }
     if (stat.isDirectory()) {
-      fs.mkdirSync(dest, { recursive: true });
+      if (destinationIdentity === undefined) {
+        // The staging root must be new. Exclusive mkdir prevents a physical
+        // alias to an existing source directory from being deleted on failure.
+        fs.mkdirSync(dest);
+        onStagingRootCreated?.();
+        const destinationStat = fs.lstatSync(dest, { bigint: true });
+        if (destinationStat.isSymbolicLink() || !destinationStat.isDirectory()) {
+          throw new PackManagerError('refusing a linked staging destination');
+        }
+        destinationIdentity = { dev: destinationStat.dev, ino: destinationStat.ino };
+        if (stat.dev === destinationIdentity.dev && stat.ino === destinationIdentity.ino) {
+          throw new PackManagerError('refusing to copy a pack tree into its own staging destination');
+        }
+      } else {
+        fs.mkdirSync(dest);
+      }
       for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-        this.copyPackTreeRejectingLinks(path.join(src, entry.name), path.join(dest, entry.name));
+        this.copyPackTreeRejectingLinks(
+          path.join(src, entry.name),
+          path.join(dest, entry.name),
+          destinationIdentity,
+        );
       }
     } else if (stat.isFile()) {
-      fs.copyFileSync(src, dest);
+      fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
     } else {
       throw new PackManagerError(`refusing non-regular pack source entry: ${src}`);
     }
@@ -1334,6 +1798,12 @@ export class PackManager {
    * under a different model must never silently mix embedding spaces (an
    * empty store adopts the pack's model). */
   private readPrebuiltIndex(indexPath: string, manifest: PackManifest): ImportedPrebuilt {
+    if (this.packsSecurity.requireSignature && manifest.index?.sha256 === undefined) {
+      throw new PackManagerError('signed prebuilt index requires index.sha256 in the signed manifest');
+    }
+    if (manifest.index?.sha256 !== undefined && sha256FileSync(indexPath) !== manifest.index.sha256) {
+      throw new PackManagerError('prebuilt index sha256 mismatch: index bytes differ from the manifest');
+    }
     const { IndexDatabase, indexSqliteVec } = loadNativeIndexAddons();
     const db = new IndexDatabase(indexPath, { readonly: true });
     try {
@@ -1352,13 +1822,23 @@ export class PackManager {
           `prebuilt index embedding_dims ${String(dimsRaw)} does not match store dims ${this.store.dims}; refusing install`,
         );
       }
-      const modelId = meta('embedding_model_id') ?? '';
+      const indexModelId = meta('embedding_model_id') ?? '';
+      if (indexModelId.trim().length === 0 || !modelSpaceMatches(indexModelId, manifest.embedding.model_id)) {
+        throw new PackManagerError(`prebuilt index embedding model '${indexModelId}' does not match manifest model '${manifest.embedding.model_id}'`);
+      }
+      // A basename in either source may alias a qualified id in the other.
+      // Retain the qualified spelling in ImportedPrebuilt so store gates and
+      // provenance stamps do not discard the namespace that identifies vectors.
+      const modelId = indexModelId.includes('/') ? indexModelId : manifest.embedding.model_id;
       const storeModelRow = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
         | { value: string }
         | undefined;
       const storeModel = storeModelRow?.value ?? '';
       const storeChunkRow = this.stmt('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
-      if (storeChunkRow.n > 0 && modelId.length > 0 && storeModel.length > 0 && storeModel !== modelId) {
+      if (storeChunkRow.n > 0 && !storeModel.trim()) {
+        throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
+      }
+      if (storeChunkRow.n > 0 && !modelSpaceMatches(storeModel, modelId)) {
         throw new PackManagerError(
           `prebuilt index was built with embedding model '${modelId}' but the store already holds chunks for '${storeModel}'; refusing to mix embedding spaces`,
         );
@@ -1423,10 +1903,16 @@ export class PackManager {
       const links = db
         .prepare('SELECT chunk_id, slide_id, pack_id, score, rank, computed_at FROM links')
         .all() as PrebuiltLinkRow[];
+      const importedChunkIds = new Set(chunkRows.map((row) => row.id));
       // PRR-120-F2: imported link rows must satisfy the same per-row bounds
       // verify.ts enforces — a tampered/malformed index must be refused, not
       // imported into the live store where learn.ts consumes score directly.
       for (const link of links) {
+        if (!importedChunkIds.has(link.chunk_id) || link.pack_id !== manifest.id) {
+          throw new PackManagerError(
+            `prebuilt index link row (${link.chunk_id} -> ${link.slide_id}) is not owned by pack ${manifest.id}`,
+          );
+        }
         const score = Number(link.score);
         if (!Number.isFinite(score) || score < -1 || score > 1) {
           throw new PackManagerError(
@@ -1519,6 +2005,7 @@ export class PackManager {
       const imported = this.readPrebuiltIndex(declaredIndex, manifest);
       return { row, manifest, chunks: imported.chunks, vectors: imported.vectors, imported };
     }
+    this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
     const chunks = this.buildChunks(row.install_path, manifest);
     const vectors = await this.embedChecked(chunks);
     return { row, manifest, chunks, vectors, imported: null };

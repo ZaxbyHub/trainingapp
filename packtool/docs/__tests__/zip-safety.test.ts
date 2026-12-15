@@ -243,7 +243,7 @@ describe('packtool verify archive safety: prepended decoy central directory (4.6
 });
 
 describe('packtool verifyPackSignature key-type gate (PRR-022 follow-up)', () => {
-  it('refuses a non-ed25519 trusted key instead of verifying via a null-digest RSA round-trip', async () => {
+  it('refuses RSA signatures and a non-ed25519 trusted key', async () => {
     const { generateKeyPairSync } = await import('node:crypto');
     const { verifyPackSignature } = await import('../../build/pack-json.js');
     const { privateKey: rsaPrivate, publicKey: rsaSpki } = generateKeyPairSync('rsa', {
@@ -255,12 +255,20 @@ describe('packtool verifyPackSignature key-type gate (PRR-022 follow-up)', () =>
       manifestBytes,
       rsaPrivate,
     );
+    const trusted = [{ key_id: 'rsakey', public_key: rsaSpki.export({ format: 'der', type: 'spki' }).toString('base64') }];
     const result = verifyPackSignature(
       manifestBytes,
       { algorithm: 'ed25519', key_id: 'rsakey', value: signature.toString('base64') },
-      [{ key_id: 'rsakey', public_key: rsaSpki.export({ format: 'der', type: 'spki' }).toString('base64') }],
+      trusted,
     );
     expect(result.ok).toBe(false);
-    expect(result.detail).toMatch(/not an ed25519 public key/);
+    expect(result.detail).toMatch(/not valid base64/);
+    const keyTypeResult = verifyPackSignature(
+      manifestBytes,
+      { algorithm: 'ed25519', key_id: 'rsakey', value: Buffer.alloc(64).toString('base64') },
+      trusted,
+    );
+    expect(keyTypeResult.ok).toBe(false);
+    expect(keyTypeResult.detail).toMatch(/not an ed25519 public key/);
   });
 });

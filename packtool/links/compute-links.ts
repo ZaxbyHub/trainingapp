@@ -105,14 +105,18 @@ export function computeDocSlideLinks(
 
   const rows: LinkRow[] = [];
   for (const chunk of chunks) {
-    const scored: Array<{ slideId: string; score: number }> = [];
+    const bestScoreBySlide = new Map<string, number>();
     for (const slide of slides) {
       const score = cosineSimilarity(chunk.vector, slide.vector);
       // Strict floor-then-filter convention (rag-orchestrator MIN_* pattern):
       // a pair at exactly the threshold does not link.
       if (score === null || !(score > threshold)) continue;
-      scored.push({ slideId: slide.slideId, score });
+      const previous = bestScoreBySlide.get(slide.slideId);
+      if (previous === undefined || score > previous) {
+        bestScoreBySlide.set(slide.slideId, score);
+      }
     }
+    const scored = [...bestScoreBySlide].map(([slideId, score]) => ({ slideId, score }));
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return a.slideId < b.slideId ? -1 : a.slideId > b.slideId ? 1 : 0;

@@ -441,7 +441,7 @@ describe('verify hardening dispositions (issue #75)', () => {
   });
 
   it('requireSignature accepts a pack signed over the canonical manifest bytes', { timeout: 30_000 }, async () => {
-    const { generateKeyPairSync, sign } = await import('node:crypto');
+    const { generateKeyPairSync, sign, createHash } = await import('node:crypto');
     const { canonicalManifestBytes } = await import('../../build/pack-json');
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const trustedKeys = [
@@ -460,6 +460,9 @@ describe('verify hardening dispositions (issue #75)', () => {
     // Sign the canonical form of the CURRENT manifest, then attach the block.
     const manifestPath = path.join(unpacked, 'pack.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    const indexBytes = readFileSync(path.join(unpacked, 'index.sqlite'));
+    const indexBlock = manifest['index'] as { sha256?: string };
+    expect(indexBlock.sha256).toBe(createHash('sha256').update(indexBytes).digest('hex'));
     const signature = sign(null, canonicalManifestBytes(readFileSync(manifestPath)), privateKey);
     manifest['signature'] = {
       algorithm: 'ed25519',
@@ -478,5 +481,12 @@ describe('verify hardening dispositions (issue #75)', () => {
     });
     expect(untrusted.ok).toBe(false);
     expect(untrusted.problems.some((p) => p.includes('not in the trusted keyset'))).toBe(true);
+
+    // The signed manifest binds the index bytes too: altering vectors while
+    // preserving the signed pack.json must fail before SQLite import.
+    writeFileSync(path.join(unpacked, 'index.sqlite'), Buffer.concat([indexBytes, Buffer.from('tampered')]));
+    const tampered = await verifyPack(unpacked, { requireSignature: true, trustedKeys });
+    expect(tampered.ok).toBe(false);
+    expect(tampered.problems.some((p) => p.includes('prebuilt index was modified'))).toBe(true);
   });
 });

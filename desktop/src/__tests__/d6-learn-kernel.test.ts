@@ -141,6 +141,23 @@ describe('d6 learn assembler (issue #82)', () => {
     }
   });
 
+  it('omits linked slides whose training document is stale or absent', () => {
+    const dir = makeTempDir('d6-learn-');
+    const store = openStore({ dbPath: path.join(dir, 'store.db'), dims: 8, repoRoot: REPO_ROOT });
+    try {
+      seedTrainingSlide(store, 'liveSlide');
+      seedGeneralDoc(store, 'doc-policy', 'ch-policy');
+      seedLink(store, 'ch-policy', 'liveSlide', 0.8, 1);
+      seedLink(store, 'ch-policy', 'staleSlide', 0.7, 2);
+
+      const learn = assembleLearnResults({ db: store.db, cited: [{ chunkId: 'ch-policy', score: 0.5 }] });
+      expect(learn).not.toBeNull();
+      expect(learn!.map((row) => row.slide_id)).toEqual(['liveSlide']);
+    } finally {
+      store.close();
+    }
+  });
+
   it('caps results at MAX_LEARN_RESULTS', () => {
     const dir = makeTempDir('d6-learn-');
     const store = openStore({ dbPath: path.join(dir, 'store.db'), dims: 8, repoRoot: REPO_ROOT });

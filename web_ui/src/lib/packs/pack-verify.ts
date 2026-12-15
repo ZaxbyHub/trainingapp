@@ -5,7 +5,7 @@
 // AC2.
 //
 // Same canonical payload (manifest minus `signature`, keys recursively
-// sorted, compact separators, raw UTF-8, non-integer numbers refused), same
+// sorted, compact separators, raw UTF-8, unsafe or non-integer numbers refused), same
 // ed25519-only rule (an RSA or other SPKI in the trusted set never verifies),
 // same check order and the same refusal detail text as desktop. The verifier
 // is WebCrypto Ed25519 (no dependency). Shared vectors:
@@ -76,35 +76,52 @@ export interface SignaturePolicy {
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
   }
-  if (typeof value === 'number' && !Number.isInteger(value)) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new PackManagerError(
-      `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
+      `manifest carries the unsafe or non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
+  if (typeof value === 'string') assertValidUnicode(value);
   return value;
 }
 
+function assertValidUnicode(value: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+  }
+}
+
 /**
- * Decode raw manifest bytes the way desktop does for canonicalization
- * (Buffer.toString('utf8')): replacement characters for invalid sequences and
- * a leading BOM KEPT (so a BOM-prefixed manifest is not valid JSON here,
- * matching desktop).
+ * Reject malformed UTF-8 and retain a leading BOM so JSON.parse rejects it.
  */
 function decodeLikeNodeBuffer(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
 /** The detached-signature payload (byte-identical to desktop canonicalManifestBytes). */
 export function canonicalManifestBytes(manifestBytes: Uint8Array): Uint8Array {
   let parsed: unknown;
+  let rawText: string;
   try {
-    parsed = JSON.parse(decodeLikeNodeBuffer(manifestBytes));
+    rawText = decodeLikeNodeBuffer(manifestBytes);
+    parsed = JSON.parse(rawText);
   } catch (error) {
     throw new PackManagerError(
       `signature canonicalization failed: manifest is not valid JSON: ${
@@ -115,48 +132,49 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Uint8Array {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new PackManagerError('signature canonicalization failed: manifest is not a JSON object');
   }
+  assertSafeIntegerTokens(rawText);
   const bare = { ...(parsed as Record<string, unknown>) };
   delete bare['signature'];
   return new TextEncoder().encode(JSON.stringify(sortKeysDeep(bare)));
 }
 
+/** JSON.parse loses number syntax before the signature payload is formed. */
+function assertSafeIntegerTokens(raw: string): void {
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char !== '-' && (char < '0' || char > '9')) continue;
+    let end = i + 1;
+    while (end < raw.length && /[0-9eE+.-]/.test(raw[end]!)) end += 1;
+    const token = raw.slice(i, end);
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(token) || !Number.isSafeInteger(Number(token))) {
+      throw new PackManagerError(
+        `manifest carries the unsafe or non-integer number ${token}; signature canonicalization is fail-closed`,
+      );
+    }
+    i = end - 1;
+  }
+}
+
 // --------------------------------------------------------------------- //
-// base64 with Node Buffer semantics (lenient: both alphabets, characters
-// outside the alphabet skipped, decoding stops at '='), so a signature the
-// desktop accepts decodes to the same bytes here.
+// Strict standard Base64, matching Python's validate=True decoder.
 // --------------------------------------------------------------------- //
 
-const B64_VALUES = (() => {
-  const table = new Int16Array(128).fill(-1);
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < alphabet.length; i += 1) table[alphabet.charCodeAt(i)] = i;
-  table['-'.charCodeAt(0)] = 62;
-  table['_'.charCodeAt(0)] = 63;
-  return table;
-})();
-
-export function decodeBase64Lenient(text: string): Uint8Array {
-  const sextets: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 61 /* '=' */) break;
-    const value = code < 128 ? (B64_VALUES[code] ?? -1) : -1;
-    if (value >= 0) sextets.push(value);
+export function decodeBase64Strict(text: string): Uint8Array {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
+    throw new Error('invalid base64');
   }
-  const out: number[] = [];
-  let i = 0;
-  for (; i + 4 <= sextets.length; i += 4) {
-    const n = (sextets[i]! << 18) | (sextets[i + 1]! << 12) | (sextets[i + 2]! << 6) | sextets[i + 3]!;
-    out.push((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff);
-  }
-  const rest = sextets.length - i;
-  if (rest === 2) {
-    out.push(((sextets[i]! << 2) | (sextets[i + 1]! >> 4)) & 0xff);
-  } else if (rest === 3) {
-    const n = (sextets[i]! << 10) | (sextets[i + 1]! << 4) | (sextets[i + 2]! >> 2);
-    out.push((n >> 8) & 0xff, n & 0xff);
-  }
-  return new Uint8Array(out);
+  const decoded = atob(text);
+  return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
 }
 
 // --------------------------------------------------------------------- //
@@ -229,7 +247,12 @@ export async function verifyEd25519(
   signature: Uint8Array,
   spkiBase64: string,
 ): Promise<{ ok: boolean; keyType: string | null; error?: string }> {
-  const der = decodeBase64Lenient(spkiBase64);
+  let der: Uint8Array;
+  try {
+    der = decodeBase64Strict(spkiBase64);
+  } catch {
+    return { ok: false, keyType: null };
+  }
   const keyType = spkiKeyType(der);
   if (keyType !== 'ed25519') return { ok: false, keyType };
   try {
@@ -284,7 +307,15 @@ export async function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
-  const sig = decodeBase64Lenient(value);
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
+  let sig: Uint8Array;
+  try {
+    sig = decodeBase64Strict(value);
+  } catch {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let canonical: Uint8Array;
   try {
     canonical = canonicalManifestBytes(manifestBytes);

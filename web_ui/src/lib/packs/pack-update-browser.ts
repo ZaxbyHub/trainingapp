@@ -23,7 +23,7 @@
 // builds (VITE_AIRGAP=1) compile the network path out entirely.
 import { IS_AIRGAP } from '../llm/airgap';
 import { isDateTime, sha256Hex } from './pack-manifest';
-import { decodeBase64Lenient, verifyEd25519, type TrustedPackKey } from './pack-verify';
+import { decodeBase64Strict, verifyEd25519, type TrustedPackKey } from './pack-verify';
 
 export type TrustedKey = TrustedPackKey;
 
@@ -274,7 +274,16 @@ export async function verifyFeedEntrySignature(entry: FeedVersionEntry, trustedK
     return { ok: false, detail: `signature key_id '${signature.key_id}' is not in the trusted set` };
   }
   const message = new TextEncoder().encode(entry.sha256.toLowerCase());
-  const result = await verifyEd25519(message, decodeBase64Lenient(signature.value), trusted.public_key);
+  if (signature.value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
+  let signatureBytes: Uint8Array;
+  try {
+    signatureBytes = decodeBase64Strict(signature.value);
+  } catch {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
+  const result = await verifyEd25519(message, signatureBytes, trusted.public_key);
   if (result.keyType === null) return { ok: false, detail: `trusted key '${trusted.key_id}' is not parseable as DER SPKI` };
   if (result.keyType !== 'ed25519') return { ok: false, detail: `trusted key '${trusted.key_id}' is not an ed25519 key` };
   if (!result.ok) {

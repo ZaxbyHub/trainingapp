@@ -338,6 +338,22 @@ def safe_extract_pack_zip(
     return tmp_root
 
 
+def _parse_manifest_integer(token: str) -> int:
+    # Check every lexical token, including values hidden by duplicate keys.
+    value = int(token)
+    if abs(value) > 9007199254740991:
+        raise ValueError(
+            "pack signature verification refuses unsafe integer numbers in pack.json"
+        )
+    return value
+
+
+def _refuse_manifest_non_integer(token: str) -> float:
+    raise ValueError(
+        "pack signature verification refuses non-integer numbers in pack.json"
+    )
+
+
 def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     """Canonical signature payload: pack.json with the signature block removed.
 
@@ -345,8 +361,8 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     C7 driver's accepted candidate): raw UTF-8 output (no \\uXXXX escapes),
     object keys recursively sorted at every depth, arrays preserving order,
     compact (",", ":") separators, and a FAIL-CLOSED refusal on any
-    non-integer number (the pack schema permits integers only, so a float
-    means the manifest is not canonicalizable).
+    non-integer or unsafe integer number (the pack schema permits integers
+    within JavaScript's safe range, so other values are not canonicalizable).
 
     `ensure_ascii=False` is what makes the trailing encode capable of failing on
     a lone surrogate, so the encode is inside the typed-refusal contract too
@@ -354,8 +370,13 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     what turns an unhandled 500 on the install route into the documented 409.
     """
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8"),
+            parse_int=_parse_manifest_integer,
+            parse_float=_refuse_manifest_non_integer,
+            parse_constant=_refuse_manifest_non_integer,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
         raise PackExtractError(f"pack.json is not valid UTF-8 JSON: {error}") from error
     except RecursionError as error:
         # A pathologically nested manifest exhausts CPython's json recursion
@@ -378,9 +399,9 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
         raise PackExtractError(
             f"pack.json is nested deeper than the supported {MAX_MANIFEST_NESTING} levels"
         )
+    _refuse_non_integer_numbers(manifest)
     if "signature" in manifest:
         manifest = {key: value for key, value in manifest.items() if key != "signature"}
-    _refuse_non_integer_numbers(manifest)
     try:
         return json.dumps(
             manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -394,6 +415,10 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
 def _refuse_non_integer_numbers(node: Any) -> None:
     if isinstance(node, bool):
         return
+    if isinstance(node, int) and abs(node) > 9007199254740991:
+        raise PackExtractError(
+            "pack signature verification refuses unsafe integer numbers in pack.json"
+        )
     if isinstance(node, float):
         raise PackExtractError(
             "pack signature verification refuses non-integer numbers in pack.json"
@@ -449,6 +474,10 @@ def verify_pack_signature(
     value = signature.get("value")
     if not isinstance(value, str) or not value:
         raise PackExtractError("pack signature value is missing or not a string")
+    if len(value) > 88:
+        raise PackExtractError(
+            "pack signature value is not valid base64: value exceeds 88 characters"
+        )
     try:
         signature_value = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
@@ -464,7 +493,7 @@ def verify_pack_signature(
     for key in matching:
         try:
             public_key = serialization.load_der_public_key(
-                base64.b64decode(key.public_key)
+                base64.b64decode(key.public_key, validate=True)
             )
             if not isinstance(public_key, Ed25519PublicKey):
                 raise PackExtractError(
@@ -491,18 +520,26 @@ def check_signature_gate(
     verify_pack_signature(manifest_bytes, signature, limits.trusted_keys)
 
 
+_MODEL_ID_TRIM_CHARS = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def canonical_model_id(model_id: str) -> str:
     """Canonical embedding-model identity: the basename after the last '/',
     case-folded. packtool stamps basenames; the Python default
     'BAAI/bge-small-en-v1.5' and manifests declaring 'bge-small-en-v1.5' then
     agree without weakening the gate."""
-    return model_id.rsplit("/", 1)[-1].strip().lower()
+    # Match JavaScript trim(), including U+FEFF and excluding Python-only
+    # whitespace such as U+0085, before comparing with the TypeScript twins.
+    return model_id.rsplit("/", 1)[-1].strip(_MODEL_ID_TRIM_CHARS).lower()
 
 
 def model_id_matches(declared: str, current: str) -> bool:
-    if not declared or not current:
-        return False
-    return canonical_model_id(declared) == canonical_model_id(current)
+    declared_canonical = canonical_model_id(declared)
+    current_canonical = canonical_model_id(current)
+    return bool(declared_canonical) and declared_canonical == current_canonical
 
 
 def check_pack_compat(

@@ -353,6 +353,17 @@ function stagePacks() {
     const version = String(meta.version ?? '1.0.0');
     const dst = path.join(stageDir, 'packs', pack.classDir, `${meta.id}-${version}`);
     fs.cpSync(pack.source, dst, { recursive: true, dereference: false });
+    if (args.fixtureModels && pack.source === path.join(repoRoot, 'contracts', 'fixtures', 'packs', 'bundled-min')) {
+      // Fixture-mode boot uses the hash embedder. The staged pack must describe
+      // the vectors that boot will actually create, without changing the
+      // shared bge fixture or weakening the install-time model gate.
+      if (meta.embedding?.model_id !== 'bge-small-en-v1.5') {
+        fail(`unexpected fixture pack embedding model: ${meta.embedding?.model_id}`);
+        continue;
+      }
+      meta.embedding.model_id = 'hash';
+      fs.writeFileSync(path.join(dst, 'pack.json'), `${JSON.stringify(meta, null, 2)}\n`);
+    }
     console.log(`${SCRIPT}: staged pack ${pack.classDir}/${meta.id}-${version}`);
   }
 }

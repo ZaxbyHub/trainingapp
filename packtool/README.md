@@ -205,7 +205,12 @@ similarity threshold (default 0.5, overridable with `--threshold`; cap
 overridable with `--top`) are written into the doc pack's `index.sqlite`
 `links` table (chunk_id, slide_id, pack_id, score, rank 1..3, computed_at),
 so an installed doc pack ships pre-linked (links table since schema v2,
-unchanged through v3). Refuses (exit 1) when
+unchanged through v3). Updates `pack.json` with the new `index.sha256` so the
+result still passes `packtool verify`. Run `links` before signing a pack;
+signed doc packs refuse link updates because the signature cannot be refreshed
+without the signing key. Directory packs use a sibling `.links.lock` file to
+serialize writers. If a process crashes, confirm no writer remains before
+removing a stale lock. Refuses (exit 1) when
 the doc pack is `source_class: "training"` (links relate DOC chunks to
 slides), when either pack is missing or has an invalid pack.json, or when the
 two embedding spaces are not comparable (model_id, dims, or normalize

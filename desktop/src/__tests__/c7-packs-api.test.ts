@@ -89,11 +89,11 @@ async function makeWorkspace(): Promise<Workspace> {
     packsRoot: path.join(root, 'packs'),
     repoRoot: REPO_ROOT,
     // #75 harness alignment (same class as the c6 alignment): stageFixture
-    // rewrites the fixture manifests to model_id 'hash-test' — declare that
+    // rewrites fixture manifests to the HashEmbedder model id `hash`.
     // model so the #75 embedding gate targets what these packs were built
     // with. Mirrors production wiring where the host passes the configured
     // model.
-    packsSecurity: { embeddingModelId: 'hash-test' },
+    packsSecurity: { embeddingModelId: 'hash' },
   });
   return { root, manager };
 }
@@ -105,7 +105,7 @@ function stageFixture(root: string, name: string): string {
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
   const manifestPath = path.join(dest, 'pack.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  manifest.embedding = { model_id: 'hash-test', dims: 8, normalize: false };
+  manifest.embedding = { model_id: 'hash', dims: 8, normalize: false };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   for (const entry of manifest.docs as Array<{ path: string; sha256: string }>) {
     entry.sha256 = createHash('sha256')

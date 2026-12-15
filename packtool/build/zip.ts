@@ -7,7 +7,8 @@
 // auto-created folders would carry the CURRENT time, the one thing that
 // would make two builds of identical input differ byte-wise) and DEFLATE
 // level 9. Publish is atomic: sibling temp file + rename.
-import { readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { PACK_JSON_NAME, serializePackJson, type PackManifest } from './pack-json.js';
@@ -34,6 +35,12 @@ export async function writeDeterministicZip(
 ): Promise<number> {
   const zip = new JSZip();
   const zipDate = new Date(manifest.published_at);
+  let outputManifest = manifest;
+  if (manifest.index !== undefined) {
+    const hash = createHash('sha256');
+    for await (const bytes of createReadStream(path.join(staging, manifest.index.path))) hash.update(bytes);
+    outputManifest = { ...manifest, index: { ...manifest.index, sha256: hash.digest('hex') } };
+  }
   const entryPaths = listFilesRelative(staging);
   const dirEntries = new Set<string>();
   for (const rel of entryPaths) {
@@ -45,7 +52,7 @@ export async function writeDeterministicZip(
   for (const dir of [...dirEntries].sort((x, y) => x.localeCompare(y))) {
     zip.file(dir, null, { date: zipDate, createFolders: false, dir: true });
   }
-  zip.file(PACK_JSON_NAME, serializePackJson(manifest), { date: zipDate, createFolders: false });
+  zip.file(PACK_JSON_NAME, serializePackJson(outputManifest), { date: zipDate, createFolders: false });
   const entryPathsSorted = entryPaths.sort((a, b) => a.localeCompare(b));
   for (const rel of entryPathsSorted) {
     zip.file(rel, readFileSync(path.join(staging, rel)), { date: zipDate, createFolders: false });

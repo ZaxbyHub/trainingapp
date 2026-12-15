@@ -168,8 +168,8 @@ function resolveWithinRoot(rootAbs: string, requestUrl: string): string | Respon
  * path (caller falls through to the renderer mapping), a `Response` refusal,
  * or the absolute file path to serve: <packsAbs>/<packId>/assets/player/<rest>
  * (the pack layout of `packtool build-storyline`, PLAYER_ASSETS_PREFIX), with
- * a versioned-layout fallback for PackManager-installed packs
- * (<packsAbs>/<packId>/<version>/assets/player/<rest>, #133).
+ * a registry-backed versioned route for installed packs (and the legacy
+ * literal version directory when no main-process store lookup is available).
  * The validation discipline mirrors resolveWithinRoot exactly — decode
  * refusal, backslash/NUL refusal (catches percent-encoded backslashes too,
  * because the check runs AFTER decode), `.`/`..` segment refusal, containment
@@ -179,6 +179,7 @@ function resolveWithinRoot(rootAbs: string, requestUrl: string): string | Respon
 function resolveTrainingRequest(
   packsAbs: string,
   requestUrl: string,
+  lookupInstalledPackPath?: (packId: string, version: string) => string | null,
 ): string | Response | null {
   const segments = appRouteSegments(requestUrl);
   if (segments === null) return notFound();
@@ -198,28 +199,43 @@ function resolveTrainingRequest(
   const relativeFor = (packDir: string, tail: string[]): string =>
     path.join(packDir, 'assets', 'player', ...tail);
 
-  // Two managed layouts exist: flat (<packs>/<id>/…, packtool zip output and
-  // the d5 player contract) and versioned (<packs>/<id>/<version>/…,
-  // PackManager managed copies — what pack installation creates). When the
-  // segment after the id looks like a version and the flat candidate is
-  // absent, fall back to the versioned layout; flat stays authoritative when
-  // both exist (frozen d5 contract) — #133 reviewer R3 Q1.
+  // Preserve the flat player contract first. For an explicit SemVer URL whose
+  // flat candidate is absent, Node mode resolves the requested version through
+  // packs.install_path; Sidecar retains its historical literal layout.
   const VERSION_SEGMENT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
-  const contained = (candidate: string): boolean =>
-    candidate !== packsAbs && candidate.startsWith(packsAbs + path.sep);
+  const contained = (candidate: string): boolean => {
+    const relative = path.relative(packsAbs, candidate);
+    return relative !== ''
+      && relative !== '..'
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative);
+  };
   let resolved = path.resolve(packsAbs, relativeFor(packId, restSegments));
   if (!contained(resolved)) {
     return forbidden();
   }
   const versionDir = restSegments[0];
   if (!fs.existsSync(resolved) && versionDir !== undefined && VERSION_SEGMENT.test(versionDir)) {
-    const versioned = path.resolve(
-      packsAbs,
-      relativeFor(path.join(packId, versionDir), restSegments.slice(1)),
-    );
-    if (contained(versioned) && fs.existsSync(versioned)) {
-      resolved = versioned;
+    let installPath: string | null = null;
+    if (lookupInstalledPackPath !== undefined) {
+      try {
+        installPath = lookupInstalledPackPath(packId, versionDir);
+      } catch {
+        return notFound();
+      }
+      // A store-backed lookup is authoritative: a missing or pathless row does
+      // not revive a stale literal directory or scan generation folders.
+      if (installPath === null || installPath.length === 0) return notFound();
+      if (!path.isAbsolute(installPath)) return forbidden();
+    } else {
+      // Sidecar mode does not expose the main-process registry. Keep the
+      // historical literal layout there until the backend provides a lookup.
+      installPath = path.resolve(packsAbs, packId, versionDir);
     }
+    const versioned = path.resolve(installPath, 'assets', 'player', ...restSegments.slice(1));
+    if (!contained(versioned)) return forbidden();
+    if (!fs.existsSync(versioned)) return notFound();
+    resolved = versioned;
   }
   return resolved;
 }
@@ -326,7 +342,11 @@ async function serveUnderRoot(
  * `packsDir` enables the reserved app://training/<packId>/ route (issue #81);
  * without it, training paths fall through to the renderer mapping and 404.
  */
-export function createAppFileHandler(opts: { root: string; packsDir?: string }) {
+export function createAppFileHandler(opts: {
+  root: string;
+  packsDir?: string;
+  lookupInstalledPackPath?: (packId: string, version: string) => string | null;
+}) {
   const rootAbs = path.resolve(opts.root);
   const packsAbs = opts.packsDir === undefined ? null : path.resolve(opts.packsDir);
   return async function handleAppRequest(request: Request): Promise<Response> {
@@ -334,7 +354,7 @@ export function createAppFileHandler(opts: { root: string; packsDir?: string }) 
     const rangeHeader = typeof request?.headers?.get === 'function' ? request.headers.get('range') : null;
 
     if (packsAbs !== null) {
-      const packResolved = resolveTrainingRequest(packsAbs, url);
+      const packResolved = resolveTrainingRequest(packsAbs, url, opts.lookupInstalledPackPath);
       if (packResolved !== null) {
         if (typeof packResolved !== 'string') return packResolved;
         return serveUnderRoot(packResolved, packsAbs, buildTrainingCspPolicy(), 'cross-origin', true, rangeHeader);
@@ -351,7 +371,11 @@ export function createAppFileHandler(opts: { root: string; packsDir?: string }) 
  * Register the app:// handler with the real Electron runtime.
  * Call after `app` is ready. Must be called exactly once.
  */
-export function registerAppProtocol(opts: { root: string; packsDir?: string }): void {
+export function registerAppProtocol(opts: {
+  root: string;
+  packsDir?: string;
+  lookupInstalledPackPath?: (packId: string, version: string) => string | null;
+}): void {
   protocol.handle('app', createAppFileHandler(opts));
 }
 

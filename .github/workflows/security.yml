@@ -85,6 +85,8 @@ jobs:
           src/__tests__/embed-threads-clamp-contract.test.ts
           src/__tests__/embed-constants-parity.test.ts
           src/__tests__/pack-twin-parity.test.ts
+          src/__tests__/pack-archive-differential.test.ts
+          src/__tests__/pack-signature-base64-parity.test.ts
           src/__tests__/ci-gate-required-contract.test.ts
           src/__tests__/contract-spec-conventions.test.ts
           src/__tests__/backend-env-repo-root-contract.test.ts

@@ -160,6 +160,11 @@ class Inventory:
     sidecar_ids: set = field(default_factory=set)
 
 
+def _asset_key(value: Any) -> Any:
+    """Only JSON scalars can be looked up in the asset library."""
+    return value if isinstance(value, (str, int, float, bool)) else None
+
+
 def _walk_media_objects(node: Any, out: List[MediaObject]) -> None:
     """Fully recursive walk: audio objects may nest under layer audiolib[]
     arrays or objects[] depending on publisher version; recursion is the safe
@@ -168,14 +173,11 @@ def _walk_media_objects(node: Any, out: List[MediaObject]) -> None:
         kind = node.get("kind")
         obj_id = node.get("id")
         if kind == "audio" and isinstance(obj_id, str):
-            out.append(MediaObject("audio", obj_id, node.get("assetId")))
+            out.append(MediaObject("audio", obj_id, _asset_key(node.get("assetId"))))
         elif kind == "video" and isinstance(obj_id, str):
             videodata = node.get("data") or {}
-            asset_id = (
-                videodata.get("videodata", {}).get("assetId")
-                if isinstance(videodata, dict)
-                else None
-            )
+            nested_video = videodata.get("videodata") if isinstance(videodata, dict) else None
+            asset_id = _asset_key(nested_video.get("assetId")) if isinstance(nested_video, dict) else None
             out.append(MediaObject("video", obj_id, asset_id))
         for value in node.values():
             _walk_media_objects(value, out)
@@ -190,7 +192,7 @@ def build_inventory(publish_dir: str) -> Inventory:
     asset_lib = {
         entry.get("id"): entry.get("url")
         for entry in (data.get("assetLib") or [])
-        if isinstance(entry, dict)
+        if isinstance(entry, dict) and _asset_key(entry.get("id")) is not None
     }
 
     inv = Inventory()
