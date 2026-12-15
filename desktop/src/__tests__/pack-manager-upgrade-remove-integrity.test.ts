@@ -630,6 +630,67 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
   );
 
   itReal(
+    '[AC2] removing one publisher preserves its distinct link beside another active publisher',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const targetSlides = await buildAndUnpackPack('ac2-target-slides', '1.0.0', 'link targets', {
+        sourceClass: 'training',
+        slideIds: ['multi-a', 'multi-b'],
+      });
+      await manager.install(targetSlides);
+
+      const publisherA = await buildAndUnpackPack('ac2-publisher-a', '1.0.0', 'identical shared source');
+      const publisherB = await buildAndUnpackPack('ac2-publisher-b', '1.0.0', 'identical shared source');
+      await manager.install(publisherA);
+      await manager.install(publisherB);
+
+      const source = db
+        .prepare(
+          `SELECT d.id FROM docs AS d
+           JOIN doc_claims AS c ON c.doc_id = d.id
+           WHERE d.path = 'docs/beta.json' AND c.claimant = 'pack:ac2-publisher-a'`,
+        )
+        .get() as { id: string } | undefined;
+      if (source === undefined) throw new Error('shared source doc was not claimed by publisher A');
+      const claims = db
+        .prepare('SELECT claimant FROM doc_claims WHERE doc_id = ? AND claimant IN (?, ?) ORDER BY claimant')
+        .all(source.id, 'pack:ac2-publisher-a', 'pack:ac2-publisher-b') as Array<{ claimant: string }>;
+      expect(claims.map(({ claimant }) => claimant)).toEqual([
+        'pack:ac2-publisher-a',
+        'pack:ac2-publisher-b',
+      ]);
+      expect(
+        db.prepare('SELECT id FROM packs WHERE id IN (?, ?) AND active = 1 ORDER BY id').all(
+          'ac2-publisher-a',
+          'ac2-publisher-b',
+        ),
+      ).toEqual([{ id: 'ac2-publisher-a' }, { id: 'ac2-publisher-b' }]);
+      const chunk = db
+        .prepare('SELECT id FROM chunks WHERE doc_id = ? ORDER BY id LIMIT 1')
+        .get(source.id) as { id: string } | undefined;
+      if (chunk === undefined) throw new Error('shared source doc has no chunks');
+
+      const insertLink = db.prepare(
+        'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      insertLink.run(chunk.id, 'multi-a', 'ac2-publisher-a', 0.8, 1, '2026-12-14T00:00:00Z');
+      insertLink.run(chunk.id, 'multi-b', 'ac2-publisher-b', 0.9, 1, '2026-12-14T00:00:00Z');
+
+      await manager.remove('ac2-publisher-a');
+
+      const links = db
+        .prepare('SELECT slide_id, pack_id FROM links WHERE chunk_id = ? ORDER BY slide_id')
+        .all(chunk.id) as Array<{ slide_id: string; pack_id: string | null }>;
+      expect(links).toEqual([
+        { slide_id: 'multi-a', pack_id: 'ac2-publisher-b' },
+        { slide_id: 'multi-b', pack_id: 'ac2-publisher-b' },
+      ]);
+    },
+  );
+
+  itReal(
     '[AC2] inactive-version removal deletes exclusive docs while preserving active docs',
     { timeout: 120_000 },
     async () => {

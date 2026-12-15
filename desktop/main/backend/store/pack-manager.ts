@@ -1560,6 +1560,7 @@ export class PackManager {
            AND NOT EXISTS (
              SELECT 1 FROM links AS survivor
              WHERE survivor.chunk_id = outgoing.chunk_id
+                AND survivor.slide_id = outgoing.slide_id
                AND (survivor.pack_id IS NULL OR EXISTS (
                  SELECT 1 FROM packs AS p WHERE p.id = survivor.pack_id AND p.active = 1
                ))
