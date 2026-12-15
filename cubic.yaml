@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://cubic.dev/schema/cubic-repository-config.schema.json
+
+# Cubic AI review config. Files matching reviews.ignore.files are skipped by
+# cubic during PR review, so they do not spend reviewed-line quota.
+# All other settings are left at their defaults.
+version: 1
+
+reviews:
+  ignore:
+    files:
+      # Lockfiles (desktop, packtool, web_ui)
+      - '**/package-lock.json'
+      # Committed agent/swarm state, receipts and temp files
+      - '.swarm/**'
+      # Byte-compiled Python
+      - '**/__pycache__/**'
+      - '**/*.pyc'
+      # Vendored third-party code/packages
+      - 'vendor/**'
+      - 'desktop/vendor/**'
+      - 'web_ui/package/**'
+      # Downloaded model files
+      - 'models/**'
+      # Minified third-party fixture assets
+      - '**/*.min.js'
+      - '**/*.min.css'
+      # Log output
+      - '**/*.log'
