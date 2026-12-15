@@ -309,6 +309,9 @@ describe('c3 shared documents across packs (issue #278)', () => {
 
   itReal('upgrading A past the shared doc (install-driven supersede) keeps B\'s copy', async () => {
     const ctx = await makeWorkspace('c3-shared-upgrade-');
+    await ctx.manager.install(makePackDir(ctx.root, 'slide-pack', '1.0.0', [
+      { path: 'docs/slide-001-shared-upgrade-fixture.json', text: 'Surviving target slide.' },
+    ], 'training'));
     await ctx.manager.install(makePackDir(ctx.root, 'pack-b', '1.0.0', [{ path: 'docs/shared.json', text: SHARED_TEXT }]));
     await ctx.manager.install(
       makePackDir(ctx.root, 'pack-a', '1.0.0', [

@@ -85,6 +85,17 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
     ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
   });
 
+  it('refuses trusted public keys with noncanonical Base64 whitespace', () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const trusted = valid.trusted.map((key) => ({
+      ...key,
+      public_key: `${key.public_key.slice(0, 8)} ${key.public_key.slice(8)}`,
+    }));
+    expect(
+      verifyPackSignature(Buffer.from(valid.manifest_b64, 'base64'), valid.signature, trusted).ok,
+    ).toBe(false);
+  });
+
   it.each(data.canonical.map((c) => [c.id, c] as const))('canonical bytes %s', (_id, c) => {
     expect(Buffer.from(canonicalManifestBytes(Buffer.from(c.manifest_b64, 'base64'))).toString('hex')).toBe(c.canonical_hex);
   });

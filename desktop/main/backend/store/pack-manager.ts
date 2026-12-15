@@ -42,6 +42,7 @@ import {
   recomputeLinksForDocs,
   removeLinksForPack,
   pruneOrphanLinks,
+  slideIdFromDocPath,
   type LinksDb,
 } from './links.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
@@ -780,8 +781,11 @@ export class PackManager {
         // Retained docs may still be claimed by another pack or the user.
         // Transfer only links owned by the outgoing packs before pack-wide
         // cleanup; links already owned by a surviving pack stay untouched.
+        const survivingSlideIds = this.survivingTrainingSlideIdsLocked(
+          manifest.source_class === 'training' ? manifest.docs.map((doc) => doc.path) : [],
+        );
         for (const docId of retainedOutgoingDocIds) {
-          this.reconcileDocPackOwnerLocked(docId, outgoing.map((row) => row.id));
+          this.reconcileDocPackOwnerLocked(docId, outgoing.map((row) => row.id), survivingSlideIds);
         }
         for (const row of outgoing) {
           removeLinksForPack(this.db, row.id);
@@ -1041,8 +1045,13 @@ export class PackManager {
       const affectedDocIds = new Set(
         docMaps.flatMap(({ docs }) => Object.values(docs).map((info) => info.doc_id)),
       );
+      const survivingSlideIds = this.survivingTrainingSlideIdsLocked();
       for (const docId of affectedDocIds) {
-        this.reconcileDocPackOwnerLocked(docId, docMaps.map(({ row }) => row.id));
+        this.reconcileDocPackOwnerLocked(
+          docId,
+          docMaps.map(({ row }) => row.id),
+          survivingSlideIds,
+        );
       }
       for (const { row } of docMaps) {
         if (!activeVersionRemains) removeLinksForPack(this.db, row.id);
@@ -1490,12 +1499,35 @@ export class PackManager {
     return 'deleted';
   }
 
+  /** Collect live target IDs once per lifecycle transaction, using the same
+   * slide-path parser as link generation and Learn result assembly. */
+  private survivingTrainingSlideIdsLocked(additionalSlidePaths: readonly string[] = []): Set<string> {
+    const slideIds = new Set<string>();
+    const rows = this.stmt("SELECT path FROM docs WHERE source_class = 'training'").all() as Array<{
+      path: string;
+    }>;
+    for (const { path: docPath } of rows) {
+      const slideId = slideIdFromDocPath(docPath);
+      if (slideId !== null) slideIds.add(slideId);
+    }
+    for (const docPath of additionalSlidePaths) {
+      const slideId = slideIdFromDocPath(docPath);
+      if (slideId !== null) slideIds.add(slideId);
+    }
+    return slideIds;
+  }
+
   /** Keep scalar document ownership aligned with surviving active claims.
    * Inactive pack versions have no doc_claims row: deactivation releases the
    * old version's claim and activation adds the selected version's claims in
    * the same transaction. Only links attributed to departing packs are
-   * transferred; links of a different surviving publisher remain theirs. */
-  private reconcileDocPackOwnerLocked(docId: string, departingPackIds: readonly string[]): void {
+   * transferred; links of a different surviving publisher remain theirs.
+   * Link targets must also still resolve to a training slide after removal. */
+  private reconcileDocPackOwnerLocked(
+    docId: string,
+    departingPackIds: readonly string[],
+    survivingSlideIds: ReadonlySet<string>,
+  ): void {
     const doc = this.stmt('SELECT pack_id FROM docs WHERE id = ?').get(docId) as
       | { pack_id: string | null }
       | undefined;
@@ -1518,10 +1550,10 @@ export class PackManager {
     // ownership. A correlated survivor check inside UPDATE is sensitive to
     // SQLite's row visitation order: links transferred for one departing pack
     // can otherwise look like surviving rows while processing the next pack.
-    const eligibleChunkIds = new Set<string>();
+    const eligibleLinksByPack = new Map<string, Array<{ chunk_id: string; slide_id: string }>>();
     for (const departingId of departingIds) {
-      const eligible = this.stmt(
-        `SELECT DISTINCT outgoing.chunk_id AS chunk_id
+      const candidates = this.stmt(
+        `SELECT DISTINCT outgoing.chunk_id AS chunk_id, outgoing.slide_id AS slide_id
          FROM links AS outgoing
          JOIN chunks AS c ON c.id = outgoing.chunk_id
          WHERE outgoing.pack_id = ? AND c.doc_id = ?
@@ -1532,23 +1564,29 @@ export class PackManager {
                  SELECT 1 FROM packs AS p WHERE p.id = survivor.pack_id AND p.active = 1
                ))
            )`,
-      ).all(departingId, docId) as Array<{ chunk_id: string }>;
-      for (const { chunk_id } of eligible) eligibleChunkIds.add(chunk_id);
+      ).all(departingId, docId) as Array<{ chunk_id: string; slide_id: string }>;
+      const eligible: Array<{ chunk_id: string; slide_id: string }> = [];
+      for (const link of candidates) {
+        if (survivingSlideIds.has(link.slide_id)) eligible.push(link);
+      }
+      eligibleLinksByPack.set(departingId, eligible);
     }
 
-    const chunkIds = [...eligibleChunkIds];
-    // Stay below SQLite's historical 999 bind-variable limit, including the
-    // new owner and departing pack parameters.
-    const chunkBatchSize = 500;
+    // Update only links whose target survived. Batch row predicates below the
+    // SQLite bind-variable limit so large retained documents stay bounded.
+    const linkBatchSize = 400;
     for (const departingId of departingIds) {
-      // Removing one inactive version does not retire links belonging to a
-      // different active version of the same pack ID.
-      for (let offset = 0; offset < chunkIds.length; offset += chunkBatchSize) {
-        const batch = chunkIds.slice(offset, offset + chunkBatchSize);
-        const placeholders = batch.map(() => '?').join(', ');
+      const eligible = eligibleLinksByPack.get(departingId) ?? [];
+      for (let offset = 0; offset < eligible.length; offset += linkBatchSize) {
+        const batch = eligible.slice(offset, offset + linkBatchSize);
+        const pairPredicates = batch.map(() => '(chunk_id = ? AND slide_id = ?)').join(' OR ');
         this.stmt(
-          `UPDATE links SET pack_id = ? WHERE pack_id = ? AND chunk_id IN (${placeholders})`,
-        ).run(owner, departingId, ...batch);
+          `UPDATE links SET pack_id = ? WHERE pack_id = ? AND (${pairPredicates})`,
+        ).run(
+          owner,
+          departingId,
+          ...batch.flatMap(({ chunk_id, slide_id }) => [chunk_id, slide_id]),
+        );
       }
     }
   }

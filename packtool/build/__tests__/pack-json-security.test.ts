@@ -69,6 +69,11 @@ describe('pack manifest and signature limits', () => {
     const signature = { algorithm: 'ed25519', key_id: 'test-key', value: validSignature };
 
     expect(verifyPackSignature(manifestBytes, signature, trusted)).toMatchObject({ ok: true });
+    const malformedTrusted = trusted.map((key) => ({
+      ...key,
+      public_key: `${key.public_key.slice(0, 8)} ${key.public_key.slice(8)}`,
+    }));
+    expect(verifyPackSignature(manifestBytes, signature, malformedTrusted).ok).toBe(false);
     expect(
       verifyPackSignature(manifestBytes, { ...signature, value: `${'A'.repeat(8_000_000)}!` }, trusted),
     ).toEqual({ ok: false, detail: 'signature value is not valid base64' });

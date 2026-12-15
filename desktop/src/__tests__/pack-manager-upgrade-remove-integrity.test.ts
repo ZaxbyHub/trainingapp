@@ -205,7 +205,16 @@ async function makeManager(
 }
 
 /** Build a real doc pack with the packtool CLI and unpack it to a folder. */
-async function buildAndUnpackPack(id: string, version: string, marker: string): Promise<string> {
+async function buildAndUnpackPack(
+  id: string,
+  version: string,
+  marker: string,
+  options: {
+    sourceClass?: 'bundled' | 'training' | 'user';
+    slideId?: string;
+    slideIds?: readonly string[];
+  } = {},
+): Promise<string> {
   const src = makeTempDir('ac2-src-');
   fs.writeFileSync(path.join(src, 'alpha.md'), `# Alpha\n\nAlpha body for ${marker}.\n`, 'utf8');
   fs.writeFileSync(
@@ -213,6 +222,16 @@ async function buildAndUnpackPack(id: string, version: string, marker: string): 
     JSON.stringify({ title: 'Beta', text: `Beta body for ${marker}.` }),
     'utf8',
   );
+  const slideIds = [options.slideId, ...(options.slideIds ?? [])].filter(
+    (slideId): slideId is string => slideId !== undefined,
+  );
+  for (const [index, slideId] of slideIds.entries()) {
+    fs.writeFileSync(
+      path.join(src, `slide-${String(index + 1).padStart(3, '0')}-${slideId}.json`),
+      JSON.stringify({ title: `Slide ${slideId}`, text: `Training slide content for ${marker}.` }),
+      'utf8',
+    );
+  }
   const zipPath = path.join(makeTempDir('ac2-zip-'), 'pack.zip');
   const run = spawnSync(
     process.execPath,
@@ -221,6 +240,7 @@ async function buildAndUnpackPack(id: string, version: string, marker: string): 
       '--id', id,
       '--version', version,
       '--embedder', 'hash',
+      ...(options.sourceClass === undefined ? [] : ['--source-class', options.sourceClass]),
       '--published-at', '2026-12-13T00:00:00.000Z',
       '-o', zipPath,
     ],
@@ -289,6 +309,21 @@ function injectShippedLink(packDir: string, slideId: string): void {
   withIndexDb(packDir, (db) => {
     const chunk = db.prepare('SELECT id FROM chunks LIMIT 1').get() as { id: string } | undefined;
     if (chunk === undefined) throw new Error('pack index has no chunks to link from');
+    const pack = db.prepare('SELECT id FROM packs LIMIT 1').get() as { id: string } | undefined;
+    db.prepare(
+      'INSERT INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(chunk.id, slideId, pack?.id ?? null, 0.9, 1, '2026-12-13T00:00:00.000Z');
+  });
+  restampIndexDigest(packDir);
+}
+
+/** Ship a link from one named source document to a real training slide. */
+function injectShippedLinkFromDoc(packDir: string, sourcePath: string, slideId: string): void {
+  withIndexDb(packDir, (db) => {
+    const chunk = db
+      .prepare('SELECT c.id FROM chunks AS c JOIN docs AS d ON d.id = c.doc_id WHERE d.path = ? LIMIT 1')
+      .get(sourcePath) as { id: string } | undefined;
+    if (chunk === undefined) throw new Error(`pack index has no chunk for ${sourcePath}`);
     const pack = db.prepare('SELECT id FROM packs LIMIT 1').get() as { id: string } | undefined;
     db.prepare(
       'INSERT INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -441,7 +476,10 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
     async () => {
       const { root, store, db } = await openWorkspace();
       const manager = await makeManager(store, root, 'hash');
-      const pack = await buildAndUnpackPack('ac2-user-links', '1.0.0', 'user-retained links');
+      const pack = await buildAndUnpackPack('ac2-user-links', '1.0.0', 'user-retained links', {
+        sourceClass: 'training',
+        slideIds: ['slide-user-one', 'slide-user-two'],
+      });
       injectShippedLink(pack, 'slide-user-one');
       injectShippedLink(pack, 'slide-user-two');
       await manager.install(pack);
@@ -451,6 +489,9 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
       ).get() as { id: string } | undefined;
       if (doc === undefined) throw new Error('installed pack has no linked document');
       db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(doc.id, 'user');
+      db.prepare(
+        "INSERT INTO doc_claims (doc_id, claimant) SELECT id, 'user' FROM docs WHERE path IN ('docs/slide-001-slide-user-one.json', 'docs/slide-002-slide-user-two.json')",
+      ).run();
       await manager.remove('ac2-user-links');
 
       const links = db.prepare(
@@ -460,6 +501,81 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
         { slide_id: 'slide-user-one', pack_id: null },
         { slide_id: 'slide-user-two', pack_id: null },
       ]);
+    },
+  );
+
+  itReal(
+    '[AC2] removing a pack drops a retained source link when its training slide is removed',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const pack = await buildAndUnpackPack('ac2-stale-link', '1.0.0', 'stale link target', {
+        sourceClass: 'training',
+        slideId: 'STALE',
+      });
+      injectShippedLinkFromDoc(pack, 'docs/beta.json', 'STALE');
+      await manager.install(pack);
+
+      const source = db.prepare("SELECT id FROM docs WHERE path = 'docs/beta.json'").get() as
+        | { id: string }
+        | undefined;
+      const slide = db.prepare("SELECT id FROM docs WHERE path = 'docs/slide-001-STALE.json'").get() as
+        | { id: string }
+        | undefined;
+      if (source === undefined || slide === undefined) throw new Error('fixture must install both source and training slide docs');
+
+      // A user may retain a general source document independently of its pack.
+      db.prepare("UPDATE docs SET source_class = 'general' WHERE id = ?").run(source.id);
+      db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(source.id, 'user');
+      await manager.remove('ac2-stale-link');
+
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs WHERE id = ?', slide.id)).toBe(0);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs WHERE id = ?', source.id)).toBe(1);
+      expect(
+        count(
+          db,
+          'SELECT COUNT(*) AS n FROM links WHERE slide_id = ? AND chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)',
+          'STALE',
+          source.id,
+        ),
+      ).toBe(0);
+    },
+  );
+
+  itReal(
+    '[AC2] keeps a retained source link when a user also retains its training slide',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const pack = await buildAndUnpackPack('ac2-retained-link-target', '1.0.0', 'retained link target', {
+        sourceClass: 'training',
+        slideId: 'KEPT',
+      });
+      injectShippedLinkFromDoc(pack, 'docs/beta.json', 'KEPT');
+      await manager.install(pack);
+
+      const rows = db.prepare("SELECT id, path FROM docs WHERE path IN ('docs/beta.json', 'docs/slide-001-KEPT.json')").all() as
+        Array<{ id: string; path: string }>;
+      const source = rows.find((row) => row.path === 'docs/beta.json');
+      const slide = rows.find((row) => row.path === 'docs/slide-001-KEPT.json');
+      if (source === undefined || slide === undefined) throw new Error('fixture must install both source and training slide docs');
+
+      db.prepare("UPDATE docs SET source_class = 'general' WHERE id = ?").run(source.id);
+      db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(source.id, 'user');
+      db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(slide.id, 'user');
+      await manager.remove('ac2-retained-link-target');
+
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs WHERE id = ?', slide.id)).toBe(1);
+      expect(
+        count(
+          db,
+          'SELECT COUNT(*) AS n FROM links WHERE slide_id = ? AND chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)',
+          'KEPT',
+          source.id,
+        ),
+      ).toBe(1);
     },
   );
 
@@ -495,7 +611,10 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
       insertLink.run(sharedChunk.chunk_id, 'slide-a-two', 'ac2-outgoing-a', 0.85, 1, '2026-12-14T00:00:00Z');
       insertLink.run(sharedChunk.chunk_id, 'slide-b-one', 'ac2-outgoing-b', 0.9, 1, '2026-12-14T00:00:00Z');
       db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(doc.id, 'user');
-      const incoming = await buildAndUnpackPack('ac2-successor', '1.0.0', 'distinct successor content');
+      const incoming = await buildAndUnpackPack('ac2-successor', '1.0.0', 'distinct successor content', {
+        sourceClass: 'training',
+        slideIds: ['slide-a-one', 'slide-a-two', 'slide-b-one'],
+      });
       setSupersedes(incoming, ['ac2-outgoing-a@1.0.0', 'ac2-outgoing-b@1.0.0']);
       await manager.install(incoming);
 

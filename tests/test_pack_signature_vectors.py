@@ -110,6 +110,18 @@ def test_signature_value_accepts_the_88_character_boundary():
     assert _verdict(vector) is True
 
 
+def test_trusted_public_key_rejects_noncanonical_base64_whitespace():
+    vector = next(v for v in VECTORS["vectors"] if v["id"] == "valid-compact")
+    trusted = [
+        {
+            **key,
+            "public_key": f"{key['public_key'][:8]} {key['public_key'][8:]}",
+        }
+        for key in vector["trusted"]
+    ]
+    assert _verdict({**vector, "trusted": trusted}) is False
+
+
 def test_oversized_signature_value_is_refused_before_base64_decode():
     vector = next(v for v in VECTORS["vectors"] if v["id"] == "valid-compact")
     signature = {**vector["signature"], "value": "A" * 8_000_000}

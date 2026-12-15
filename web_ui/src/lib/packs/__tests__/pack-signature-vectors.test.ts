@@ -107,6 +107,17 @@ describe('contracts/pack-signature-vectors.json (browser verifier)', () => {
     // Policy off: even the tampered manifest passes (desktop default).
     await expect(enforceSignaturePolicy(bytes(tampered.manifest_b64), { requireSignature: false, trustedKeys: [] })).resolves.toBeUndefined();
   });
+
+  it('refuses trusted public keys with noncanonical Base64 whitespace', async () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const trusted = valid.trusted.map((key) => ({
+      ...key,
+      public_key: `${key.public_key.slice(0, 8)} ${key.public_key.slice(8)}`,
+    }));
+    await expect(
+      verifyPackSignature(bytes(valid.manifest_b64), valid.signature, trusted),
+    ).resolves.toMatchObject({ ok: false });
+  });
 });
 
 describe('decodeBase64Strict', () => {

@@ -493,7 +493,7 @@ def verify_pack_signature(
     for key in matching:
         try:
             public_key = serialization.load_der_public_key(
-                base64.b64decode(key.public_key)
+                base64.b64decode(key.public_key, validate=True)
             )
             if not isinstance(public_key, Ed25519PublicKey):
                 raise PackExtractError(

@@ -478,6 +478,13 @@ export function verifyPackSignature(
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
   try {
+    if (
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+        trusted.public_key,
+      )
+    ) {
+      return { ok: false, detail: `trusted key ${trusted.key_id} is not valid base64` };
+    }
     const key = createPublicKey({
       key: Buffer.from(trusted.public_key, 'base64'),
       format: 'der',
