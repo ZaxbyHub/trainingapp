@@ -50,7 +50,12 @@ jobs:
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker cp trainingapp-tests:C:\src\coverage.xml coverage.xml
           docker rm trainingapp-tests | Out-Null
-          exit $nativeExit
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
+          [xml]$j = Get-Content pytest-junit.xml
+          $tot = [int]$j.testsuites.tests
+          Write-Host "pytest_total=$tot floor=3000"
+          if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
       - name: Run documented pytest matrix
         if: ${{ !matrix.coverage }}
         shell: pwsh
@@ -59,7 +64,12 @@ jobs:
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker rm trainingapp-tests | Out-Null
-          exit $nativeExit
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
+          [xml]$j = Get-Content pytest-junit.xml
+          $tot = [int]$j.testsuites.tests
+          Write-Host "pytest_total=$tot floor=3000"
+          if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
       - name: Publish native test receipt
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

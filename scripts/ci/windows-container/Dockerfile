@@ -11,7 +11,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # VS 17.14.47 Build Tools (VC++ x64 workload) — pinned by digest; required by
 # source-built wheels such as chroma-hnswlib on CPython 3.12 (no win_amd64 wheel).
-RUN Invoke-WebRequest -UseBasicParsing $env:VS_BUILDTOOLS_URL -OutFile C:\Tools\vs_buildtools.exe; `
+RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
+    Invoke-WebRequest -UseBasicParsing $env:VS_BUILDTOOLS_URL -OutFile C:\Tools\vs_buildtools.exe; `
     if ((Get-FileHash C:\Tools\vs_buildtools.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:VS_BUILDTOOLS_SHA256) { throw 'VS Build Tools digest mismatch' }; `
     $p = Start-Process -FilePath C:\Tools\vs_buildtools.exe -ArgumentList '--quiet','--wait','--norestart','--add','Microsoft.VisualStudio.Workload.VCTools','--includeRecommended' -Wait -PassThru; `
     if ($p.ExitCode -ne 0) { throw "VS Build Tools install failed: $($p.ExitCode)" }; `
