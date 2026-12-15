@@ -45,7 +45,7 @@ jobs:
         if: matrix.coverage
         shell: pwsh
         run: |
-          docker run --name trainingapp-tests --isolation process trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --cov=. --cov-report=xml --junitxml=C:\src\pytest-junit.xml
+          docker run --name trainingapp-tests --isolation process -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --cov=. --cov-report=xml --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker cp trainingapp-tests:C:\src\coverage.xml coverage.xml
@@ -60,7 +60,7 @@ jobs:
         if: ${{ !matrix.coverage }}
         shell: pwsh
         run: |
-          docker run --name trainingapp-tests --isolation process trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --junitxml=C:\src\pytest-junit.xml
+          docker run --name trainingapp-tests --isolation process -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
           docker rm trainingapp-tests | Out-Null

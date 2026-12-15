@@ -21,6 +21,15 @@ RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
     if (-not $cl) { throw 'cl.exe missing after VS install' }; `
     Write-Host "VS Build Tools OK: $($cl.FullName)"
 
+# Pinned Node 22 (digest-verified): the release-bundle checker and the
+# quality harness are Node scripts required by the documented suite.
+ENV NODE_URL=https://nodejs.org/dist/v22.22.2/node-v22.22.2-win-x64.zip `
+    NODE_SHA256=7c93e9d92bf68c07182b471aa187e35ee6cd08ef0f24ab060dfff605fcc1c57c
+RUN Invoke-WebRequest -UseBasicParsing $env:NODE_URL -OutFile C:\Tools\node.zip; `
+    if ((Get-FileHash C:\Tools\node.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:NODE_SHA256) { throw 'Node digest mismatch' }; `
+    Expand-Archive C:\Tools\node.zip C:\Tools\node-dist; Move-Item C:\Tools\node-dist\node-v22.22.2-win-x64 C:\Tools\node; `
+    Remove-Item -LiteralPath C:\Tools\node.zip -Force; C:\Tools\node\node.exe --version
+
 RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv | Out-Null; `
     Invoke-WebRequest -UseBasicParsing $env:MINGIT_URL -OutFile C:\Tools\mingit.zip; `
     if ((Get-FileHash C:\Tools\mingit.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:MINGIT_SHA256) { throw 'MinGit digest mismatch' }; `
@@ -28,7 +37,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv | Out-Null; `
     python -m venv C:\venv; `
     C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
 
-RUN $containerPath = 'C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
+RUN $containerPath = 'C:\Tools\node;C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY requirements.txt .github/ci/llama-cpp-constraints.txt .github/ci/llama-cpp-wheel.txt ./
