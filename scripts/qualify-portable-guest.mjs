@@ -169,7 +169,7 @@ const WRAPPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'qualify
 // kill-on-close terminates every member regardless of ancestry (R15
 // final). Node reads JOB-PID:<n> to address the app over CDP.
 let launchCounter = 0;
-const launchInJob = (exe, args, cwd, env) => {
+export const launchInJob = (exe, args, cwd, env) => {
   // Args are quoted per Windows rules by the wrapper's command-line
   // builder; each argument containing spaces MUST be pre-quoted by this
   // caller (the user-data-dir below), matching CreateProcessW semantics.
@@ -464,13 +464,17 @@ async function runGuest() {
     // parsing: the crash text lands in the stderr file even while an error
     // dialog hangs the process.
     const brokenRunCmd = path.join(stage, 'broken-run.cmd');
-    fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExe.split('/').join('\\')}" 2> "${brokenErrFile.split('/').join('\\')}"\r\n`);
+    fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExe.split('/').join('\\')}" > "${brokenErrFile.split('/').join('\\')}" 2>&1\r\n`);
     try { fs.rmSync(brokenErrFile, { force: true }); } catch { /* fresh */ }
     const brokenJob = launchInJob(cmdExe,
       ['/c', brokenRunCmd.split('/').join('\\')],
       brokenDir,
       { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
-    const pid = brokenJob.getPid();
+    // SEQUENCING (executed-run finding): the sidecar flushes are only
+    // observable through the poller, so every gate waits on its own
+    // marker; the escalation uses the OBSERVED pid.
+    const pidLine = await brokenJob.waitFor(/^JOB-PID:(\d+)$/, 60000);
+    const pid = pidLine ? Number(/^JOB-PID:(\d+)$/.exec(pidLine)[1]) : brokenJob.getPid();
     if (pid) launchedPids.push(pid);
     const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 60000);
     if (!appExit && pid) {
