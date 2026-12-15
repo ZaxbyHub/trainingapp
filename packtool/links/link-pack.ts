@@ -254,7 +254,7 @@ export async function computeAndWriteLinks(
     const docIndexPath = packIsZip
       ? materializedDocIndexPath
       : path.join(scratchDir, 'doc', 'index-for-update.sqlite');
-    if (!packIsZip) fs.copyFileSync(materializedDocIndexPath, docIndexPath);
+    if (!packIsZip) copyFileExclusive(materializedDocIndexPath, docIndexPath);
 
     trainIndex = openIndex(trainIndexPath, true, 'training pack');
     const slideRows = trainIndex
@@ -336,15 +336,22 @@ export async function computeAndWriteLinks(
         compressionOptions: { level: 9 },
       });
       const tempOut = `${resolvedPackPath}.tmp-${process.pid}`;
+      const tempZip = writeFileExclusive(tempOut, updated);
+      let publishError: unknown;
       try {
-        fs.writeFileSync(tempOut, updated);
-        renameOrCleanup(tempOut, resolvedPackPath);
-      } finally {
-        try {
-          fs.rmSync(tempOut, { force: true });
-        } catch {
-          // best-effort sibling-temp cleanup; retain the original failure
-        }
+        renameOwnedTemp(tempZip, resolvedPackPath);
+      } catch (error) {
+        publishError = error;
+      }
+      try {
+        removeOwnedTemp(tempZip);
+      } catch (cleanupError) {
+        const message = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        const publishMessage = publishError instanceof Error ? publishError.message : String(publishError);
+        throw new Error(publishError === undefined ? message : `${publishMessage}; ${message}`);
+      }
+      if (publishError !== undefined) {
+        throw publishError;
       }
     } else {
       const packDirectory = resolvedPackPath;
@@ -354,19 +361,41 @@ export async function computeAndWriteLinks(
       const tempManifest = `${stagingManifest}.tmp-${process.pid}`;
       const backupIndex = path.join(scratchDir, 'original-index.sqlite');
       const backupManifest = path.join(scratchDir, 'original-pack.json');
+      const rollbackIndexPath = `${stagingIndex}.rollback-${process.pid}`;
+      const rollbackManifestPath = `${stagingManifest}.rollback-${process.pid}`;
+      const ownedTemps: OwnedTempFile[] = [];
+      let publishIndex: OwnedTempFile | undefined;
+      let publishManifest: OwnedTempFile | undefined;
+      let restoreIndex: OwnedTempFile | undefined;
+      let restoreManifest: OwnedTempFile | undefined;
       let indexPublished = false;
       let manifestPublished = false;
       let publicationFailure: string | undefined;
       try {
-        fs.copyFileSync(stagingIndex, backupIndex);
-        if (updatedManifest !== undefined) fs.copyFileSync(stagingManifest, backupManifest);
-        fs.copyFileSync(docIndexPath, tempIndex);
-        if (updatedManifest !== undefined) fs.writeFileSync(tempManifest, updatedManifest);
+        const originalIndex = copyFileExclusive(stagingIndex, backupIndex);
+        ownedTemps.push(originalIndex);
+        const originalManifest = updatedManifest === undefined
+          ? undefined
+          : copyFileExclusive(stagingManifest, backupManifest);
+        if (originalManifest !== undefined) ownedTemps.push(originalManifest);
 
-        renameOrCleanup(tempIndex, stagingIndex);
+        // Stage both outputs and their rollback copies before replacing either
+        // original. Every predictable sibling path is created exclusively.
+        publishIndex = copyFileExclusive(docIndexPath, tempIndex);
+        ownedTemps.push(publishIndex);
+        if (updatedManifest !== undefined) {
+          publishManifest = writeFileExclusive(tempManifest, updatedManifest);
+          ownedTemps.push(publishManifest);
+          restoreManifest = copyFileExclusive(backupManifest, rollbackManifestPath);
+          ownedTemps.push(restoreManifest);
+        }
+        restoreIndex = copyFileExclusive(backupIndex, rollbackIndexPath);
+        ownedTemps.push(restoreIndex);
+
+        renameOwnedTemp(publishIndex, stagingIndex);
         indexPublished = true;
         if (updatedManifest !== undefined) {
-          renameOrCleanup(tempManifest, stagingManifest);
+          renameOwnedTemp(publishManifest!, stagingManifest);
           manifestPublished = true;
         }
       } catch (error) {
@@ -375,15 +404,18 @@ export async function computeAndWriteLinks(
         // completed replacement if the later ordinary filesystem operation
         // fails. A process or machine crash between the two renames can still
         // leave the pair temporarily inconsistent.
-        for (const [published, target, backup] of [
-          [manifestPublished, stagingManifest, backupManifest],
-          [indexPublished, stagingIndex, backupIndex],
+        for (const [published, target] of [
+          [manifestPublished, stagingManifest],
+          [indexPublished, stagingIndex],
         ] as const) {
           if (!published) continue;
-          const restoreTemp = `${target}.rollback-${process.pid}`;
+          const restoreTemp = target === stagingManifest ? restoreManifest : restoreIndex;
+          if (restoreTemp === undefined) {
+            rollbackErrors.push(`no staged rollback file exists for ${target}`);
+            continue;
+          }
           try {
-            fs.copyFileSync(backup, restoreTemp);
-            renameOrCleanup(restoreTemp, target);
+            renameOwnedTemp(restoreTemp, target);
           } catch (rollbackError) {
             rollbackErrors.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
           }
@@ -394,14 +426,9 @@ export async function computeAndWriteLinks(
           : `publication failed (${message})`;
       }
       const cleanupErrors: string[] = [];
-      for (const temp of [
-        tempIndex,
-        tempManifest,
-        `${stagingIndex}.rollback-${process.pid}`,
-        `${stagingManifest}.rollback-${process.pid}`,
-      ]) {
+      for (const temp of ownedTemps) {
         try {
-          fs.rmSync(temp, { force: true });
+          removeOwnedTemp(temp);
         } catch (error) {
           cleanupErrors.push(error instanceof Error ? error.message : String(error));
         }
@@ -497,19 +524,86 @@ async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
-/**
- * renameSync with crash-safe temp cleanup: a failed rename (Windows AV lock,
- * cross-device link) must not leave the .tmp-<pid> file behind.
- */
-function renameOrCleanup(tempOut: string, target: string): void {
+interface OwnedTempFile {
+  path: string;
+  dev: number;
+  ino: number;
+  moved: boolean;
+}
+
+function writeFileExclusive(filePath: string, contents: Buffer): OwnedTempFile {
+  return createExclusiveTemp(filePath, (fd) => fs.writeFileSync(fd, contents));
+}
+
+/** Copy large indexes through a fixed-size buffer into an exclusively-created file. */
+function copyFileExclusive(sourcePath: string, destinationPath: string): OwnedTempFile {
+  return createExclusiveTemp(destinationPath, (destinationFd) => {
+    const sourceFd = fs.openSync(sourcePath, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      let bytesRead: number;
+      while ((bytesRead = fs.readSync(sourceFd, buffer, 0, buffer.length, null)) > 0) {
+        let offset = 0;
+        while (offset < bytesRead) {
+          const bytesWritten = fs.writeSync(destinationFd, buffer, offset, bytesRead - offset);
+          if (bytesWritten <= 0) throw new Error(`could not complete write to ${destinationPath}`);
+          offset += bytesWritten;
+        }
+      }
+    } finally {
+      fs.closeSync(sourceFd);
+    }
+  });
+}
+
+function createExclusiveTemp(filePath: string, write: (fd: number) => void): OwnedTempFile {
+  const fd = fs.openSync(filePath, 'wx');
+  let temp: OwnedTempFile | undefined;
   try {
-    fs.renameSync(tempOut, target);
+    const identity = fs.fstatSync(fd);
+    temp = { path: filePath, dev: identity.dev, ino: identity.ino, moved: false };
+    write(fd);
+    fs.closeSync(fd);
+    return temp;
   } catch (error) {
     try {
-      fs.rmSync(tempOut, { force: true });
+      fs.closeSync(fd);
     } catch {
-      // the original rename error is the useful one
+      // preserve the staging error
     }
+    if (temp !== undefined) {
+      try {
+        removeOwnedTemp(temp);
+      } catch (cleanupError) {
+        const stageMessage = error instanceof Error ? error.message : String(error);
+        const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new Error(`could not stage ${filePath} (${stageMessage}); cleanup failed (${cleanupMessage})`);
+      }
+    }
+    throw error;
+  }
+}
+
+function assertOwnedTemp(temp: OwnedTempFile): void {
+  const identity = fs.lstatSync(temp.path);
+  if (identity.dev !== temp.dev || identity.ino !== temp.ino) {
+    throw new Error(`temporary path no longer identifies the file created by this operation: ${temp.path}`);
+  }
+}
+
+function renameOwnedTemp(temp: OwnedTempFile, target: string): void {
+  assertOwnedTemp(temp);
+  fs.renameSync(temp.path, target);
+  temp.moved = true;
+}
+
+function removeOwnedTemp(temp: OwnedTempFile): void {
+  if (temp.moved) return;
+  try {
+    assertOwnedTemp(temp);
+    fs.unlinkSync(temp.path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
     throw error;
   }
 }
