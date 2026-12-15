@@ -227,7 +227,11 @@ export const launchInJob = (exe, args, cwd, env) => {
     // (e.g. the APP-EXIT waiter once JOB-PID resolved) must still match the
     // already-recorded line.
     const onDisk = protocolLines();
-    for (const line of onDisk) if (!lines.includes(line)) lines.push(line);
+    for (const line of onDisk) {
+      if (!lines.includes(line)) lines.push(line);
+      const pidMatch = /^JOB-PID:(\d+)$/.exec(line);
+      if (pidMatch && jobPid === null) jobPid = Number(pidMatch[1]);
+    }
     for (const waiter of [...waiters]) {
       if (waiter.resolved) continue;
       for (const line of lines) {
