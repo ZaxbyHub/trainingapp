@@ -32,7 +32,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require cold Docker store
-        if: github.run_attempt == '1'
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
       - name: Build pinned test image
@@ -48,10 +47,15 @@ jobs:
           docker run --name trainingapp-tests --isolation process -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --cov=. --cov-report=xml --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
+          $junitExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\coverage.xml coverage.xml
+          $coverageExit = $LASTEXITCODE
           docker rm trainingapp-tests | Out-Null
+          $removeExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
-          if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
+          if ($junitExit -ne 0 -or -not (Test-Path -LiteralPath pytest-junit.xml -PathType Leaf)) { throw 'JUnit receipt copy failed' }
+          if ($coverageExit -ne 0 -or -not (Test-Path -LiteralPath coverage.xml -PathType Leaf)) { throw 'Coverage receipt copy failed' }
+          if ($removeExit -ne 0) { throw 'Test container removal failed' }
           [xml]$j = Get-Content pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
@@ -64,9 +68,12 @@ jobs:
           docker run --name trainingapp-tests --isolation process -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src trainingapp-windows-tests:${{ matrix.python }} python -m pytest tests/ -q --tb=short -ra --durations=25 --timeout=600 --timeout-method=thread --junitxml=C:\src\pytest-junit.xml
           $nativeExit = $LASTEXITCODE
           docker cp trainingapp-tests:C:\src\pytest-junit.xml pytest-junit.xml
+          $junitExit = $LASTEXITCODE
           docker rm trainingapp-tests | Out-Null
+          $removeExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
-          if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
+          if ($junitExit -ne 0 -or -not (Test-Path -LiteralPath pytest-junit.xml -PathType Leaf)) { throw 'JUnit receipt copy failed' }
+          if ($removeExit -ne 0) { throw 'Test container removal failed' }
           [xml]$j = Get-Content pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
