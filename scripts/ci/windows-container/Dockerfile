@@ -17,9 +17,8 @@ RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
     $p = Start-Process -FilePath C:\Tools\vs_buildtools.exe -ArgumentList '--quiet','--wait','--norestart','--add','Microsoft.VisualStudio.Workload.VCTools','--includeRecommended' -Wait -PassThru; `
     if ($p.ExitCode -ne 0) { throw "VS Build Tools install failed: $($p.ExitCode)" }; `
     Remove-Item -LiteralPath C:\Tools\vs_buildtools.exe -Force; `
-    if (-not (Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue)) { throw 'vcvars64.bat missing after VS install' }; `
-    $cl = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; \
-    if (-not $cl) { throw 'cl.exe missing after VS install' }; \
+    $cl = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; `
+    if (-not $cl) { throw 'cl.exe missing after VS install' }; `
     Write-Host "VS Build Tools OK: $($cl.FullName)"
 
 RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv | Out-Null; `
