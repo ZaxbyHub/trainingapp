@@ -199,14 +199,20 @@ export const launchInJob = (exe, args, cwd, env) => {
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => errorLines.push(chunk));
   const waitFor = (pattern, timeoutMs) => new Promise((resolve) => {
+    drainProtocol();
     const waiter = { pattern, resolve };
     waiters.push(waiter);
     const timer = setTimeout(() => {
       const index = waiters.indexOf(waiter);
       if (index >= 0) { waiters.splice(index, 1); resolve(null); }
+      clearInterval(selfPoll);
     }, timeoutMs);
+    // The interval stops at wrapper exit, but a waiter registered before
+    // (or after) that exit must still observe the FINAL sidecar content —
+    // self-drain while pending.
+    const selfPoll = setInterval(drainProtocol, 250);
     const original = waiter.resolve;
-    waiter.resolve = (value) => { clearTimeout(timer); original(value); };
+    waiter.resolve = (value) => { clearTimeout(timer); clearInterval(selfPoll); original(value); };
   });
   const protocolLines = () => {
     try {
@@ -216,13 +222,16 @@ export const launchInJob = (exe, args, cwd, env) => {
     } catch { return []; }
   };
   const drainProtocol = () => {
-    for (const line of protocolLines()) {
-      if (lines.includes(line)) continue;
-      lines.push(line);
-      const pidMatch = /^JOB-PID:(\d+)$/.exec(line);
-      if (pidMatch && jobPid === null) jobPid = Number(pidMatch[1]);
-      for (const waiter of [...waiters]) {
-        if (waiter.pattern.test(line)) { waiters.splice(waiters.indexOf(waiter), 1); waiter.resolve(line); }
+    // Read everything on disk, merge unseen lines, and match EVERY waiter
+    // against EVERY line each drain — a waiter registered after a line landed
+    // (e.g. the APP-EXIT waiter once JOB-PID resolved) must still match the
+    // already-recorded line.
+    const onDisk = protocolLines();
+    for (const line of onDisk) if (!lines.includes(line)) lines.push(line);
+    for (const waiter of [...waiters]) {
+      if (waiter.resolved) continue;
+      for (const line of lines) {
+        if (waiter.pattern.test(line)) { waiter.resolved = true; waiters.splice(waiters.indexOf(waiter), 1); waiter.resolve(line); break; }
       }
     }
   };
