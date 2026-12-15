@@ -56,7 +56,7 @@ type Json = Record<string, unknown>;
 
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isString = (v: unknown): v is string => typeof v === 'string';
-const isInteger = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+const isInteger = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v);
 /** ajv counts string length in code points (ucs2length), not UTF-16 units. */
 const codePoints = (v: string): number => Array.from(v).length;
 const onlyKeys = (v: Json, allowed: readonly string[]): boolean => Object.keys(v).every((k) => allowed.includes(k));

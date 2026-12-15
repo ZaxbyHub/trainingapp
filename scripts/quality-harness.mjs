@@ -30,7 +30,8 @@ const ROSTER = [
   { name: 'typecheck-web-test', cmd: 'npm --prefix web_ui run typecheck:test' },
   { name: 'contract-battery', cmd: 'python -m pytest tests/test_extractor_twins.py tests/test_runtime_pins.py tests/test_319_guards.py tests/test_vendored_xlsx.py tests/test_dependabot_config.py tests/test_dependency_audit_gate.py tests/test_doc_accuracy.py -q' },
   { name: 'interop-battery', cmd: 'python contracts/tests/store-interop/run_interop.py --direction "node->python" && python contracts/tests/store-interop/run_interop.py --direction "python->node"' },
-  { name: 'desktop-suite', cmd: 'npm --prefix desktop test' },
+  // Host-global fixtures require serial files for a reproducible Windows quality gate.
+  { name: 'desktop-suite', cmd: 'npm --prefix desktop test -- --maxWorkers 1 --no-file-parallelism' },
   { name: 'web-suite', cmd: 'npm --prefix web_ui test' },
 ]
 

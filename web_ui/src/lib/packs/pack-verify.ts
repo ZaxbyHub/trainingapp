@@ -5,7 +5,7 @@
 // AC2.
 //
 // Same canonical payload (manifest minus `signature`, keys recursively
-// sorted, compact separators, raw UTF-8, non-integer numbers refused), same
+// sorted, compact separators, raw UTF-8, unsafe or non-integer numbers refused), same
 // ed25519-only rule (an RSA or other SPKI in the trusted set never verifies),
 // same check order and the same refusal detail text as desktop. The verifier
 // is WebCrypto Ed25519 (no dependency). Shared vectors:
@@ -76,16 +76,16 @@ export interface SignaturePolicy {
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
   }
-  if (typeof value === 'number' && !Number.isInteger(value)) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new PackManagerError(
-      `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
+      `manifest carries the unsafe or non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
   if (typeof value === 'string') assertValidUnicode(value);
@@ -109,20 +109,19 @@ function assertValidUnicode(value: string): void {
 }
 
 /**
- * Decode raw manifest bytes the way desktop does for canonicalization
- * (Buffer.toString('utf8')): replacement characters for invalid sequences and
- * a leading BOM KEPT (so a BOM-prefixed manifest is not valid JSON here,
- * matching desktop).
+ * Reject malformed UTF-8 and retain a leading BOM so JSON.parse rejects it.
  */
 function decodeLikeNodeBuffer(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
 /** The detached-signature payload (byte-identical to desktop canonicalManifestBytes). */
 export function canonicalManifestBytes(manifestBytes: Uint8Array): Uint8Array {
   let parsed: unknown;
+  let rawText: string;
   try {
-    parsed = JSON.parse(decodeLikeNodeBuffer(manifestBytes));
+    rawText = decodeLikeNodeBuffer(manifestBytes);
+    parsed = JSON.parse(rawText);
   } catch (error) {
     throw new PackManagerError(
       `signature canonicalization failed: manifest is not valid JSON: ${
@@ -133,9 +132,37 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Uint8Array {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new PackManagerError('signature canonicalization failed: manifest is not a JSON object');
   }
+  assertSafeIntegerTokens(rawText);
   const bare = { ...(parsed as Record<string, unknown>) };
   delete bare['signature'];
   return new TextEncoder().encode(JSON.stringify(sortKeysDeep(bare)));
+}
+
+/** JSON.parse loses number syntax before the signature payload is formed. */
+function assertSafeIntegerTokens(raw: string): void {
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char !== '-' && (char < '0' || char > '9')) continue;
+    let end = i + 1;
+    while (end < raw.length && /[0-9eE+.-]/.test(raw[end]!)) end += 1;
+    const token = raw.slice(i, end);
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(token) || !Number.isSafeInteger(Number(token))) {
+      throw new PackManagerError(
+        `manifest carries the unsafe or non-integer number ${token}; signature canonicalization is fail-closed`,
+      );
+    }
+    i = end - 1;
+  }
 }
 
 // --------------------------------------------------------------------- //

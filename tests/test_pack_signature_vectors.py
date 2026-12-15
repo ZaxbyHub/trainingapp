@@ -69,6 +69,41 @@ def test_canonicalization_rejects_malformed_unicode(case):
         canonical_manifest_bytes(base64.b64decode(case["manifest_b64"]))
 
 
+@pytest.mark.parametrize("number", [b"9007199254740992", b"9007199254740993"])
+def test_canonicalization_rejects_unsafe_integers(number):
+    with pytest.raises(PackExtractError, match="unsafe integer"):
+        canonical_manifest_bytes(b'{"chunking":{"size":' + number + b"}}")
+
+
+def test_canonicalization_refuses_oversized_integer_and_invalid_utf8():
+    with pytest.raises(PackExtractError, match="not valid UTF-8 JSON"):
+        canonical_manifest_bytes(b'{"n":' + b"9" * 5000 + b"}")
+    with pytest.raises(PackExtractError, match="not valid UTF-8 JSON"):
+        canonical_manifest_bytes(b'{"name":"\xff"}')
+    with pytest.raises(PackExtractError, match="not valid UTF-8 JSON"):
+        canonical_manifest_bytes(b"\xef\xbb\xbf{}")
+
+
+def test_canonicalization_preserves_proto_key_and_refuses_fraction():
+    assert canonical_manifest_bytes(b'{"__proto__":{"x":1},"chunking":{"size":-0}}') == (
+        b'{"__proto__":{"x":1},"chunking":{"size":0}}'
+    )
+    with pytest.raises(PackExtractError, match="non-integer numbers"):
+        canonical_manifest_bytes(b'{"chunking":{"size":256.00000000000001}}')
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"chunking":{"size":256.0,"size":256}}',
+        b'{"signature":{"extension":1e0,"extension":1}}',
+    ],
+)
+def test_canonicalization_rejects_fractional_duplicate_members(raw):
+    with pytest.raises(PackExtractError, match="non-integer numbers"):
+        canonical_manifest_bytes(raw)
+
+
 def test_signature_value_accepts_the_88_character_boundary():
     vector = next(v for v in VECTORS["vectors"] if v["id"] == "valid-compact")
     assert len(vector["signature"]["value"]) == 88

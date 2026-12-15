@@ -338,6 +338,22 @@ def safe_extract_pack_zip(
     return tmp_root
 
 
+def _parse_manifest_integer(token: str) -> int:
+    # Check every lexical token, including values hidden by duplicate keys.
+    value = int(token)
+    if abs(value) > 9007199254740991:
+        raise ValueError(
+            "pack signature verification refuses unsafe integer numbers in pack.json"
+        )
+    return value
+
+
+def _refuse_manifest_non_integer(token: str) -> float:
+    raise ValueError(
+        "pack signature verification refuses non-integer numbers in pack.json"
+    )
+
+
 def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     """Canonical signature payload: pack.json with the signature block removed.
 
@@ -345,8 +361,8 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     C7 driver's accepted candidate): raw UTF-8 output (no \\uXXXX escapes),
     object keys recursively sorted at every depth, arrays preserving order,
     compact (",", ":") separators, and a FAIL-CLOSED refusal on any
-    non-integer number (the pack schema permits integers only, so a float
-    means the manifest is not canonicalizable).
+    non-integer or unsafe integer number (the pack schema permits integers
+    within JavaScript's safe range, so other values are not canonicalizable).
 
     `ensure_ascii=False` is what makes the trailing encode capable of failing on
     a lone surrogate, so the encode is inside the typed-refusal contract too
@@ -354,8 +370,13 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
     what turns an unhandled 500 on the install route into the documented 409.
     """
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8"),
+            parse_int=_parse_manifest_integer,
+            parse_float=_refuse_manifest_non_integer,
+            parse_constant=_refuse_manifest_non_integer,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
         raise PackExtractError(f"pack.json is not valid UTF-8 JSON: {error}") from error
     except RecursionError as error:
         # A pathologically nested manifest exhausts CPython's json recursion
@@ -378,9 +399,9 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
         raise PackExtractError(
             f"pack.json is nested deeper than the supported {MAX_MANIFEST_NESTING} levels"
         )
+    _refuse_non_integer_numbers(manifest)
     if "signature" in manifest:
         manifest = {key: value for key, value in manifest.items() if key != "signature"}
-    _refuse_non_integer_numbers(manifest)
     try:
         return json.dumps(
             manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -394,6 +415,10 @@ def canonical_manifest_bytes(manifest_bytes: bytes) -> bytes:
 def _refuse_non_integer_numbers(node: Any) -> None:
     if isinstance(node, bool):
         return
+    if isinstance(node, int) and abs(node) > 9007199254740991:
+        raise PackExtractError(
+            "pack signature verification refuses unsafe integer numbers in pack.json"
+        )
     if isinstance(node, float):
         raise PackExtractError(
             "pack signature verification refuses non-integer numbers in pack.json"

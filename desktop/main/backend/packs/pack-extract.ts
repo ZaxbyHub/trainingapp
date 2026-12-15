@@ -316,23 +316,23 @@ export function modelIdMatches(declared: string, expected: string): boolean {
 
 /**
  * Recursively sort object keys (arrays keep order); FAIL-CLOSED on
- * non-integer numbers — the pack schema only permits integer numerics, and a
+ * unsafe or non-integer numbers — the pack schema only permits integer numerics, and a
  * float is the one place Node/Python serialization could diverge, so a float
  * makes the signature unverifiable instead of mismatched.
  */
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
   }
-  if (typeof value === 'number' && !Number.isInteger(value)) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new PackManagerError(
-      `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
+      `manifest carries the unsafe or non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
   if (typeof value === 'string') assertValidUnicode(value);
@@ -363,8 +363,10 @@ function assertValidUnicode(value: string): void {
  */
 export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   let parsed: unknown;
+  let rawText: string;
   try {
-    parsed = JSON.parse(Buffer.from(manifestBytes).toString('utf8'));
+    rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(manifestBytes);
+    parsed = JSON.parse(rawText);
   } catch (error) {
     throw new PackManagerError(
       `signature canonicalization failed: manifest is not valid JSON: ${
@@ -375,9 +377,37 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new PackManagerError('signature canonicalization failed: manifest is not a JSON object');
   }
+  assertSafeIntegerTokens(rawText);
   const bare = { ...(parsed as Record<string, unknown>) };
   delete bare['signature'];
   return Buffer.from(JSON.stringify(sortKeysDeep(bare)), 'utf8');
+}
+
+/** JSON.parse loses number syntax before the signature payload is formed. */
+function assertSafeIntegerTokens(raw: string): void {
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char !== '-' && (char < '0' || char > '9')) continue;
+    let end = i + 1;
+    while (end < raw.length && /[0-9eE+.-]/.test(raw[end]!)) end += 1;
+    const token = raw.slice(i, end);
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(token) || !Number.isSafeInteger(Number(token))) {
+      throw new PackManagerError(
+        `manifest carries the unsafe or non-integer number ${token}; signature canonicalization is fail-closed`,
+      );
+    }
+    i = end - 1;
+  }
 }
 
 export interface SignatureVerification {

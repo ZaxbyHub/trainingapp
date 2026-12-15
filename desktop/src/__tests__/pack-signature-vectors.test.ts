@@ -92,4 +92,44 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
   it.each(data.canonical_rejected.map((c) => [c.id, c] as const))('rejects malformed Unicode %s', (_id, c) => {
     expect(() => canonicalManifestBytes(Buffer.from(c.manifest_b64, 'base64'))).toThrow(/unpaired surrogate/);
   });
+
+  it('accepts the safe integer boundary and rejects unsafe manifest integers', () => {
+    expect(() => canonicalManifestBytes(Buffer.from('{"chunking":{"size":9007199254740991}}'))).not.toThrow();
+    for (const value of ['9007199254740992', '9007199254740993', '256.0', '256.00000000000001', '2.56e2', '-0.0']) {
+      expect(() => canonicalManifestBytes(Buffer.from(`{"chunking":{"size":${value}}}`))).toThrow(
+        /unsafe or non-integer number/,
+      );
+    }
+  });
+
+  it('rejects numeric tokens hidden by duplicate JSON members', () => {
+    for (const raw of [
+      '{"chunking":{"size":256.0,"size":256}}',
+      '{"signature":{"extension":1e0,"extension":1}}',
+    ]) {
+      expect(() => canonicalManifestBytes(Buffer.from(raw))).toThrow(/unsafe or non-integer number/);
+    }
+  });
+
+  it('preserves __proto__ keys and ignores numeric-looking text inside strings', () => {
+    const raw = Buffer.from('{"__proto__":{"x":1},"note":"a\\\"1.5","chunking":{"size":-0}}');
+    expect(canonicalManifestBytes(raw).toString('utf8')).toBe(
+      '{"__proto__":{"x":1},"chunking":{"size":0},"note":"a\\\"1.5"}',
+    );
+  });
+
+  it('refuses malformed UTF-8 and a leading BOM', () => {
+    const malformed = Buffer.concat([Buffer.from('{"name":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+    const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{}')]);
+    expect(() => canonicalManifestBytes(malformed)).toThrow(/not valid JSON/);
+    expect(() => canonicalManifestBytes(bom)).toThrow(/not valid JSON/);
+  });
+
+  it('refuses a valid signature after a numeric token is changed to an equivalent fraction', () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const original = Buffer.from(valid.manifest_b64, 'base64').toString('utf8');
+    expect(original).toContain('"size":256');
+    const tampered = Buffer.from(original.replace('"size":256', '"size":256.0'));
+    expect(verifyPackSignature(tampered, valid.signature, valid.trusted).ok).toBe(false);
+  });
 });
