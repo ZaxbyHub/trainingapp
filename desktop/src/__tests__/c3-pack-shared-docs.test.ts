@@ -188,7 +188,7 @@ async function assertSharedDocSurvives(
     embedder: ctx.embedder,
     topK: 5,
   });
-  const hit = rows.find((row) => row.text.includes(SHARED_TEXT));
+  const hit = rows.find((row) => sharedChunksBefore.has(row.chunkId));
   expect(hit).toBeDefined();
   expect(hit?.packId).toBe('pack-b');
 }

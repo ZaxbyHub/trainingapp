@@ -39,7 +39,7 @@ export interface PackManifest {
   embedding: { model_id: string; dims: number; normalize: boolean };
   chunking: { strategy: string; size: number; overlap: number };
   docs: PackDocEntry[];
-  index?: { path: string; schema_version: number; sqlite_vec_version: string };
+  index?: { path: string; schema_version: number; sqlite_vec_version: string; sha256?: string };
   signature?: { algorithm?: string; value?: string; key_id?: string };
 }
 
@@ -166,7 +166,7 @@ export function validateManifestSchema(value: unknown): value is PackManifest {
     if (
       !isObject(index) ||
       !hasKeys(index, ['path', 'schema_version', 'sqlite_vec_version']) ||
-      !onlyKeys(index, ['path', 'schema_version', 'sqlite_vec_version']) ||
+      !onlyKeys(index, ['path', 'schema_version', 'sqlite_vec_version', 'sha256']) ||
       !isString(index.path) ||
       codePoints(index.path) < 1 ||
       !isInteger(index.schema_version) ||
@@ -176,6 +176,7 @@ export function validateManifestSchema(value: unknown): value is PackManifest {
     ) {
       return false;
     }
+    if ('sha256' in index && (!isString(index.sha256) || !SHA256_RE.test(index.sha256))) return false;
   }
   if ('signature' in value) {
     const signature = value.signature;

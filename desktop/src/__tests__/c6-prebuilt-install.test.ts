@@ -73,6 +73,15 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+async function refreshPackIndexDigest(packDir: string): Promise<void> {
+  const manifestPath = path.join(packDir, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    index: { sha256?: string };
+  };
+  manifest.index.sha256 = createHash('sha256').update(fs.readFileSync(path.join(packDir, 'index.sqlite'))).digest('hex');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+}
+
 interface SqlDb {
   prepare(sql: string): {
     run(...params: unknown[]): { changes: number | bigint };
@@ -174,6 +183,7 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       const { openStore, PackManager, HashEmbedder } = await loadModules();
       const packDir = await buildAndUnpackPack('c6-prebuilt', '1.0.0');
       injectShippedLink(packDir, 'slide-SHIPPED');
+      await refreshPackIndexDigest(packDir);
 
       const sourceCounts = (() => {
                 const Database = desktopRequire('better-sqlite3') as new (p: string) => {
@@ -293,6 +303,45 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
     });
     await expect(manager.install(packDir)).rejects.toThrow(PackManagerError);
     await expect(manager.install(packDir)).rejects.toThrow(/embedding_dims/);
+  });
+
+  itReal('refuses a modified signed prebuilt index before SQLite import', { timeout: 60_000 }, async () => {
+    const { openStore, PackManager, HashEmbedder, PackManagerError } = await loadModules();
+    const { generateKeyPairSync, sign, createHash } = await import('node:crypto');
+    const { canonicalManifestBytes } = await import('../../../packtool/build/pack-json.js');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const trustedPublicKey = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const packDir = await buildAndUnpackPack('c6-index-digest', '1.0.0');
+    const manifestPath = path.join(packDir, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    const indexPath = path.join(packDir, 'index.sqlite');
+    const indexBytes = fs.readFileSync(indexPath);
+    const index = manifest['index'] as { sha256?: string };
+    expect(index.sha256).toBe(createHash('sha256').update(indexBytes).digest('hex'));
+    manifest['signature'] = {
+      algorithm: 'ed25519',
+      key_id: 'c6-index-key',
+      value: sign(null, canonicalManifestBytes(Buffer.from(JSON.stringify(manifest, null, 2) + '\n')), privateKey).toString('base64'),
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    fs.writeFileSync(indexPath, Buffer.concat([indexBytes, Buffer.from('tampered')]));
+
+    const root = makeTempDir('c6-ws-');
+    const store = openStore({ dbPath: path.join(root, 'store.db'), dims: 384 });
+    openStores.push(store);
+    const manager = new PackManager({
+      store,
+      embedder: new HashEmbedder({ dims: 384 }),
+      packsRoot: path.join(root, 'packs'),
+      repoRoot: REPO_ROOT,
+      packsSecurity: {
+        embeddingModelId: 'hash',
+        requireSignature: true,
+        trustedKeys: [{ key_id: 'c6-index-key', public_key: trustedPublicKey }],
+      },
+    });
+    await expect(manager.install(packDir)).rejects.toThrow(PackManagerError);
+    await expect(manager.install(packDir)).rejects.toThrow(/prebuilt index sha256 mismatch/);
   });
 
   itReal('refuses a prebuilt pack from a different embedding space over a non-empty store', { timeout: 60_000 }, async () => {
@@ -449,6 +498,8 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       } finally {
         indexDb.close();
       }
+
+      await refreshPackIndexDigest(packDir);
 
       const spy = new HashEmbedder({ dims: 384 });
       let embedCalls = 0;
@@ -646,6 +697,7 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       } finally {
         indexDb.close();
       }
+      await refreshPackIndexDigest(packDir);
       const root = makeTempDir('c6-ws-');
       const store = openStore({ dbPath: path.join(root, 'store.db'), dims: 384 });
       openStores.push(store);
@@ -684,6 +736,7 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       } finally {
         indexDb.close();
       }
+      await refreshPackIndexDigest(packDir);
       const root = makeTempDir('c6-ws-');
       const store = openStore({ dbPath: path.join(root, 'store.db'), dims: 384 });
       openStores.push(store);

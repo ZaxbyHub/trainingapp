@@ -196,7 +196,7 @@ interface PackManifest {
   chunking: { strategy?: string; size?: number; overlap?: number };
   docs: PackManifestDoc[];
   supersedes?: string[];
-  index?: { path: string; schema_version: number; sqlite_vec_version: string };
+  index?: { path: string; schema_version: number; sqlite_vec_version: string; sha256?: string };
   signature?: unknown;
 }
 
@@ -237,6 +237,22 @@ export function normalizeText(text: string): string {
 
 export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** Hash large prebuilt indexes with fixed memory before opening their SQLite bytes. */
+function sha256FileSync(file: string): string {
+  const handle = fs.openSync(file, 'r');
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    let count: number;
+    while ((count = fs.readSync(handle, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, count));
+    }
+  } finally {
+    fs.closeSync(handle);
+  }
+  return hash.digest('hex');
 }
 
 /** ADR-0004 chunk identity; the ':' separators are part of the formula. */
@@ -761,11 +777,9 @@ export class PackManager {
         for (const row of outgoing) {
           this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
         }
-        // A retained doc may still have links owned by an outgoing pack. Move
-        // those links (and docs.pack_id) to a surviving active claimant before
-        // the pack-wide cleanup below deletes every link still attributed to it.
-        // Limit this to removed/changed outgoing docs so incoming docs keep
-        // their authoritative links and are handled by the normal write path.
+        // Reconcile only docs.pack_id for retained docs. Links preserve their
+        // publisher attribution and the pack-wide cleanup below removes only
+        // links published by outgoing pack versions.
         for (const docId of retainedOutgoingDocIds) {
           this.reconcileDocPackOwnerLocked(docId);
         }
@@ -1009,6 +1023,11 @@ export class PackManager {
     // exists to refuse). The claimant-scoped deletes below release this
     // pack's claims; docs another claimant holds keep their content.
     this.inTransaction(() => {
+      // Make rows being removed invisible to owner reconciliation before it
+      // selects a surviving active claimant for shared documents.
+      for (const { row } of docMaps) {
+        this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
+      }
       for (const { row, docs } of docMaps) {
         for (const info of Object.values(docs)) {
           if (!remainingActiveDocIds.has(info.doc_id)) {
@@ -1016,10 +1035,9 @@ export class PackManager {
           }
         }
       }
-      // `docs.pack_id` and `links.pack_id` are scalar attribution fields, but
-      // doc_claims can retain a shared doc for another active pack or the
-      // user. Re-home each affected live doc before the pack-wide link cleanup
-      // below so links belonging to a surviving claimant are not deleted.
+      // doc_claims can retain shared content after this pack is removed.
+      // Reconcile docs.pack_id independently; links remain attributed to their
+      // publishers and only this pack's links are removed below.
       const affectedDocIds = new Set(
         docMaps.flatMap(({ docs }) => Object.values(docs).map((info) => info.doc_id)),
       );
@@ -1037,9 +1055,8 @@ export class PackManager {
       });
     });
     // Best-effort managed-dir removal AFTER the rows are gone: collect every
-    // failure and throw ONE error listing them, disclosing the retry
-    // semantics (the registry rows are already deleted, so a retry reports
-    // nothing installed; the next install of the same pack clears residue).
+    // failure and throw ONE error listing them. The registry rows are already
+    // deleted, so cleanup must be performed manually at the reported path.
     const failedDirs: string[] = [];
     for (const { row } of docMaps) {
       if (row.install_path !== null) {
@@ -1055,7 +1072,7 @@ export class PackManager {
     if (failedDirs.length > 0) {
       throw new PackManagerError(
         `removed ${rows.length} pack row(s) but failed to delete managed dir(s): ${failedDirs.join('; ')}; ` +
-          'a retry reports nothing installed and the next install of the same pack heals the residue',
+          'the registry rows are already removed; after closing any process holding these paths, remove the listed managed directories manually',
       );
     }
     return rows.length;
@@ -1215,7 +1232,7 @@ export class PackManager {
     // enabled, a pack without a valid trusted ed25519 signature over the
     // canonical manifest bytes is refused; unsigned installs stay fine when
     // the policy is off (the default).
-    if (!options.activation && this.packsSecurity.requireSignature) {
+    if (this.packsSecurity.requireSignature) {
       const verification = verifyPackSignature(raw, manifest.signature, this.packsSecurity.trustedKeys);
       if (!verification.ok) {
         throw new PackManagerError(
@@ -1406,7 +1423,14 @@ export class PackManager {
     if (storedChunkCount.n > 0 && !(storedModel?.value ?? '').trim()) {
       throw new PackManagerError('populated library has no embedding model stamp; clear and rebuild the library before installing a pack');
     }
-    if (storedChunkCount.n > 0 && !modelSpaceMatches(storedModel?.value ?? '', incomingModel)) {
+    // Once vectors are populated, a bare stamp cannot establish which qualified
+    // namespace produced them. Require the complete persisted identity to match;
+    // basename aliases remain valid only between an incoming manifest and its
+    // own prebuilt index, before comparing that pack to the live store.
+    if (
+      storedChunkCount.n > 0 &&
+      (storedModel?.value ?? '').trim().toLowerCase() !== incomingModel.trim().toLowerCase()
+    ) {
       throw new PackManagerError(`embedding model '${incomingModel}' does not match the populated store model '${storedModel?.value ?? ''}'`);
     }
   }
@@ -1464,10 +1488,10 @@ export class PackManager {
     return 'deleted';
   }
 
-  /** Keep scalar doc/link ownership aligned with surviving active claims.
+  /** Keep scalar document ownership aligned with surviving active claims.
    * Inactive pack versions have no doc_claims row: deactivation releases the
    * old version's claim and activation adds the selected version's claims in
-   * the same transaction. */
+   * the same transaction. Link attribution remains tied to its publisher. */
   private reconcileDocPackOwnerLocked(docId: string): void {
     const doc = this.stmt('SELECT pack_id FROM docs WHERE id = ?').get(docId) as
       | { pack_id: string | null }
@@ -1482,11 +1506,9 @@ export class PackManager {
       : (activePackOwners[0]?.id ?? null);
 
     this.stmt('UPDATE docs SET pack_id = ? WHERE id = ?').run(owner, docId);
-    // Keep imported link scores/ranks/timestamps intact; only their declared
-    // source-pack owner changes. The schema permits NULL for user-only docs.
-    this.stmt(
-      'UPDATE links SET pack_id = ? WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)',
-    ).run(owner, docId);
+    // Link attribution records which pack published each link. Keep it
+    // independent from docs.pack_id: the lifecycle caller removes links for a
+    // departing pack, while links published by a surviving claimant stay put.
   }
 
   /**
@@ -1686,6 +1708,12 @@ export class PackManager {
    * under a different model must never silently mix embedding spaces (an
    * empty store adopts the pack's model). */
   private readPrebuiltIndex(indexPath: string, manifest: PackManifest): ImportedPrebuilt {
+    if (this.packsSecurity.requireSignature && manifest.index?.sha256 === undefined) {
+      throw new PackManagerError('signed prebuilt index requires index.sha256 in the signed manifest');
+    }
+    if (manifest.index?.sha256 !== undefined && sha256FileSync(indexPath) !== manifest.index.sha256) {
+      throw new PackManagerError('prebuilt index sha256 mismatch: index bytes differ from the manifest');
+    }
     const { IndexDatabase, indexSqliteVec } = loadNativeIndexAddons();
     const db = new IndexDatabase(indexPath, { readonly: true });
     try {

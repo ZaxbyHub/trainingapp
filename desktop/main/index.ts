@@ -1307,7 +1307,26 @@ export function bootstrap(): void {
         app.quit();
         return;
       }
-      registerAppProtocol({ root, packsDir: resolvePacksRoot() });
+      // Sidecar mode has no main-process SQLite handle and retains the legacy
+      // literal version directory route. Node mode uses the committed pack
+      // registry; a missing row must not fall back to an old generation path.
+      const lookupInstalledPackPath = backendHost?.mode === 'sidecar'
+        ? undefined
+        : (packId: string, version: string): string | null => {
+          const store = getCurrentStore();
+          if (store === null) return null;
+          const row = store.db.prepare(
+            'SELECT install_path FROM packs WHERE id = ? AND version = ?',
+          ).get(packId, version) as { install_path?: unknown } | undefined;
+          return typeof row?.install_path === 'string' && row.install_path.length > 0
+            ? row.install_path
+            : null;
+        };
+      registerAppProtocol({
+        root,
+        packsDir: resolvePacksRoot(),
+        ...(lookupInstalledPackPath === undefined ? {} : { lookupInstalledPackPath }),
+      });
     }
     createMainWindow();
   }).catch((err: unknown) => {

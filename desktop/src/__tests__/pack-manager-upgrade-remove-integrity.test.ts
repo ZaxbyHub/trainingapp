@@ -26,6 +26,7 @@
 // The packs are REAL packs built by the packtool CLI (hash embedder: no model
 // weights, no network), unpacked to a folder the PackManager installs from.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -267,6 +268,22 @@ function withIndexDb<T>(packDir: string, body: (db: IndexDb) => T): T {
   }
 }
 
+/** Keep the manifest's index digest valid after intentional fixture mutations. */
+function restampIndexDigest(packDir: string): void {
+  const manifestPath = path.join(packDir, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    index?: { path?: string; sha256?: string };
+  };
+  if (manifest.index === undefined || typeof manifest.index.path !== 'string') {
+    throw new Error('pack manifest has no prebuilt index path to restamp');
+  }
+  const indexPath = path.resolve(packDir, manifest.index.path);
+  const packRoot = `${path.resolve(packDir)}${path.sep}`;
+  if (!indexPath.startsWith(packRoot)) throw new Error('pack index path escapes the fixture directory');
+  manifest.index.sha256 = createHash('sha256').update(fs.readFileSync(indexPath)).digest('hex');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+}
+
 /** Ship one link row inside the pack's prebuilt index. */
 function injectShippedLink(packDir: string, slideId: string): void {
   withIndexDb(packDir, (db) => {
@@ -277,6 +294,7 @@ function injectShippedLink(packDir: string, slideId: string): void {
       'INSERT INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(chunk.id, slideId, pack?.id ?? null, 0.9, 1, '2026-12-13T00:00:00.000Z');
   });
+  restampIndexDigest(packDir);
 }
 
 /** Rewrite the model stamp inside the pack's prebuilt index. */
@@ -284,6 +302,7 @@ function tamperIndexModel(packDir: string, modelId: string): void {
   withIndexDb(packDir, (db) => {
     db.prepare("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(modelId);
   });
+  restampIndexDigest(packDir);
 }
 
 function tamperManifestModel(packDir: string, modelId: string): void {
@@ -313,6 +332,7 @@ function tamperShippedLink(
       row.slide_id,
     );
   });
+  restampIndexDigest(packDir);
 }
 
 /** Remove the model stamp from the pack's prebuilt index entirely. */
@@ -320,6 +340,7 @@ function removeIndexModel(packDir: string): void {
   withIndexDb(packDir, (db) => {
     db.prepare("DELETE FROM meta WHERE key = 'embedding_model_id'").run();
   });
+  restampIndexDigest(packDir);
 }
 
 function count(db: SqlDb, sql: string, ...params: unknown[]): number {
@@ -1076,19 +1097,25 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
-    '[AC2] a prebuilt install accepts a canonically equal model id over a populated store',
+    '[PR455/#411] a qualified prebuilt alias is refused by a populated bare-stamped store',
     { timeout: 120_000 },
     async () => {
       const { root, store, db } = await openWorkspace();
       const manager = await makeManager(store, root, 'hash');
       await manager.install(await buildAndUnpackPack('ac2-canon-base', '1.0.0', 'ac2 canonical base'));
-      const before = count(db, 'SELECT COUNT(*) AS n FROM chunks');
+      const before = {
+        docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
+        chunks: count(db, 'SELECT COUNT(*) AS n FROM chunks'),
+        packs: count(db, 'SELECT COUNT(*) AS n FROM packs'),
+      };
       const pack = await buildAndUnpackPack('ac2-canon-over', '1.0.0', 'ac2 canonical over');
-      // The store holds 'hash'; the index declares the same model in its
-      // canonical basename form — an EXACT string comparison would refuse it.
+      // The index's qualified namespace cannot be inferred from a populated
+      // store that records only the bare physical model name.
       tamperIndexModel(pack, 'BAAI/hash');
-      await expect(manager.install(pack)).resolves.toBeDefined();
-      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(before);
+      await expect(manager.install(pack)).rejects.toThrow(/embedding model/i);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBe(before.docs);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(before.chunks);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs);
       const model = db
         .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
         .get() as { value: string };
@@ -1122,7 +1149,7 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
-    '[PR455/#411] a qualified prebuilt alias preserves a populated bare store stamp',
+    '[PR455/#411] a qualified prebuilt model cannot claim provenance for a populated bare store',
     { timeout: 120_000 },
     async () => {
       const { root, store, db } = await openWorkspace();
@@ -1142,16 +1169,16 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       const qualifiedAlias = await buildAndUnpackPack('ac2-qualified-alias', '1.0.0', 'qualified alias');
       tamperIndexModel(qualifiedAlias, 'org-a/hash');
       tamperManifestModel(qualifiedAlias, 'org-a/hash');
-      await expect(manager.install(qualifiedAlias)).resolves.toBeDefined();
+      await expect(manager.install(qualifiedAlias)).rejects.toThrow(/embedding model/i);
       expect(stamp()).toBe('hash');
-      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBeGreaterThan(before.docs);
-      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(before.chunks);
-      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs + 1);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBe(before.docs);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(before.chunks);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs);
     },
   );
 
   itReal(
-    '[AC2] bare rebuild and prebuilt aliases retain qualified store provenance',
+    '[PR455/#411] populated qualified provenance rejects bare and foreign namespace packs',
     { timeout: 120_000 },
     async () => {
       const { root, store, db } = await openWorkspace();
@@ -1166,11 +1193,11 @@ describe('AC2 embedding-model gates (issue #411)', () => {
 
       const rebuildAlias = await buildAndUnpackPack('ac2-bare-rebuild', '1.0.0', 'bare rebuild alias');
       stripIndex(rebuildAlias);
-      await manager.install(rebuildAlias);
+      await expect(manager.install(rebuildAlias)).rejects.toThrow(/embedding model/i);
       expect(stamp()).toBe('org-a/hash');
 
       const prebuiltAlias = await buildAndUnpackPack('ac2-bare-prebuilt', '1.0.0', 'bare prebuilt alias');
-      await manager.install(prebuiltAlias);
+      await expect(manager.install(prebuiltAlias)).rejects.toThrow(/embedding model/i);
       expect(stamp()).toBe('org-a/hash');
       const before = {
         docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
@@ -1268,6 +1295,41 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       ).toEqual(protectedLink);
       expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', 'ac2-link-foreign-chunk')).toBe(0);
       expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', 'ac2-link-foreign-pack')).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455/#411] removing a pack deletes its links without reassigning another pack’s links',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packA = await buildAndUnpackPack('ac2-link-a', '1.0.0', 'shared link ownership');
+      injectShippedLink(packA, 'a-published-slide');
+      await manager.install(packA);
+      const packB = await buildAndUnpackPack('ac2-link-b', '1.0.0', 'shared link ownership');
+      injectShippedLink(packB, 'b-published-slide');
+      await manager.install(packB);
+
+      const sharedChunk = db.prepare('SELECT id FROM chunks LIMIT 1').get() as { id: string };
+      // Both packs publish a link over shared content. Writing B's identical
+      // chunk replaces the earlier chunk rows, so seed the two valid publisher
+      // attributions together to exercise only the lifecycle ownership rule.
+      db.prepare(
+        'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(sharedChunk.id, 'a-published-slide', 'ac2-link-a', 0.8, 1, '2026-12-14T00:00:00Z');
+      db.prepare(
+        'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(sharedChunk.id, 'b-published-slide', 'ac2-link-b', 0.9, 1, '2026-12-14T00:00:00Z');
+
+      expect(await manager.remove('ac2-link-a')).toBe(1);
+      expect(
+        db.prepare("SELECT pack_id FROM links WHERE slide_id = 'a-published-slide'").get(),
+      ).toBeUndefined();
+      expect(
+        db.prepare("SELECT pack_id FROM links WHERE slide_id = 'b-published-slide'").get(),
+      ).toEqual({ pack_id: 'ac2-link-b' });
+      expect(db.prepare('SELECT pack_id FROM docs LIMIT 1').get()).toEqual({ pack_id: 'ac2-link-b' });
     },
   );
 

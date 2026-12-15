@@ -425,6 +425,21 @@ describe('e5 update channels (issue #88)', () => {
       ),
     ).toEqual({ ok: true });
 
+    const unpaddedSignature = validSignature.replace(/=+$/, '');
+    expect(unpaddedSignature).toHaveLength(86);
+    expect(Buffer.from(unpaddedSignature, 'base64')).toHaveLength(64);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: { algorithm: 'ed25519', key_id: trusted.keyId, value: unpaddedSignature },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
+
     const oversizedBase64 = 'A'.repeat(92);
     expect(Buffer.from(oversizedBase64, 'base64')).toHaveLength(69);
     expect(

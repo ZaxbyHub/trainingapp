@@ -66,6 +66,7 @@ export interface PackIndexEntry {
   path: string;
   schema_version: number;
   sqlite_vec_version: string;
+  sha256?: string;
 }
 
 export interface PackManifest {
@@ -125,6 +126,7 @@ export function serializePackJson(manifest: PackManifest): string {
             path: manifest.index.path,
             schema_version: manifest.index.schema_version,
             sqlite_vec_version: manifest.index.sqlite_vec_version,
+            ...(manifest.index.sha256 !== undefined ? { sha256: manifest.index.sha256 } : {}),
           },
         }
       : {}),
@@ -641,7 +643,7 @@ export function validatePackManifest(value: unknown): ManifestProblems {
     } else {
       const idx = index as Record<string, unknown>;
       for (const key of Object.keys(idx)) {
-        if (!['path', 'schema_version', 'sqlite_vec_version'].includes(key)) add(`index has unknown field "${key}"`);
+        if (!['path', 'schema_version', 'sqlite_vec_version', 'sha256'].includes(key)) add(`index has unknown field "${key}"`);
       }
       if (typeof idx['path'] !== 'string' || (idx['path'] as string).length === 0) {
         add('index.path is missing or empty');
@@ -659,6 +661,9 @@ export function validatePackManifest(value: unknown): ManifestProblems {
       }
       if (typeof idx['sqlite_vec_version'] !== 'string' || (idx['sqlite_vec_version'] as string).length === 0) {
         add('index.sqlite_vec_version is missing or empty');
+      }
+      if (idx['sha256'] !== undefined && (typeof idx['sha256'] !== 'string' || !/^[0-9a-f]{64}$/u.test(idx['sha256']))) {
+        add('index.sha256 must be a lowercase SHA-256 hex digest');
       }
     }
   }

@@ -76,6 +76,10 @@ function makeWorkspace(
 
   const stagedPack = path.join(root, 'manifest-root', 'packs', 'bundled-min-1.0.0');
   fs.cpSync(FIXTURE_PACK, stagedPack, { recursive: true });
+  const packJsonPath = path.join(stagedPack, 'pack.json');
+  const packJson = JSON.parse(fs.readFileSync(packJsonPath, 'utf8')) as { embedding: { model_id: string } };
+  packJson.embedding.model_id = 'hash';
+  fs.writeFileSync(packJsonPath, JSON.stringify(packJson, null, 2));
 
   const manifestPath = path.join(root, 'manifest-root', 'manifest.json');
   const manifest = {

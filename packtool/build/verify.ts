@@ -180,7 +180,7 @@ export async function verifyPack(packPath: string, options?: VerifyOptions): Pro
       embedding: { model_id: string; dims: number; normalize: boolean };
       chunking: { strategy: string; size: number; overlap: number };
       docs: Array<{ path: string; sha256: string; title: string; mime: string }>;
-      index?: { path: string; schema_version: number; sqlite_vec_version: string };
+      index?: { path: string; schema_version: number; sqlite_vec_version: string; sha256?: string };
     };
 
     // Issue #75 C5 (was #73 AC5's advisory warning): when the installing
@@ -265,6 +265,18 @@ export async function verifyPack(packPath: string, options?: VerifyOptions): Pro
       let db: ReadonlyDatabase | null = null;
       try {
         if (indexFile === undefined) throw new Error('entry could not be materialized');
+        if (options?.requireSignature === true && pack.index?.sha256 === undefined) {
+          problems.push(`${indexPath}: a signed prebuilt index requires index.sha256`);
+          return { ok: false, problems, warnings, docs: pack.docs.length };
+        }
+        if (pack.index?.sha256 !== undefined) {
+          const hash = createHash('sha256');
+          for await (const bytes of fs.createReadStream(indexFile)) hash.update(bytes);
+          if (hash.digest('hex') !== pack.index.sha256) {
+            problems.push(`${indexPath}: sha256 mismatch (prebuilt index was modified)`);
+            return { ok: false, problems, warnings, docs: pack.docs.length };
+          }
+        }
         db = new Database(indexFile, { readonly: true });
         sqliteVec.load(db);
         const meta = (key: string): string | undefined => {
