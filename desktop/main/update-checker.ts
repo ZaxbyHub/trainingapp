@@ -277,6 +277,9 @@ export function verifyFeedEntrySignature(
   if (trusted === undefined) {
     return { ok: false, detail: `signature key_id '${signature.key_id}' is not in the trusted set` };
   }
+  if (signature.value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let signatureBytes: Buffer;
   try {
     signatureBytes = Buffer.from(signature.value, 'base64');

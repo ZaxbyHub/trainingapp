@@ -88,16 +88,23 @@ async function loadModules() {
 interface DocSpec {
   path: string;
   text: string;
+  extra?: Record<string, unknown>;
 }
 
 /** Build a folder-form pack with the fixture manifest shape; shared bytes
  * across two packs reproduce AC1's shared-document state. */
-function makePackDir(root: string, packId: string, version: string, docs: DocSpec[]): string {
+function makePackDir(
+  root: string,
+  packId: string,
+  version: string,
+  docs: DocSpec[],
+  sourceClass: 'bundled' | 'training' = 'bundled',
+): string {
   const dir = path.join(root, `${packId}-${version}`);
   const entries = docs.map((doc, index) => {
     const abs = path.join(dir, ...doc.path.split('/'));
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, JSON.stringify({ text: doc.text }, null, 2), 'utf8');
+    fs.writeFileSync(abs, JSON.stringify({ text: doc.text, ...doc.extra }, null, 2), 'utf8');
     return {
       path: doc.path,
       sha256: createHash('sha256').update(fs.readFileSync(abs)).digest('hex'),
@@ -113,8 +120,8 @@ function makePackDir(root: string, packId: string, version: string, docs: DocSpe
         name: `Pack ${packId}`,
         version,
         published_at: '2026-09-16T00:00:00Z',
-        source_class: 'bundled',
-        embedding: { model_id: 'bge-small-en-v1.5', dims: 8, normalize: true },
+        source_class: sourceClass,
+        embedding: { model_id: 'hash', dims: 8, normalize: true },
         chunking: { strategy: 'fixed-words', size: 256, overlap: 100 },
         docs: entries,
       },
@@ -138,6 +145,7 @@ async function makeWorkspace(prefix: string) {
     embedder,
     packsRoot: path.join(root, 'packs'),
     repoRoot: REPO_ROOT,
+    packsSecurity: { embeddingModelId: 'hash' },
   });
   return { root, store, manager, embedder, hybridRetrieve, db: store.db as unknown as SqlDb };
 }
@@ -186,6 +194,51 @@ async function assertSharedDocSurvives(
 }
 
 describe('c3 shared documents across packs (issue #278)', () => {
+  itReal('removing the first claimant preserves shared document slide links under B', async () => {
+    const ctx = await makeWorkspace('c3-shared-links-remove-');
+    await ctx.manager.install(
+      makePackDir(
+        ctx.root,
+        'training-slides',
+        '1.0.0',
+        [{
+          path: 'docs/slide-001-shared-fixture.json',
+          text: SHARED_TEXT,
+          extra: { fixture: 'training-slide' },
+        }],
+        'training',
+      ),
+    );
+    await ctx.manager.install(makePackDir(ctx.root, 'pack-a', '1.0.0', [{ path: 'docs/shared.json', text: SHARED_TEXT }]));
+    await ctx.manager.install(makePackDir(ctx.root, 'pack-b', '1.0.0', [{ path: 'docs/shared.json', text: SHARED_TEXT }]));
+    const chunksBefore = sharedChunkIds(ctx.db);
+    const sharedChunkId = [...chunksBefore][0]!;
+    const linksBefore = ctx.db
+      .prepare('SELECT slide_id, pack_id FROM links WHERE chunk_id = ?')
+      .all(sharedChunkId) as Array<{ slide_id: string; pack_id: string | null }>;
+    expect(linksBefore).toHaveLength(1);
+    expect(linksBefore[0]?.pack_id).toBe('pack-a');
+
+    await ctx.manager.remove('pack-a');
+
+    await assertSharedDocSurvives(ctx, chunksBefore);
+    const linksAfter = ctx.db
+      .prepare('SELECT slide_id, pack_id FROM links WHERE chunk_id = ?')
+      .all(sharedChunkId) as Array<{ slide_id: string; pack_id: string | null }>;
+    expect(linksAfter).toEqual([{ slide_id: linksBefore[0]?.slide_id, pack_id: 'pack-b' }]);
+
+    // A later pack activation recomputes these links from docs.pack_id; the
+    // transferred owner must therefore stay aligned with B for future writes.
+    await ctx.manager.install(
+      makePackDir(ctx.root, 'pack-b', '2.0.0', [{ path: 'docs/shared.json', text: SHARED_TEXT }]),
+    );
+    await assertSharedDocSurvives(ctx, chunksBefore);
+    const linksAfterRecompute = ctx.db
+      .prepare('SELECT slide_id, pack_id FROM links WHERE chunk_id = ?')
+      .all(sharedChunkId) as Array<{ slide_id: string; pack_id: string | null }>;
+    expect(linksAfterRecompute).toEqual([{ slide_id: linksBefore[0]?.slide_id, pack_id: 'pack-b' }]);
+  });
+
   itReal('remove A keeps the shared doc claimed by B', async () => {
     const ctx = await makeWorkspace('c3-shared-remove-');
     await ctx.manager.install(makePackDir(ctx.root, 'pack-a', '1.0.0', [{ path: 'docs/shared.json', text: SHARED_TEXT }]));
@@ -264,6 +317,27 @@ describe('c3 shared documents across packs (issue #278)', () => {
       ]),
     );
     const chunksBefore = sharedChunkIds(ctx.db);
+    const sharedChunkId = [...chunksBefore][0]!;
+    const retainedLink = {
+      chunk_id: sharedChunkId,
+      slide_id: 'shared-upgrade-fixture',
+      pack_id: 'pack-a',
+      score: 0.91,
+      rank: 2,
+      computed_at: '2026-12-14T00:00:00.000Z',
+    };
+    ctx.db
+      .prepare(
+        'INSERT INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        retainedLink.chunk_id,
+        retainedLink.slide_id,
+        retainedLink.pack_id,
+        retainedLink.score,
+        retainedLink.rank,
+        retainedLink.computed_at,
+      );
 
     const result = await ctx.manager.install(
       makePackDir(ctx.root, 'pack-a', '2.0.0', [
@@ -275,6 +349,15 @@ describe('c3 shared documents across packs (issue #278)', () => {
     // so the delete-before-reingest must not report it.
     expect(result.replacedDocIds).not.toContain(SHARED_SHA);
     await assertSharedDocSurvives(ctx, chunksBefore);
+    expect(
+      (ctx.db.prepare('SELECT pack_id FROM docs WHERE sha256 = ?').get(SHARED_SHA) as { pack_id: string | null })
+        .pack_id,
+    ).toBe('pack-b');
+    expect(
+      ctx.db
+        .prepare('SELECT chunk_id, slide_id, pack_id, score, rank, computed_at FROM links WHERE chunk_id = ?')
+        .all(sharedChunkId),
+    ).toEqual([{ ...retainedLink, pack_id: 'pack-b' }]);
     const aRows = ctx.db
       .prepare('SELECT version, active FROM packs WHERE id = ? ORDER BY version')
       .all('pack-a') as Array<{ version: string; active: number }>;

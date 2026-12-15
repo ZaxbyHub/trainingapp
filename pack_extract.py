@@ -449,6 +449,10 @@ def verify_pack_signature(
     value = signature.get("value")
     if not isinstance(value, str) or not value:
         raise PackExtractError("pack signature value is missing or not a string")
+    if len(value) > 88:
+        raise PackExtractError(
+            "pack signature value is not valid base64: value exceeds 88 characters"
+        )
     try:
         signature_value = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
@@ -491,12 +495,20 @@ def check_signature_gate(
     verify_pack_signature(manifest_bytes, signature, limits.trusted_keys)
 
 
+_MODEL_ID_TRIM_CHARS = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def canonical_model_id(model_id: str) -> str:
     """Canonical embedding-model identity: the basename after the last '/',
     case-folded. packtool stamps basenames; the Python default
     'BAAI/bge-small-en-v1.5' and manifests declaring 'bge-small-en-v1.5' then
     agree without weakening the gate."""
-    return model_id.rsplit("/", 1)[-1].strip().lower()
+    # Match JavaScript trim(), including U+FEFF and excluding Python-only
+    # whitespace such as U+0085, before comparing with the TypeScript twins.
+    return model_id.rsplit("/", 1)[-1].strip(_MODEL_ID_TRIM_CHARS).lower()
 
 
 def model_id_matches(declared: str, current: str) -> bool:

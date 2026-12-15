@@ -202,7 +202,12 @@ export async function verifyEd25519(
   signature: Uint8Array,
   spkiBase64: string,
 ): Promise<{ ok: boolean; keyType: string | null; error?: string }> {
-  const der = decodeBase64Strict(spkiBase64);
+  let der: Uint8Array;
+  try {
+    der = decodeBase64Strict(spkiBase64);
+  } catch {
+    return { ok: false, keyType: null };
+  }
   const keyType = spkiKeyType(der);
   if (keyType !== 'ed25519') return { ok: false, keyType };
   try {
@@ -256,6 +261,9 @@ export async function verifyPackSignature(
   const value = block['value'];
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
+  }
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
   }
   let sig: Uint8Array;
   try {

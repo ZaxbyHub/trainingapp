@@ -274,6 +274,9 @@ export async function verifyFeedEntrySignature(entry: FeedVersionEntry, trustedK
     return { ok: false, detail: `signature key_id '${signature.key_id}' is not in the trusted set` };
   }
   const message = new TextEncoder().encode(entry.sha256.toLowerCase());
+  if (signature.value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let signatureBytes: Uint8Array;
   try {
     signatureBytes = decodeBase64Strict(signature.value);

@@ -39,6 +39,12 @@ describe('c3 pack parity (issue #70 AC1, Node leg)', () => {
       return;
     }
     expect(fs.existsSync(path.join(fixture, 'pack.json'))).toBe(true);
+    const manifestPath = path.join(fixture, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      embedding?: { model_id?: string };
+    };
+    if (manifest.embedding !== undefined) manifest.embedding.model_id = 'hash';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
     const { openStore } = await import('../../main/backend/store/sqlite-store.js');
     const { PackManager } = await import('../../main/backend/store/pack-manager.js');
@@ -52,6 +58,7 @@ describe('c3 pack parity (issue #70 AC1, Node leg)', () => {
         embedder: new HashEmbedder(), // store default dims; ids never depend on vectors
         packsRoot: path.join(root, 'packs'),
         repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
       });
       const result = await manager.install(fixture);
       expect(result.docsInstalled).toBeGreaterThan(0);

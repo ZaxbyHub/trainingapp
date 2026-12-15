@@ -401,6 +401,7 @@ describePackManager(() => {
       embedder: new HashEmbedder({ dims: 8 }),
       packsRoot: path.join(root, 'packs'),
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     return { root, store, manager };
   }
@@ -408,6 +409,12 @@ describePackManager(() => {
   function copyFixture(root: string, name: string, destName = name): string {
     const dest = path.join(root, destName);
     fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
+    const manifestPath = path.join(dest, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    manifest.embedding.model_id = 'hash';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     return dest;
   }
 

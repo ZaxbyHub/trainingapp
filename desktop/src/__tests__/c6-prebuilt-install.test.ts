@@ -248,6 +248,12 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
     // The shipped versioned fixture carries no index block (C3's own fixture).
     const plainDir = makeTempDir('c6-plain-');
     fs.cpSync(path.join(FIXTURES, 'versioned-a-1.0.0'), plainDir, { recursive: true });
+    const manifestPath = path.join(plainDir, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    manifest.embedding.model_id = 'hash';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
     const spy = new HashEmbedder({ dims: 8 });
     let embedCalls = 0;
@@ -265,6 +271,7 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       embedder: spy,
       packsRoot: path.join(root, 'packs'),
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     await manager.install(plainDir);
     expect(embedCalls).toBeGreaterThan(0);

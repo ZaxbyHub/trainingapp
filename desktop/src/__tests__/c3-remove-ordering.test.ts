@@ -75,9 +75,16 @@ describe('c3 remove ordering: rows before managed dirs (issue #278)', () => {
       embedder: new embedderMod.HashEmbedder({ dims: 8 }),
       packsRoot,
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     const fixture = path.join(root, 'fixture-copy');
     fs.cpSync(path.join(FIXTURES, 'versioned-a-1.0.0'), fixture, { recursive: true });
+    const manifestPath = path.join(fixture, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    manifest.embedding.model_id = 'hash';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     await manager.install(fixture);
     const db = store.db as unknown as SqlDb;
     expect((db.prepare('SELECT COUNT(*) AS n FROM packs').get() as { n: number }).n).toBe(1);

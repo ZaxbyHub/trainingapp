@@ -349,6 +349,9 @@ export function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
     return { ok: false, detail: 'signature value is not valid base64' };
   }
@@ -521,7 +524,11 @@ export function validatePackManifest(value: unknown): ManifestProblems {
   if (typeof manifest['id'] !== 'string' || !PACK_ID_PATTERN.test(manifest['id'] as string)) {
     add('id is missing or does not match ^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$');
   }
-  if (typeof manifest['name'] !== 'string' || (manifest['name'] as string).length === 0 || (manifest['name'] as string).length > 200) {
+  if (
+    typeof manifest['name'] !== 'string' ||
+    Array.from(manifest['name'] as string).length === 0 ||
+    Array.from(manifest['name'] as string).length > 200
+  ) {
     add('name is missing or empty');
   }
   if (typeof manifest['version'] !== 'string' || !SEMVER_PATTERN.test(manifest['version'] as string)) {

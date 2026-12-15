@@ -411,6 +411,9 @@ export function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
     return { ok: false, detail: 'signature value is not valid base64' };
   }

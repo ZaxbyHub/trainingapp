@@ -513,6 +513,7 @@ export class PackManager {
         `${source}: folder-form packs only; zip ingestion (and prebuilt indexes) land with C6 packtool / C8 hardening`,
       );
     }
+    const sourceIdentity = fs.statSync(source, { bigint: true });
     const manifest = this.validatedManifest(source);
     const packId = manifest.id;
     const version = manifest.version;
@@ -558,132 +559,339 @@ export class PackManager {
     }
 
     // Managed copy; the source path is never referenced again.
-    const managed = path.join(this.packsRoot, packId, version);
+    const existingVersion = rows.find((row) => row.id === packId && row.version === version);
+    const canonicalManaged = path.join(this.packsRoot, packId, version);
+    const isAtOrBelow = (parent: string, candidate: string): boolean => {
+      const relative = path.relative(parent, candidate);
+      return (
+        relative === '' ||
+        (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
+      );
+    };
+    const isSamePath = (left: string, right: string): boolean =>
+      path.relative(left, right) === '' && path.relative(right, left) === '';
+    const resolveCanonicalPath = (candidate: string): string => {
+      const missingParts: string[] = [];
+      let existingAncestor = path.resolve(candidate);
+      while (!fs.existsSync(existingAncestor)) {
+        const parent = path.dirname(existingAncestor);
+        if (parent === existingAncestor) return existingAncestor;
+        missingParts.unshift(path.basename(existingAncestor));
+        existingAncestor = parent;
+      }
+      return path.resolve(fs.realpathSync(existingAncestor), ...missingParts);
+    };
+    const canonicalSource = fs.realpathSync(source);
+    const canonicalManagedTarget = resolveCanonicalPath(canonicalManaged);
+    const canonicalManagedStat = fs.lstatSync(canonicalManaged, { throwIfNoEntry: false });
+    const canonicalManagedIsLink = canonicalManagedStat?.isSymbolicLink() === true;
+    const canonicalManagedIsDirectory = canonicalManagedStat?.isDirectory() === true && !canonicalManagedIsLink;
+    if (canonicalManagedIsLink && existingVersion === undefined) {
+      throw new PackManagerError('managed staging path is not a real directory');
+    }
+    let managed = canonicalManaged;
+    // Even an unregistered source already at the canonical managed path must
+    // pass through the link-rejecting copy below. Reusing it in place would
+    // skip that check and allow linked document paths to be read.
+    if (
+      existingVersion !== undefined ||
+      canonicalManagedIsDirectory ||
+      (!canonicalManagedIsLink && isSamePath(canonicalManagedTarget, canonicalSource))
+    ) {
+      do {
+        managed = path.join(this.packsRoot, packId, `${version}.generation-${randomUUID()}`);
+      } while (fs.existsSync(managed));
+    }
+
+    const canonicalManagedPath = resolveCanonicalPath(managed);
+    const managedStat = fs.lstatSync(managed, { throwIfNoEntry: false });
+    const managedIsLink = managedStat?.isSymbolicLink() === true;
+    const sourceIsPhysicalAncestorOf = (candidate: string): boolean => {
+      let current = path.resolve(candidate);
+      while (true) {
+        const currentStat = fs.statSync(current, { bigint: true, throwIfNoEntry: false });
+        if (
+          currentStat !== undefined &&
+          currentStat.dev === sourceIdentity.dev &&
+          currentStat.ino === sourceIdentity.ino
+        ) {
+          return true;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) return false;
+        current = parent;
+      }
+    };
+    if (
+      isAtOrBelow(managed, source) ||
+      isAtOrBelow(source, managed) ||
+      (!managedIsLink &&
+        (isAtOrBelow(canonicalManagedPath, canonicalSource) ||
+          isAtOrBelow(canonicalSource, canonicalManagedPath) ||
+          sourceIsPhysicalAncestorOf(managed) ||
+          sourceIsPhysicalAncestorOf(canonicalManagedPath)))
+    ) {
+      throw new PackManagerError('refusing to stage a pack from a path that overlaps its managed destination');
+    }
+
+    let stagingCreated = false;
+    let installCommitted = false;
+    const isSafeManagedPath = (candidate: string): boolean => {
+      const packsRoot = path.resolve(this.packsRoot);
+      const resolved = path.resolve(candidate);
+      const packDir = path.join(packsRoot, packId);
+      const relativeToRoot = path.relative(packsRoot, resolved);
+      const relativeToPack = path.relative(packDir, resolved);
+      const rootStat = fs.lstatSync(packsRoot, { throwIfNoEntry: false });
+      const packDirStat = fs.lstatSync(packDir, { throwIfNoEntry: false });
+      const candidateStat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+      const canonicalRoot = fs.realpathSync(packsRoot);
+      const canonicalPackDir = fs.realpathSync(packDir);
+      const canonicalCandidate =
+        candidateStat === undefined
+          ? path.join(canonicalPackDir, path.basename(resolved))
+          : fs.realpathSync(resolved);
+      const isDirectChild = (parent: string, child: string): boolean => {
+        const relative = path.relative(parent, child);
+        return (
+          relative !== '' &&
+          relative !== '.' &&
+          relative !== '..' &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative) &&
+          path.dirname(relative) === '.'
+        );
+      };
+      return (
+        relativeToRoot !== '' &&
+        relativeToRoot !== '..' &&
+        !relativeToRoot.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relativeToRoot) &&
+        relativeToPack !== '' &&
+        relativeToPack !== '.' &&
+        path.dirname(relativeToPack) === '.' &&
+        isDirectChild(canonicalRoot, canonicalPackDir) &&
+        isDirectChild(canonicalPackDir, canonicalCandidate) &&
+        rootStat?.isDirectory() === true &&
+        !rootStat.isSymbolicLink() &&
+        packDirStat?.isDirectory() === true &&
+        !packDirStat.isSymbolicLink() &&
+        (candidateStat === undefined || (candidateStat.isDirectory() && !candidateStat.isSymbolicLink()))
+      );
+    };
     try {
-      fs.rmSync(managed, { recursive: true, force: true }); // failed-attempt residue
-      fs.mkdirSync(path.dirname(managed), { recursive: true });
-      this.copyPackTreeRejectingLinks(source, managed);
-    } catch (error) {
-      throw new PackManagerError(
-        `failed to stage managed copy of ${packId}@${version}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+      try {
+        fs.mkdirSync(path.dirname(managed), { recursive: true });
+        if (!isSafeManagedPath(managed)) {
+          throw new PackManagerError('managed staging path is not a real directory under the packs root');
+        }
+        this.copyPackTreeRejectingLinks(source, managed, undefined, () => {
+          stagingCreated = true;
+        });
+      } catch (error) {
+        throw new PackManagerError(
+          `failed to stage managed copy of ${packId}@${version}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
 
-    // Build chunks + embed BEFORE any write: an embedder that cannot produce
-    // one correctly-sized vector per chunk fails the install explicitly, so a
-    // pack is never recorded as complete with borrowed or missing vectors.
-    // Issue #73: a pack that SHIPS a prebuilt index (manifest.index pointing
-    // at an index file that is actually present) imports its rows wholesale
-    // instead — zero client-side re-embedding. A declared-but-absent index
-    // falls back to the classic rebuild path (existing C3 fixtures set the
-    // index block while carrying no index file and must keep installing).
-    let imported: ImportedPrebuilt | null = null;
-    let chunks: ChunkPayload[];
-    let vectors: number[][];
-    const declaredIndex = this.resolveContainedPrebuiltIndex(managed, manifest);
-    if (declaredIndex !== null) {
-      imported = this.readPrebuiltIndex(declaredIndex, manifest);
-      chunks = imported.chunks;
-      vectors = imported.vectors;
-    } else {
-      this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
-      chunks = this.buildChunks(managed, manifest);
-      vectors = await this.embedChecked(chunks);
-    }
+      // Build chunks + embed BEFORE any write: an embedder that cannot produce
+      // one correctly-sized vector per chunk fails the install explicitly, so a
+      // pack is never recorded as complete with borrowed or missing vectors.
+      // Issue #73: a pack that SHIPS a prebuilt index (manifest.index pointing
+      // at an index file that is actually present) imports its rows wholesale
+      // instead — zero client-side re-embedding. A declared-but-absent index
+      // falls back to the classic rebuild path (existing C3 fixtures set the
+      // index block while carrying no index file and must keep installing).
+      let imported: ImportedPrebuilt | null = null;
+      let chunks: ChunkPayload[];
+      let vectors: number[][];
+      const declaredIndex = this.resolveContainedPrebuiltIndex(managed, manifest);
+      if (declaredIndex !== null) {
+        imported = this.readPrebuiltIndex(declaredIndex, manifest);
+        chunks = imported.chunks;
+        vectors = imported.vectors;
+      } else {
+        this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId);
+        chunks = this.buildChunks(managed, manifest);
+        vectors = await this.embedChecked(chunks);
+      }
 
-    // The embedder may yield while clear-cache/recovery swaps the live store.
-    // Check before deriving rows or entering the synchronous mutation.
-    this.assertStoreHandleUnchanged(startingStore);
+      // The embedder may yield while clear-cache/recovery swaps the live store.
+      // Check before deriving rows or entering the synchronous mutation.
+      this.assertStoreHandleUnchanged(startingStore);
 
-    // Outgoing docs maps (derived from each row's retained managed manifest —
-    // sha values are the install-validated ones).
-    const outgoingDocs = outgoing.map((row) => ({ row, docs: this.docsMapForRow(row) }));
+      // Outgoing docs maps (derived from each row's retained managed manifest —
+      // sha values are the install-validated ones).
+      const outgoingDocs = outgoing.map((row) => ({ row, docs: this.docsMapForRow(row) }));
 
-    const replacedDocIds: string[] = [];
-    const supersededNames: string[] = outgoing.map((r) => `${r.id}@${r.version}`);
+      const replacedDocIds: string[] = [];
+      const retainedOutgoingDocIds = new Set<string>();
+      const supersededNames: string[] = outgoing.map((r) => `${r.id}@${r.version}`);
 
-    this.assertStoreHandleUnchanged(startingStore);
-    this.inTransaction(() => {
-      // Check provenance before replacing outgoing documents. If this pack is
-      // the store's only owner, deleting its old chunks first would make an
-      // incompatible model look like an empty-store adoption.
-      this.assertIncomingModelMatchesPopulatedStoreLocked(
-        imported?.modelId ?? this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId),
-      );
+      this.assertStoreHandleUnchanged(startingStore);
+      this.inTransaction(() => {
+        // Check provenance before replacing outgoing documents. If this pack is
+        // the store's only owner, deleting its old chunks first would make an
+        // incompatible model look like an empty-store adoption.
+        this.assertIncomingModelMatchesPopulatedStoreLocked(
+          imported?.modelId ?? this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId),
+        );
 
-      // delete-before-reingest: for each outgoing row, drop docs whose content
-      // changed at the same manifest path, or which the new manifest no longer
-      // carries. Content-identical docs keep their chunks (same ids as the
-      // incoming inserts; the delete-then-insert below dedupes). #278: the
-      // deletion releases only the OUTGOING pack's claim — a doc another pack
-      // or the user still claims keeps its content and is NOT "replaced".
-      for (const { row, docs } of outgoingDocs) {
-        for (const [relPath, info] of Object.entries(docs)) {
-          const incoming = manifest.docs.find((entry) => entry.path === relPath);
-          if (incoming === undefined || incoming.sha256 !== info.doc_sha256) {
-            if (this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`) === 'deleted') {
-              replacedDocIds.push(info.doc_id);
+        // delete-before-reingest: for each outgoing row, drop docs whose content
+        // changed at the same manifest path, or which the new manifest no longer
+        // carries. Content-identical docs keep their chunks (same ids as the
+        // incoming inserts; the delete-then-insert below dedupes). #278: the
+        // deletion releases only the OUTGOING pack's claim — a doc another pack
+        // or the user still claims keeps its content and is NOT "replaced".
+        for (const { row, docs } of outgoingDocs) {
+          for (const [relPath, info] of Object.entries(docs)) {
+            const incoming = manifest.docs.find((entry) => entry.path === relPath);
+            if (incoming === undefined || incoming.sha256 !== info.doc_sha256) {
+              const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+              if (outcome === 'deleted') {
+                replacedDocIds.push(info.doc_id);
+              } else if (outcome === 'kept-for-claimant') {
+                retainedOutgoingDocIds.add(info.doc_id);
+              }
             }
           }
         }
+
+        // Deactivate outgoing rows (files retained on disk).
+        for (const row of outgoing) {
+          this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
+        }
+        // A retained doc may still have links owned by an outgoing pack. Move
+        // those links (and docs.pack_id) to a surviving active claimant before
+        // the pack-wide cleanup below deletes every link still attributed to it.
+        // Limit this to removed/changed outgoing docs so incoming docs keep
+        // their authoritative links and are handled by the normal write path.
+        for (const docId of retainedOutgoingDocIds) {
+          this.reconcileDocPackOwnerLocked(docId);
+        }
+        for (const row of outgoing) {
+          removeLinksForPack(this.db, row.id);
+        }
+
+        const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
+
+        // Drop any residue row for this exact id@version (failed attempt), then
+        // record the new row active. install_path stays the managed dir for
+        // prebuilt rows too (NOT packtool's wholesale NULL): deactivate and
+        // activate are managed-dir-based and must keep working.
+        this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(packId, version);
+        this.stmt(
+          'INSERT INTO packs (id, version, name, published_at, source_class, active, install_path, supersedes) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        ).run(
+          packId,
+          version,
+          manifest.name,
+          manifest.published_at ?? null,
+          manifest.source_class,
+          managed,
+          JSON.stringify(manifest.supersedes ?? []),
+        );
+
+        // D4 contract: link maintenance inside the same transaction — prune the
+        // orphans the deletions left, recompute for the incoming docs. A
+        // prebuilt index ships AUTHORITATIVE links; recomputing would clobber
+        // them, so recompute runs only for the rebuild path (issue #73).
+        // recompute keys on the resolved store doc ids (#278 PC2-5).
+        pruneOrphanLinks(this.db);
+        if (imported === null && storeDocIds.size > 0) {
+          recomputeLinksForDocs(this.db, [...storeDocIds.values()]);
+        }
+        this.auditSink?.emit({
+          eventId: randomUUID(),
+          event: 'pack_install',
+          subject: packId,
+          occurredAt: Date.now(),
+        });
+      });
+
+      installCommitted = true;
+
+      if (existingVersion?.install_path != null) {
+        try {
+          const oldPath = path.resolve(existingVersion.install_path);
+          const newPath = path.resolve(managed);
+          const samePath = (left: string, right: string): boolean => path.relative(left, right) === '';
+          const stillReferenced = this.readPackRows().some((row) =>
+            row.install_path !== null && samePath(path.resolve(row.install_path), oldPath),
+          );
+          const packsRoot = path.resolve(this.packsRoot);
+          const relativeToRoot = path.relative(packsRoot, oldPath);
+          const relativeToPack = path.relative(path.join(packsRoot, packId), oldPath);
+          const oldName = path.basename(oldPath);
+          const generationPrefix = `${version}.generation-`;
+          const generationSuffix = oldName.startsWith(generationPrefix)
+            ? oldName.slice(generationPrefix.length)
+            : '';
+          const isGenerationName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            generationSuffix,
+          );
+          const rootStat = fs.lstatSync(packsRoot, { throwIfNoEntry: false });
+          const packDir = path.join(packsRoot, packId);
+          const packDirStat = fs.lstatSync(packDir, { throwIfNoEntry: false });
+          const contained =
+            relativeToRoot !== '' &&
+            relativeToRoot !== '..' &&
+            !relativeToRoot.startsWith(`..${path.sep}`) &&
+            !path.isAbsolute(relativeToRoot);
+          const knownManagedPath =
+            relativeToPack !== '' &&
+            relativeToPack !== '.' &&
+            path.dirname(relativeToPack) === '.' &&
+            (oldName === version || isGenerationName);
+
+          if (
+            !samePath(oldPath, newPath) &&
+            !stillReferenced &&
+            contained &&
+            knownManagedPath &&
+            isSafeManagedPath(oldPath) &&
+            rootStat?.isDirectory() &&
+            !rootStat.isSymbolicLink() &&
+            packDirStat?.isDirectory() &&
+            !packDirStat.isSymbolicLink()
+          ) {
+            fs.rmSync(oldPath, { recursive: true, force: true });
+          }
+        } catch (error) {
+          console.warn(
+            `[pack-manager] install ${packId}@${version}: failed to clean the retired managed generation: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
 
-      // Deactivate outgoing rows (files retained on disk).
-      for (const row of outgoing) {
-        this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
-        removeLinksForPack(this.db, row.id);
+      for (const warning of warnings) {
+        console.warn(`[pack-manager] install ${packId}@${version}: ${warning}`);
       }
-
-      const storeDocIds = this.writeLiveOrImportedChunksLocked(manifest, chunks, vectors, imported);
-
-      // Drop any residue row for this exact id@version (failed attempt), then
-      // record the new row active. install_path stays the managed dir for
-      // prebuilt rows too (NOT packtool's wholesale NULL): deactivate and
-      // activate are managed-dir-based and must keep working.
-      this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(packId, version);
-      this.stmt(
-        'INSERT INTO packs (id, version, name, published_at, source_class, active, install_path, supersedes) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-      ).run(
+      return {
         packId,
         version,
-        manifest.name,
-        manifest.published_at ?? null,
-        manifest.source_class,
-        managed,
-        JSON.stringify(manifest.supersedes ?? []),
-      );
-
-      // D4 contract: link maintenance inside the same transaction — prune the
-      // orphans the deletions left, recompute for the incoming docs. A
-      // prebuilt index ships AUTHORITATIVE links; recomputing would clobber
-      // them, so recompute runs only for the rebuild path (issue #73).
-      // recompute keys on the resolved store doc ids (#278 PC2-5).
-      pruneOrphanLinks(this.db);
-      if (imported === null && storeDocIds.size > 0) {
-        recomputeLinksForDocs(this.db, [...storeDocIds.values()]);
+        sourcePath: source,
+        installPath: managed,
+        docsInstalled: manifest.docs.length,
+        chunksAdded: chunks.length,
+        replacedDocIds,
+        superseded: supersededNames,
+        warnings,
+      };
+    } catch (error) {
+      if (stagingCreated && !installCommitted) {
+        try {
+          if (isSafeManagedPath(managed)) {
+            fs.rmSync(managed, { recursive: true, force: true });
+          }
+        } catch (cleanupError) {
+          console.warn(
+            `[pack-manager] install ${packId}@${version}: failed to remove rejected staging directory: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+          );
+        }
       }
-      this.auditSink?.emit({
-        eventId: randomUUID(),
-        event: 'pack_install',
-        subject: packId,
-        occurredAt: Date.now(),
-      });
-    });
-
-    for (const warning of warnings) {
-      console.warn(`[pack-manager] install ${packId}@${version}: ${warning}`);
+      throw error;
     }
-    return {
-      packId,
-      version,
-      sourcePath: source,
-      installPath: managed,
-      docsInstalled: manifest.docs.length,
-      chunksAdded: chunks.length,
-      replacedDocIds,
-      superseded: supersededNames,
-      warnings,
-    };
   }
 
   supersede(packId: string, fromVersion: string, toVersion: string): Promise<void> {
@@ -808,6 +1016,14 @@ export class PackManager {
           }
         }
       }
+      // `docs.pack_id` and `links.pack_id` are scalar attribution fields, but
+      // doc_claims can retain a shared doc for another active pack or the
+      // user. Re-home each affected live doc before the pack-wide link cleanup
+      // below so links belonging to a surviving claimant are not deleted.
+      const affectedDocIds = new Set(
+        docMaps.flatMap(({ docs }) => Object.values(docs).map((info) => info.doc_id)),
+      );
+      for (const docId of affectedDocIds) this.reconcileDocPackOwnerLocked(docId);
       for (const { row } of docMaps) {
         if (!activeVersionRemains) removeLinksForPack(this.db, row.id);
         this.stmt('DELETE FROM packs WHERE id = ? AND version = ?').run(row.id, row.version);
@@ -1160,22 +1376,15 @@ export class PackManager {
   }
 
   private resolveEffectiveModelId(manifestModelId: string, vectorModelId: string): string {
-    const manifestQualified = manifestModelId.includes('/');
-    const vectorQualified = vectorModelId.includes('/');
-    if (!manifestQualified && !vectorQualified && manifestModelId.trim() && vectorModelId.trim()) {
-      // With basename-only IDs there is no namespace to reconcile. Keep the
-      // physical embedder ID so HashEmbedder test doubles against another bare
-      // configured manifest alias retain their historical provenance behavior.
-      return vectorModelId;
-    }
     if (!modelSpaceMatches(vectorModelId, manifestModelId)) {
       throw new PackManagerError(
         `embedding model '${vectorModelId}' does not match manifest model '${manifestModelId}'`,
       );
     }
-    // A bare alias may be supplied by either side; preserve whichever side
-    // carries the qualified identity so store checks retain its namespace.
-    return vectorQualified ? vectorModelId : manifestModelId;
+    // Classic installs always rebuild vectors with this embedder. A qualified
+    // manifest ID can alias its bare physical model, but it cannot establish
+    // namespace provenance for vectors the embedder actually produced.
+    return vectorModelId;
   }
 
   /** Check the live vector space before a lifecycle transition can delete the
@@ -1202,15 +1411,16 @@ export class PackManager {
     }
   }
 
-  /** A bare alias may use a qualified store model, but must not erase its
-   * namespace: a later pack with another qualified ID would then look equal. */
+  /** Preserve the store's existing spelling for a bare/qualified alias. A
+   * bare stamp cannot prove a namespace, and a qualified stamp must not be
+   * erased by an incoming bare alias. */
   private stampIncomingModelLocked(incomingModel: string): void {
     const stored = this.stmt("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
       | { value: string }
       | undefined;
     if (
-      stored?.value.includes('/') &&
-      !incomingModel.includes('/') &&
+      stored?.value.trim() &&
+      stored.value.includes('/') !== incomingModel.includes('/') &&
       modelSpaceMatches(stored.value, incomingModel)
     ) return;
     this.stmt("UPDATE meta SET value = ? WHERE key = 'embedding_model_id'").run(incomingModel);
@@ -1252,6 +1462,31 @@ export class PackManager {
     // design; this delete is the ordering guarantee).
     this.stmt('DELETE FROM doc_claims WHERE doc_id = ?').run(docId);
     return 'deleted';
+  }
+
+  /** Keep scalar doc/link ownership aligned with surviving active claims.
+   * Inactive pack versions have no doc_claims row: deactivation releases the
+   * old version's claim and activation adds the selected version's claims in
+   * the same transaction. */
+  private reconcileDocPackOwnerLocked(docId: string): void {
+    const doc = this.stmt('SELECT pack_id FROM docs WHERE id = ?').get(docId) as
+      | { pack_id: string | null }
+      | undefined;
+    if (doc === undefined) return;
+
+    const activePackOwners = this.stmt(
+      "SELECT p.id FROM packs p JOIN doc_claims c ON c.claimant = 'pack:' || p.id WHERE c.doc_id = ? AND p.active = 1 ORDER BY p.id",
+    ).all(docId) as Array<{ id: string }>;
+    const owner = activePackOwners.some((candidate) => candidate.id === doc.pack_id)
+      ? doc.pack_id
+      : (activePackOwners[0]?.id ?? null);
+
+    this.stmt('UPDATE docs SET pack_id = ? WHERE id = ?').run(owner, docId);
+    // Keep imported link scores/ranks/timestamps intact; only their declared
+    // source-pack owner changes. The schema permits NULL for user-only docs.
+    this.stmt(
+      'UPDATE links SET pack_id = ? WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)',
+    ).run(owner, docId);
   }
 
   /**
@@ -1397,18 +1632,49 @@ export class PackManager {
    * pull outside files into the managed pack copy as regular files — invisible
    * to the realpath containment check downstream. Same stance as packtool's
    * copyTreeRejectingLinks (build/compose.ts). */
-  private copyPackTreeRejectingLinks(src: string, dest: string): void {
-    const stat = fs.lstatSync(src);
+  private copyPackTreeRejectingLinks(
+    src: string,
+    dest: string,
+    destinationIdentity?: { dev: bigint; ino: bigint },
+    onStagingRootCreated?: () => void,
+  ): void {
+    const stat = fs.lstatSync(src, { bigint: true });
     if (stat.isSymbolicLink()) {
       throw new PackManagerError(`refusing symlink/junction in pack source: ${src}`);
     }
+    if (
+      destinationIdentity !== undefined &&
+      stat.dev === destinationIdentity.dev &&
+      stat.ino === destinationIdentity.ino
+    ) {
+      throw new PackManagerError('refusing to copy a pack tree into its own staging destination');
+    }
     if (stat.isDirectory()) {
-      fs.mkdirSync(dest, { recursive: true });
+      if (destinationIdentity === undefined) {
+        // The staging root must be new. Exclusive mkdir prevents a physical
+        // alias to an existing source directory from being deleted on failure.
+        fs.mkdirSync(dest);
+        onStagingRootCreated?.();
+        const destinationStat = fs.lstatSync(dest, { bigint: true });
+        if (destinationStat.isSymbolicLink() || !destinationStat.isDirectory()) {
+          throw new PackManagerError('refusing a linked staging destination');
+        }
+        destinationIdentity = { dev: destinationStat.dev, ino: destinationStat.ino };
+        if (stat.dev === destinationIdentity.dev && stat.ino === destinationIdentity.ino) {
+          throw new PackManagerError('refusing to copy a pack tree into its own staging destination');
+        }
+      } else {
+        fs.mkdirSync(dest);
+      }
       for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-        this.copyPackTreeRejectingLinks(path.join(src, entry.name), path.join(dest, entry.name));
+        this.copyPackTreeRejectingLinks(
+          path.join(src, entry.name),
+          path.join(dest, entry.name),
+          destinationIdentity,
+        );
       }
     } else if (stat.isFile()) {
-      fs.copyFileSync(src, dest);
+      fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
     } else {
       throw new PackManagerError(`refusing non-regular pack source entry: ${src}`);
     }

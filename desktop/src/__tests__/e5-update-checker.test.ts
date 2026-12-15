@@ -143,6 +143,12 @@ function feedDoc(packs: Array<{ pack_id: string; versions: FeedVersionEntry[] }>
 function copyFixture(root: string, name: string, destName = name): string {
   const dest = path.join(root, destName);
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
+  const manifestPath = path.join(dest, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    embedding: { model_id: string };
+  };
+  manifest.embedding.model_id = 'hash';
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   return dest;
 }
 
@@ -399,6 +405,45 @@ describe('e5 update channels (issue #88)', () => {
     expect(verifyArtifactBytes(artifact, forged, trustedKeys).ok).toBe(false);
   });
 
+  it('C3: update feed signature input is bounded before base64 decoding', () => {
+    const trusted = makeKey('e5-signature-bounds');
+    const trustedKeys: ReadonlyArray<TrustedKey> = [
+      { key_id: trusted.keyId, public_key: trusted.publicKeyB64 },
+    ];
+    const digest = '0'.repeat(64);
+    const validSignature = signShaHex(digest, trusted.privateKey);
+    expect(validSignature).toHaveLength(88);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: { algorithm: 'ed25519', key_id: trusted.keyId, value: validSignature },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: true });
+
+    const oversizedBase64 = 'A'.repeat(92);
+    expect(Buffer.from(oversizedBase64, 'base64')).toHaveLength(69);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: {
+            algorithm: 'ed25519',
+            key_id: trusted.keyId,
+            value: oversizedBase64,
+          },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
+  });
+
   itReal(
     'C4: pack rollback - a failed v2 update leaves v1 active and rollback reactivates without re-fetch',
     async () => {
@@ -424,6 +469,7 @@ describe('e5 update channels (issue #88)', () => {
         embedder: new HashEmbedder({ dims: 8 }),
         packsRoot: path.join(root, 'packs'),
         repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
       });
 
       // v1 installed and active.

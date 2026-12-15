@@ -86,6 +86,7 @@ async function makeWorkspace() {
     embedder: new HashEmbedder({ dims: 8 }),
     packsRoot: path.join(root, 'packs'),
     repoRoot: REPO_ROOT,
+    packsSecurity: { embeddingModelId: 'hash' },
   });
   return { root, store, manager, db: store.db as unknown as SqlDb };
 }
@@ -94,6 +95,12 @@ async function makeWorkspace() {
 function copyFixture(root: string, name: string, destName = name): string {
   const dest = path.join(root, destName);
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
+  const manifestPath = path.join(dest, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    embedding: { model_id: string };
+  };
+  manifest.embedding.model_id = 'hash';
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   return dest;
 }
 
@@ -175,7 +182,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
     const manager = new PackManager({
       store: originalStore,
       embedder: {
-        modelId: 'test-rebind',
+        modelId: 'hash',
         async embed(texts: string[]): Promise<number[][]> {
           embeddingCount = texts.length;
           signalEmbedStarted();
@@ -184,6 +191,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
       },
       packsRoot: path.join(root, 'packs'),
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
 
     const pack = copyFixture(makeTempDir('c3-packmgr-rebind-fixture-'), 'versioned-a-1.0.0');
@@ -393,7 +401,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
     const store = openStore({ dbPath: path.join(root, 'store.db'), dims: 8 });
     openStores.push(store);
     const badEmbedder = {
-      modelId: 'bad-count',
+      modelId: 'hash',
       embed: async (texts: string[]) => texts.slice(0, Math.max(0, texts.length - 1)).map(() => new Array<number>(8).fill(0.1)),
     };
     const manager = new PackManager({
@@ -401,6 +409,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
       embedder: badEmbedder as unknown as InstanceType<typeof HashEmbedder>,
       packsRoot: path.join(root, 'packs'),
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     const dir = copyFixture(root, 'versioned-a-1.0.0');
     await expect(manager.install(dir)).rejects.toThrow(/refusing partial install/);
@@ -506,6 +515,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
         embedder: new HashEmbedder({ dims: 8 }),
         packsRoot,
         repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
       });
       await manager.install(fixture);
     } finally {
@@ -521,6 +531,7 @@ describe('c3 PackManager lifecycle (issue #70)', () => {
       embedder: new HashEmbedder({ dims: 8 }),
       packsRoot,
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     const records = await manager2.listInstalled();
     expect(records).toHaveLength(1);

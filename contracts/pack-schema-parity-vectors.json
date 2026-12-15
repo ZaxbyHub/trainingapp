@@ -34,6 +34,9 @@
     { "id": "nested-empty-basename", "declared": "org///", "current": "org///", "matches": false },
     { "id": "trim-after-slash", "declared": "org/ bge-small-en-v1.5", "current": "bge-small-en-v1.5", "matches": true },
     { "id": "trim-both-basenames", "declared": " BAAI/bge-small-en-v1.5 ", "current": " other/BGE-SMALL-EN-V1.5 ", "matches": true },
+    { "id": "trim-feff-around-basename", "declared": "org/\ufeff bge-small-en-v1.5\ufeff", "current": "bge-small-en-v1.5", "matches": true },
+    { "id": "feff-only-basename", "declared": "org/\ufeff", "current": "other/\ufeff", "matches": false },
+    { "id": "non-ecmascript-whitespace", "declared": "org/\u0085", "current": "other/\u0085", "matches": true },
     { "id": "different-basenames", "declared": "org/bge-base", "current": "bge-small-en-v1.5", "matches": false }
   ],
   "signatureVectorId": "valid-compact",

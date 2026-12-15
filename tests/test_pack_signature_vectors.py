@@ -56,3 +56,23 @@ def test_signature_verdict_matches_shared_vector(vector):
 @pytest.mark.parametrize("case", VECTORS["canonical"], ids=lambda c: c["id"])
 def test_canonical_bytes_match_shared_vector(case):
     assert canonical_manifest_bytes(base64.b64decode(case["manifest_b64"])).hex() == case["canonical_hex"]
+
+
+def test_signature_value_accepts_the_88_character_boundary():
+    vector = next(v for v in VECTORS["vectors"] if v["id"] == "valid-compact")
+    assert len(vector["signature"]["value"]) == 88
+    assert _verdict(vector) is True
+
+
+def test_oversized_signature_value_is_refused_before_base64_decode():
+    vector = next(v for v in VECTORS["vectors"] if v["id"] == "valid-compact")
+    signature = {**vector["signature"], "value": "A" * 8_000_000}
+    keys = tuple(
+        TrustedKey(key_id=k["key_id"], public_key=k["public_key"])
+        for k in vector["trusted"]
+    )
+    with pytest.raises(
+        PackExtractError,
+        match="pack signature value is not valid base64: value exceeds 88 characters",
+    ):
+        verify_pack_signature(base64.b64decode(vector["manifest_b64"]), signature, keys)

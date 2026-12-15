@@ -57,6 +57,7 @@ const DIMS = 384;
 const PIPELINE_CONFIG = { maxConcurrentFiles: 2, chunkWordCount: 256, chunkOverlapWords: 100 };
 
 const tempDirs: string[] = [];
+const tempLinks: string[] = [];
 const openStores: Array<{ close(): void }> = [];
 const TASK_TMP_ROOT = path.join(os.tmpdir(), `trainingapp-issue-411-${process.pid}`);
 
@@ -70,20 +71,46 @@ afterEach(() => {
       cleanupErrors.push(error);
     }
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir !== undefined) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-      } catch (error) {
-        cleanupErrors.push(error);
+  let linkCleanupBlockedRecursiveRemoval = false;
+  while (tempLinks.length > 0) {
+    const link = tempLinks[tempLinks.length - 1];
+    if (link === undefined) break;
+    try {
+      const linkStat = fs.lstatSync(link, { throwIfNoEntry: false });
+      if (linkStat !== undefined) {
+        if (!linkStat.isSymbolicLink()) throw new Error(`expected a test-owned link at ${link}`);
+        if (process.platform === 'win32') fs.rmdirSync(link);
+        else fs.unlinkSync(link);
       }
+      if (fs.lstatSync(link, { throwIfNoEntry: false }) !== undefined) {
+        throw new Error(`test-owned link remains after unlink: ${link}`);
+      }
+      tempLinks.pop();
+    } catch (error) {
+      cleanupErrors.push(error);
+      linkCleanupBlockedRecursiveRemoval = true;
+      break;
     }
   }
-  try {
-    fs.rmSync(TASK_TMP_ROOT, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-  } catch (error) {
-    cleanupErrors.push(error);
+  if (!linkCleanupBlockedRecursiveRemoval) {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir !== undefined) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
+    }
+    try {
+      fs.rmSync(TASK_TMP_ROOT, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      if (fs.lstatSync(TASK_TMP_ROOT, { throwIfNoEntry: false }) !== undefined) {
+        throw new Error(`test temporary root remains after cleanup: ${TASK_TMP_ROOT}`);
+      }
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
   }
   if (cleanupErrors.length > 0) {
     throw new AggregateError(cleanupErrors, 'failed to clean up AC2 lifecycle test resources');
@@ -553,6 +580,78 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
   );
 
   itReal(
+    '[AC2] a refused refresh preserves an inactive managed generation for rollback',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-refresh-preserves-inactive';
+      await manager.install(await buildAndUnpackPack(packId, '1.0.0', 'first version'));
+      await manager.install(await buildAndUnpackPack(packId, '1.0.1', 'retained v2 bytes'));
+      const installedV2 = db.prepare('SELECT install_path FROM packs WHERE id = ? AND version = ?').get(
+        packId,
+        '1.0.1',
+      ) as { install_path: string };
+      expect(fs.existsSync(installedV2.install_path)).toBe(true);
+      expect(fs.readdirSync(installedV2.install_path)).toContain('pack.json');
+      await manager.rollback(packId, '1.0.0');
+
+      const oldV2 = db.prepare('SELECT install_path, active FROM packs WHERE id = ? AND version = ?').get(
+        packId,
+        '1.0.1',
+      ) as { install_path: string; active: number };
+      expect(oldV2.active).toBe(0);
+      expect(oldV2.install_path).toBe(installedV2.install_path);
+      expect(fs.existsSync(oldV2.install_path)).toBe(true);
+      const oldV2Manifest = fs.readFileSync(path.join(oldV2.install_path, 'pack.json'));
+      const oldV2Entries = fs.readdirSync(oldV2.install_path).sort();
+      const refreshedV2 = await buildAndUnpackPack(packId, '1.0.1', 'refreshed bytes refused by the model gate');
+      stripIndex(refreshedV2);
+      expect(fs.readFileSync(path.join(refreshedV2, 'pack.json'))).not.toEqual(oldV2Manifest);
+      const incompatibleManager = await makeManager(store, root, 'other');
+
+      await expect(incompatibleManager.install(refreshedV2)).rejects.toThrow(/embedding model/i);
+
+      const retainedV2 = db.prepare('SELECT install_path, active FROM packs WHERE id = ? AND version = ?').get(
+        packId,
+        '1.0.1',
+      ) as { install_path: string; active: number };
+      expect(retainedV2).toEqual(oldV2);
+      expect(fs.existsSync(oldV2.install_path)).toBe(true);
+      expect(fs.readdirSync(oldV2.install_path).sort()).toEqual(oldV2Entries);
+      expect(fs.readFileSync(path.join(oldV2.install_path, 'pack.json'))).toEqual(oldV2Manifest);
+
+      await manager.rollback(packId, '1.0.1');
+      expect(
+        count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ? AND active = 1', packId, '1.0.1'),
+      ).toBe(1);
+    },
+  );
+
+  itReal(
+    '[AC2] an orphan managed source still refuses linked entries before install',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-orphan-managed-source';
+      const source = await buildAndUnpackPack(packId, '1.0.0', 'orphan source');
+      const canonical = path.join(root, 'packs', packId, '1.0.0');
+      fs.mkdirSync(path.dirname(canonical), { recursive: true });
+      fs.cpSync(source, canonical, { recursive: true });
+      const outside = makeTempDir('ac2-outside-');
+      fs.writeFileSync(path.join(outside, 'marker.txt'), 'outside bytes', 'utf8');
+      fs.symlinkSync(outside, path.join(canonical, 'linked-extra'), 'junction');
+
+      await expect(manager.install(canonical)).rejects.toThrow(/symlink|junction/i);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', packId)).toBe(0);
+      expect(fs.existsSync(path.join(canonical, 'pack.json'))).toBe(true);
+      expect(fs.readFileSync(path.join(outside, 'marker.txt'), 'utf8')).toBe('outside bytes');
+      expect(fs.readdirSync(path.dirname(canonical))).toEqual(['1.0.0']);
+    },
+  );
+
+  itReal(
     '[AC2] removing the whole pack removes its links and documents (intact control)',
     { timeout: 120_000 },
     async () => {
@@ -830,12 +929,19 @@ describe('AC2 embedding-model gates (issue #411)', () => {
   );
 
   itReal(
-    '[PR455-SEC-02] classic install uses the qualified manifest ID for the populated-store gate',
+    '[PR455-SEC-02] classic install refuses a conflicting qualified physical embedder',
     { timeout: 120_000 },
     async () => {
       const { PackManagerError } = await loadModules();
       const { root, store, db } = await openWorkspace();
-      const manager = await makeManager(store, root, 'hash');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new RenamedEmbedder(new HashEmbedder({ dims: DIMS }), 'org-a/hash'),
+        packsRoot: path.join(root, 'packs'),
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'org-a/hash' },
+      }) as unknown as ManagerLike;
       const owner = await buildAndUnpackPack('ac2-classic-org-a-owner', '1.0.0', 'classic qualified store owner');
       tamperManifestModel(owner, 'org-a/hash');
       stripIndex(owner);
@@ -860,7 +966,14 @@ describe('AC2 embedding-model gates (issue #411)', () => {
     async () => {
       const { PackManagerError } = await loadModules();
       const { root, store, db } = await openWorkspace();
-      const manager = await makeManager(store, root, 'hash');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new RenamedEmbedder(new HashEmbedder({ dims: DIMS }), 'org-a/hash'),
+        packsRoot: path.join(root, 'packs'),
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'org-a/hash' },
+      }) as unknown as ManagerLike;
       const packId = 'ac2-classic-activation-model';
       const first = await buildAndUnpackPack(packId, '1.0.0', 'classic activation version one');
       tamperManifestModel(first, 'org-a/hash');
@@ -879,6 +992,58 @@ describe('AC2 embedding-model gates (issue #411)', () => {
         | { version: string }
         | undefined;
       expect(active?.version).toBe('2.0.0');
+    },
+  );
+
+  itReal(
+    '[PR455-SEC-03] classic rollback uses the physical embedder model across qualified manifest aliases',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-classic-alias-rollback';
+      const first = await buildAndUnpackPack(packId, '1.0.0', 'classic org a version');
+      tamperManifestModel(first, 'org-a/hash');
+      stripIndex(first);
+      await manager.install(first);
+
+      const second = await buildAndUnpackPack(packId, '2.0.0', 'classic org b version');
+      tamperManifestModel(second, 'org-b/hash');
+      stripIndex(second);
+      await manager.install(second);
+
+      const beforeRollback = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(beforeRollback.value).toBe('hash');
+      await expect(manager.rollback(packId, '1.0.0')).resolves.toBeUndefined();
+
+      const active = db.prepare('SELECT version FROM packs WHERE id = ? AND active = 1').get(packId) as
+        | { version: string }
+        | undefined;
+      expect(active?.version).toBe('1.0.0');
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('hash');
+    },
+  );
+
+  itReal(
+    '[PR455-SEC-04] classic installs refuse a different bare model before writing',
+    { timeout: 120_000 },
+    async () => {
+      const { PackManagerError } = await loadModules();
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const pack = await buildAndUnpackPack('ac2-classic-bare-mismatch', '1.0.0', 'bare model mismatch');
+      tamperManifestModel(pack, 'other-hash');
+      stripIndex(pack);
+      const beforeWrites = count(db, 'SELECT total_changes() AS n');
+
+      await expect(manager.install(pack)).rejects.toThrow(PackManagerError);
+      expect(count(db, 'SELECT total_changes() AS n')).toBe(beforeWrites);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBe(0);
     },
   );
 
@@ -924,6 +1089,10 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       tamperIndexModel(pack, 'BAAI/hash');
       await expect(manager.install(pack)).resolves.toBeDefined();
       expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(before);
+      const model = db
+        .prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'")
+        .get() as { value: string };
+      expect(model.value).toBe('hash');
     },
   );
 
@@ -949,6 +1118,35 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs);
       expect((db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as { value: string }).value)
         .toBe('org-a/hash');
+    },
+  );
+
+  itReal(
+    '[PR455/#411] a qualified prebuilt alias preserves a populated bare store stamp',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const stamp = () => (db.prepare("SELECT value FROM meta WHERE key = 'embedding_model_id'").get() as
+        { value: string }).value;
+
+      // Populate the store with the physical bare model, then import a
+      // qualified manifest/index alias that the runtime can verify by basename.
+      await manager.install(await buildAndUnpackPack('ac2-bare-base', '1.0.0', 'bare-stamped base'));
+      expect(stamp()).toBe('hash');
+      const before = {
+        docs: count(db, 'SELECT COUNT(*) AS n FROM docs'),
+        chunks: count(db, 'SELECT COUNT(*) AS n FROM chunks'),
+        packs: count(db, 'SELECT COUNT(*) AS n FROM packs'),
+      };
+      const qualifiedAlias = await buildAndUnpackPack('ac2-qualified-alias', '1.0.0', 'qualified alias');
+      tamperIndexModel(qualifiedAlias, 'org-a/hash');
+      tamperManifestModel(qualifiedAlias, 'org-a/hash');
+      await expect(manager.install(qualifiedAlias)).resolves.toBeDefined();
+      expect(stamp()).toBe('hash');
+      expect(count(db, 'SELECT COUNT(*) AS n FROM docs')).toBeGreaterThan(before.docs);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM chunks')).toBeGreaterThan(before.chunks);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs')).toBe(before.packs + 1);
     },
   );
 
@@ -1070,6 +1268,447 @@ describe('AC2 embedding-model gates (issue #411)', () => {
       ).toEqual(protectedLink);
       expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', 'ac2-link-foreign-chunk')).toBe(0);
       expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', 'ac2-link-foreign-pack')).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-01] installs, refreshes, and cleans generations under a linked parent of the packs root',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store } = await openWorkspace();
+      const physicalParent = path.join(root, 'physical-parent');
+      const linkedParent = path.join(root, 'linked-parent');
+      fs.mkdirSync(physicalParent, { recursive: true });
+      fs.symlinkSync(physicalParent, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(linkedParent);
+
+      const packsRoot = path.join(linkedParent, 'packs');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      const firstPack = await buildAndUnpackPack('ac2-linked-parent', '1.0.0', 'linked parent generation one');
+      const first = (await manager.install(firstPack)) as { installPath: string };
+      const physicalPacksRoot = fs.realpathSync(packsRoot);
+      const firstPhysicalPath = fs.realpathSync(first.installPath);
+      expect(path.relative(physicalPacksRoot, firstPhysicalPath)).toBe(path.join('ac2-linked-parent', '1.0.0'));
+
+      const newerPack = await buildAndUnpackPack('ac2-linked-parent', '2.0.0', 'linked parent newer version');
+      const newer = (await manager.install(newerPack)) as { installPath: string };
+      expect(fs.existsSync(first.installPath)).toBe(true);
+
+      expect(await manager.remove('ac2-linked-parent', '2.0.0')).toBe(1);
+      expect(fs.existsSync(newer.installPath)).toBe(false);
+      expect(fs.existsSync(first.installPath)).toBe(true);
+
+      const refreshPack = await buildAndUnpackPack('ac2-linked-parent', '1.0.0', 'linked parent refreshed generation');
+      const refreshed = (await manager.install(refreshPack)) as { installPath: string };
+      const refreshedPhysicalPath = fs.realpathSync(refreshed.installPath);
+      const refreshedRelativePath = path.relative(physicalPacksRoot, refreshedPhysicalPath);
+      expect(path.dirname(refreshedRelativePath)).toBe('ac2-linked-parent');
+      expect(path.basename(refreshedRelativePath)).toMatch(/^1\.0\.0\.generation-[0-9a-f-]+$/i);
+      expect(fs.existsSync(first.installPath)).toBe(false);
+      expect(fs.existsSync(refreshed.installPath)).toBe(true);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-02] preserves an unregistered canonical source reached through a linked parent',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store } = await openWorkspace();
+      const physicalParent = path.join(root, 'physical-source-parent');
+      const linkedParent = path.join(root, 'linked-source-parent');
+      fs.mkdirSync(physicalParent, { recursive: true });
+      fs.symlinkSync(physicalParent, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(linkedParent);
+
+      const physicalPacksRoot = path.join(physicalParent, 'packs');
+      const linkedPacksRoot = path.join(linkedParent, 'packs');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot: linkedPacksRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      const builtPack = await buildAndUnpackPack('ac2-linked-source', '1.0.0', 'linked source sentinel');
+      const source = path.join(physicalPacksRoot, 'ac2-linked-source', '1.0.0');
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.renameSync(builtPack, source);
+      const manifestPath = path.join(source, 'pack.json');
+      const manifestBefore = fs.readFileSync(manifestPath, 'utf8');
+      const sentinelPath = path.join(source, 'source-sentinel.txt');
+      fs.writeFileSync(sentinelPath, 'keep the unregistered source');
+
+      const installed = (await manager.install(source)) as { installPath: string };
+
+      expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('keep the unregistered source');
+      expect(fs.readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
+      const installedRelative = path.relative(physicalPacksRoot, fs.realpathSync(installed.installPath));
+      expect(path.dirname(installedRelative)).toBe('ac2-linked-source');
+      expect(path.basename(installedRelative)).toMatch(/^1\.0\.0\.generation-[0-9a-f-]+$/i);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-03] checks physical overlap for a generation beside a linked canonical version',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const physicalParent = path.join(root, 'physical-overlap-parent');
+      const linkedParent = path.join(root, 'linked-overlap-parent');
+      fs.mkdirSync(physicalParent, { recursive: true });
+      fs.symlinkSync(physicalParent, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(linkedParent);
+
+      const physicalPacksRoot = path.join(physicalParent, 'packs');
+      const linkedPacksRoot = path.join(linkedParent, 'packs');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot: linkedPacksRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      const packId = 'ac2-linked-version-overlap';
+      const version = '1.0.0';
+      await manager.install(await buildAndUnpackPack(packId, version, 'registered overlap baseline'));
+      const packDir = path.join(physicalPacksRoot, packId);
+      const canonicalVersion = path.join(packDir, version);
+      const source = await buildAndUnpackPack(packId, version, 'overlapping physical source');
+
+      // Keep the registered row but place an unregistered source at its physical
+      // parent. The canonical version entry links back to that parent, while an
+      // attempted refresh would stage a sibling generation inside the source.
+      fs.rmSync(packDir, { recursive: true, force: true });
+      fs.renameSync(source, packDir);
+      fs.writeFileSync(path.join(packDir, 'source-sentinel.txt'), 'keep the overlapping source');
+      fs.symlinkSync(packDir, canonicalVersion, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(canonicalVersion);
+      db.prepare('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(packId, version);
+
+      await expect(manager.install(packDir)).rejects.toThrow(/overlaps its managed destination/i);
+      expect(fs.readFileSync(path.join(packDir, 'pack.json'), 'utf8')).toContain(packId);
+      expect(fs.readFileSync(path.join(packDir, 'source-sentinel.txt'), 'utf8')).toBe(
+        'keep the overlapping source',
+      );
+      expect(fs.readdirSync(packDir).filter((entry) => entry.includes('.generation-'))).toEqual([]);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(1);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-04] preserves an existing unregistered canonical folder during install',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-unregistered-canonical-folder';
+      const version = '1.0.0';
+      const canonical = path.join(root, 'packs', packId, version);
+      fs.mkdirSync(canonical, { recursive: true });
+      fs.writeFileSync(path.join(canonical, 'source-sentinel.txt'), 'keep this unregistered folder');
+      fs.writeFileSync(path.join(canonical, 'partial-residue.txt'), 'pre-existing contents');
+      const canonicalEntries = fs.readdirSync(canonical).sort();
+
+      const source = await buildAndUnpackPack(packId, version, 'separate install source');
+      const installed = (await manager.install(source)) as { installPath: string };
+
+      expect(fs.readdirSync(canonical).sort()).toEqual(canonicalEntries);
+      expect(fs.readFileSync(path.join(canonical, 'source-sentinel.txt'), 'utf8')).toBe(
+        'keep this unregistered folder',
+      );
+      expect(fs.readFileSync(path.join(canonical, 'partial-residue.txt'), 'utf8')).toBe('pre-existing contents');
+      expect(fs.realpathSync(installed.installPath)).not.toBe(fs.realpathSync(canonical));
+      expect(path.basename(installed.installPath)).toMatch(/^1\.0\.0\.generation-[0-9a-f-]+$/i);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(1);
+      expect(
+        db.prepare('SELECT install_path, active FROM packs WHERE id = ? AND version = ?').get(packId, version),
+      ).toEqual({ install_path: installed.installPath, active: 1 });
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-05] refuses a directly linked managed destination without changing its target',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const packId = 'ac2-linked-managed-destination';
+      const version = '1.0.0';
+      const canonical = path.join(root, 'packs', packId, version);
+      const outside = makeTempDir('ac2-linked-managed-target-');
+      fs.writeFileSync(path.join(outside, 'target-sentinel.txt'), 'do not change linked target');
+      fs.mkdirSync(path.dirname(canonical), { recursive: true });
+      fs.symlinkSync(outside, canonical, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(canonical);
+
+      const source = await buildAndUnpackPack(packId, version, 'direct linked destination');
+      await expect(manager.install(source)).rejects.toThrow(/managed staging path is not a real directory/i);
+
+      expect(fs.readFileSync(path.join(outside, 'target-sentinel.txt'), 'utf8')).toBe(
+        'do not change linked target',
+      );
+      expect(fs.lstatSync(canonical).isSymbolicLink()).toBe(true);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-06] rejects a physical source ancestor through an alternate managed spelling',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const packId = 'ac2-physical-ancestor-alias';
+      const version = '1.0.0';
+      const sourcePayload = await buildAndUnpackPack(packId, version, 'physical ancestor alias');
+      const source = path.join(root, 'physical-packs', packId);
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.renameSync(sourcePayload, source);
+      const sentinelPath = path.join(source, 'source-sentinel.txt');
+      fs.writeFileSync(sentinelPath, 'preserve physical source');
+      const sourceEntries = fs.readdirSync(source).sort();
+      const sourceIdentity = fs.statSync(source, { bigint: true });
+
+      const alternatePacksRoot = path.join(root, 'alternate-spelling', 'packs');
+      const alternatePackDir = path.join(alternatePacksRoot, packId);
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot: alternatePacksRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      // Model an alternate path spelling whose existing ancestor is the source
+      // directory. The path remains nonexistent on disk, so no drive mapping or
+      // alias resource is created; only the file identity lookup is mocked.
+      const mutableFs = fs as unknown as {
+        statSync: (pathLike: unknown, options?: unknown) => unknown;
+      };
+      const originalStatSync = mutableFs.statSync;
+      let suppliedSourceIdentity = false;
+      mutableFs.statSync = (pathLike, options) => {
+        const statOptions = options as { bigint?: unknown } | undefined;
+        if (pathLike === alternatePackDir && statOptions?.bigint === true) {
+          suppliedSourceIdentity = true;
+          return sourceIdentity;
+        }
+        return originalStatSync.call(fs, pathLike, options);
+      };
+      try {
+        await expect(manager.install(source)).rejects.toThrow(/overlaps its managed destination/i);
+      } finally {
+        mutableFs.statSync = originalStatSync;
+      }
+
+      expect(suppliedSourceIdentity).toBe(true);
+      expect(fs.existsSync(alternatePacksRoot)).toBe(false);
+      expect(fs.readdirSync(source).sort()).toEqual(sourceEntries);
+      expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('preserve physical source');
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ?', packId)).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-07] rejects a final managed link into the source before staging',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const packId = 'ac2-linked-managed-destination';
+      const version = '1.0.0';
+      const sourcePayload = await buildAndUnpackPack(packId, version, 'linked managed destination');
+      const source = path.join(root, 'physical-packs', packId);
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.renameSync(sourcePayload, source);
+      const nested = path.join(source, 'nested');
+      fs.mkdirSync(nested);
+      fs.writeFileSync(path.join(nested, 'source-sentinel.txt'), 'preserve physical source');
+
+      const packsRoot = path.join(root, 'packs');
+      const canonicalManaged = path.join(packsRoot, packId, version);
+      fs.mkdirSync(path.dirname(canonicalManaged), { recursive: true });
+      fs.symlinkSync(nested, canonicalManaged, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(canonicalManaged);
+      const sourceEntries = fs.readdirSync(source).sort();
+
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      await expect(manager.install(source)).rejects.toThrow(/managed staging path is not a real directory/i);
+
+      expect(fs.lstatSync(canonicalManaged).isSymbolicLink()).toBe(true);
+      expect(fs.realpathSync(canonicalManaged)).toBe(fs.realpathSync(nested));
+      expect(fs.readdirSync(path.dirname(canonicalManaged))).toEqual([version]);
+      expect(fs.readdirSync(source).sort()).toEqual(sourceEntries);
+      expect(fs.readFileSync(path.join(source, 'nested', 'source-sentinel.txt'), 'utf8')).toBe('preserve physical source');
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-08] detects physical source ancestry through a linked packs root and alternate source spelling',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const packId = 'ac2-linked-root-source-alias';
+      const version = '1.0.0';
+      const sourcePayload = await buildAndUnpackPack(packId, version, 'linked packs root source alias');
+      const source = path.join(root, 'physical-packs', packId);
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.renameSync(sourcePayload, source);
+      fs.writeFileSync(path.join(source, 'source-sentinel.txt'), 'preserve physical source');
+      const linkedTarget = path.join(source, 'inner');
+      fs.mkdirSync(linkedTarget);
+      const sourceEntries = fs.readdirSync(source).sort();
+
+      const linkedParent = path.join(root, 'linked-packs-parent');
+      fs.symlinkSync(linkedTarget, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
+      tempLinks.push(linkedParent);
+      const packsRoot = path.join(linkedParent, 'packs');
+      fs.mkdirSync(packsRoot, { recursive: true });
+      const packDirThroughLink = path.join(packsRoot, packId);
+      const sourceAlias = path.join(root, 'source-alias-that-does-not-exist');
+      const { PackManager, HashEmbedder } = await loadModules();
+      const manager = new PackManager({
+        store: store as never,
+        embedder: new HashEmbedder({ dims: DIMS }),
+        packsRoot,
+        repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
+      }) as unknown as ManagerLike;
+
+      // Model a source path whose canonical spelling differs from the physical
+      // source identity. The linked packs root makes that source a parent of
+      // the destination. Intercept copying so a broken overlap guard cannot
+      // recursively write the destination into the source tree.
+      const mutableFs = fs as unknown as { realpathSync: (...args: unknown[]) => unknown };
+      const originalRealpathSync = mutableFs.realpathSync;
+      const mutableManager = manager as unknown as {
+        copyPackTreeRejectingLinks: (sourcePath: string, destinationPath: string) => void;
+      };
+      const originalCopyPackTree = mutableManager.copyPackTreeRejectingLinks;
+      let suppliedAlternateSourceSpelling = false;
+      let copyReached = false;
+      mutableFs.realpathSync = (...args: unknown[]) => {
+        if (args[0] === source) {
+          suppliedAlternateSourceSpelling = true;
+          return sourceAlias;
+        }
+        return Reflect.apply(originalRealpathSync, fs, args);
+      };
+      mutableManager.copyPackTreeRejectingLinks = (_sourcePath, _destinationPath) => {
+        copyReached = true;
+        throw new Error('copy reached before overlap rejection');
+      };
+      let installError: unknown;
+      try {
+        try {
+          await manager.install(source);
+        } catch (error) {
+          installError = error;
+        }
+      } finally {
+        mutableFs.realpathSync = originalRealpathSync;
+        mutableManager.copyPackTreeRejectingLinks = originalCopyPackTree;
+      }
+
+      expect(suppliedAlternateSourceSpelling).toBe(true);
+      expect(copyReached).toBe(false);
+      expect(installError).toBeInstanceOf(Error);
+      expect((installError as Error).message).toMatch(/overlaps its managed destination/i);
+      expect(fs.readdirSync(linkedTarget)).toEqual(['packs']);
+      expect(fs.readdirSync(packsRoot)).toEqual([]);
+      expect(fs.readdirSync(source).sort()).toEqual(sourceEntries);
+      expect(fs.readFileSync(path.join(source, 'source-sentinel.txt'), 'utf8')).toBe('preserve physical source');
+      expect(fs.existsSync(packDirThroughLink)).toBe(false);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(0);
+    },
+  );
+
+  itReal(
+    '[PR455-PATH-09] refuses a source entry with the staging root physical identity',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const packId = 'ac2-staging-root-identity';
+      const version = '1.0.0';
+      const source = await buildAndUnpackPack(packId, version, 'staging root identity guard');
+      const aliasedEntry = path.join(source, 'identity-alias');
+      fs.mkdirSync(aliasedEntry);
+      fs.writeFileSync(path.join(aliasedEntry, 'source-sentinel.txt'), 'preserve physical source');
+      const sourceEntries = fs.readdirSync(source).sort();
+      const manager = await makeManager(store, root, 'hash');
+      const managed = path.join(root, 'packs', packId, version);
+
+      // The source and destination are physically separate here. Model a bind,
+      // subst, or short-path alias by giving one source entry the staging root's
+      // identity. This keeps both GREEN and RED runs safe from recursive copy.
+      const mutableFs = fs as unknown as { lstatSync: (...args: unknown[]) => unknown };
+      const originalLstatSync = mutableFs.lstatSync;
+      let destinationIdentity: { dev: bigint; ino: bigint } | undefined;
+      let sourceIdentityInjected = false;
+      mutableFs.lstatSync = (...args: unknown[]) => {
+        const stat = Reflect.apply(originalLstatSync, fs, args) as {
+          dev: bigint;
+          ino: bigint;
+          isDirectory(): boolean;
+          isFile(): boolean;
+          isSymbolicLink(): boolean;
+        };
+        const pathLike = args[0];
+        const options = args[1] as { bigint?: boolean } | undefined;
+        if (pathLike === managed && options?.bigint === true) {
+          destinationIdentity = { dev: stat.dev, ino: stat.ino };
+        } else if (pathLike === aliasedEntry && options?.bigint === true && destinationIdentity !== undefined) {
+          sourceIdentityInjected = true;
+          return new Proxy(stat, {
+            get(target, property, receiver) {
+              if (property === 'dev') return destinationIdentity?.dev;
+              if (property === 'ino') return destinationIdentity?.ino;
+              return Reflect.get(target, property, receiver);
+            },
+          });
+        }
+        return stat;
+      };
+
+      let installError: unknown;
+      try {
+        try {
+          await manager.install(source);
+        } catch (error) {
+          installError = error;
+        }
+      } finally {
+        mutableFs.lstatSync = originalLstatSync;
+      }
+
+      expect(destinationIdentity).toBeDefined();
+      expect(sourceIdentityInjected).toBe(true);
+      expect(installError).toBeInstanceOf(Error);
+      expect((installError as Error).message).toMatch(/own staging destination/i);
+      expect(fs.readdirSync(source).sort()).toEqual(sourceEntries);
+      expect(fs.readFileSync(path.join(aliasedEntry, 'source-sentinel.txt'), 'utf8')).toBe('preserve physical source');
+      expect(fs.existsSync(managed)).toBe(false);
+      expect(count(db, 'SELECT COUNT(*) AS n FROM packs WHERE id = ? AND version = ?', packId, version)).toBe(0);
     },
   );
 });

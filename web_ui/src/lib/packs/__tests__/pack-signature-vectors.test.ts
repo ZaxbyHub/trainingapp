@@ -72,3 +72,28 @@ describe('decodeBase64Strict', () => {
     expect(() => decodeBase64Strict(input)).toThrow('invalid base64');
   });
 });
+
+describe('signature value bounds', () => {
+  it('accepts a valid signature at the 88-character boundary', async () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const signature = valid.signature as Record<string, unknown>;
+    expect(signature['value']).toHaveLength(88);
+    await expect(
+      verifyPackSignature(bytes(valid.manifest_b64), signature, valid.trusted),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it('refuses an oversized signature value before decoding', async () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const signature = {
+      ...(valid.signature as Record<string, unknown>),
+      value: 'A'.repeat(8_000_000),
+    };
+    await expect(
+      verifyPackSignature(bytes(valid.manifest_b64), signature, valid.trusted),
+    ).resolves.toMatchObject({
+      ok: false,
+      detail: 'signature value is not valid base64',
+    });
+  });
+});

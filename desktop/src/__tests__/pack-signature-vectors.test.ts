@@ -72,6 +72,16 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
     expect(res.ok, res.detail ?? '').toBe(vec.ok);
   });
 
+  it('refuses oversized Ed25519 signatures before Base64 matching and still accepts a valid signature', () => {
+    const valid = data.vectors.find((vec) => vec.id === 'valid-compact')!;
+    const manifestBytes = Buffer.from(valid.manifest_b64, 'base64');
+    expect(verifyPackSignature(manifestBytes, valid.signature, valid.trusted)).toMatchObject({ ok: true });
+    const signature = valid.signature as { algorithm: string; key_id: string; value: string };
+    expect(
+      verifyPackSignature(manifestBytes, { ...signature, value: `${'A'.repeat(8_000_000)}!` }, valid.trusted),
+    ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
+  });
+
   it.each(data.canonical.map((c) => [c.id, c] as const))('canonical bytes %s', (_id, c) => {
     expect(Buffer.from(canonicalManifestBytes(Buffer.from(c.manifest_b64, 'base64'))).toString('hex')).toBe(c.canonical_hex);
   });

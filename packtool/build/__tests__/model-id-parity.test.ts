@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { modelIdMatches as desktopModelIdMatches } from '../../../desktop/main/backend/packs/pack-extract.js';
+import { modelIdMatches as desktopModelIdMatches } from '../../../desktop/main/backend/packs/pack-model-id.js';
 import { modelIdMatches as browserModelIdMatches } from '../../../web_ui/src/lib/packs/pack-manifest.js';
 import { modelIdMatches as packtoolModelIdMatches } from '../pack-json.js';
 
