@@ -4,7 +4,7 @@ import JSZip from 'jszip';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { writePackIndex, type PackIndexChunkRow, type PackIndexDocRow } from '../../build/index-writer.js';
 import { INDEX_FILE_NAME, PACK_JSON_NAME, type PackManifest } from '../../build/pack-json.js';
 import { verifyPack } from '../../build/verify.js';
@@ -251,6 +251,60 @@ describe('computeAndWriteLinks refreshes the index digest in pack.json', () => {
     const indexBytes = fs.readFileSync(path.join(docPath, INDEX_FILE_NAME));
     const manifest = JSON.parse(fs.readFileSync(path.join(docPath, PACK_JSON_NAME), 'utf8')) as Record<string, unknown>;
     expect((manifest['index'] as { sha256?: string }).sha256).toBe(indexDigest(indexBytes));
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it('restores the original directory pack if manifest publication fails after index replacement', async () => {
+    const root = newScratchDir();
+    const docPath = createPack(
+      path.join(root, 'rollback-docs-pack'),
+      'rollback-docs-pack',
+      'user',
+      'docs/guide.json',
+      [1, 0, 0, 0, 0, 0, 0, 0],
+    );
+    const trainingPath = createPack(
+      path.join(root, 'training-pack'),
+      'training-pack',
+      'training',
+      'docs/slide-001-S1.json',
+      [1, 0, 0, 0, 0, 0, 0, 0],
+    );
+    const indexPath = path.join(docPath, INDEX_FILE_NAME);
+    const manifestPath = path.join(docPath, PACK_JSON_NAME);
+    const lockPath = directoryLockPath(docPath);
+    const originalIndex = fs.readFileSync(indexPath);
+    const originalManifest = fs.readFileSync(manifestPath);
+    const realRenameSync = fs.renameSync.bind(fs);
+    let manifestRenameRejected = false;
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((source, target) => {
+      if (!manifestRenameRejected && path.resolve(String(target)) === manifestPath && String(source).includes('.tmp-')) {
+        manifestRenameRejected = true;
+        throw Object.assign(new Error('injected manifest publication failure'), { code: 'EIO' });
+      }
+      return realRenameSync(source, target);
+    });
+
+    try {
+      await expect(computeAndWriteLinks(docPath, trainingPath)).rejects.toThrow(
+        'publication failed (injected manifest publication failure)',
+      );
+    } finally {
+      renameSpy.mockRestore();
+    }
+
+    expect(manifestRenameRejected).toBe(true);
+    expect(fs.readFileSync(indexPath)).toEqual(originalIndex);
+    expect(fs.readFileSync(manifestPath)).toEqual(originalManifest);
+    expect((await verifyPack(docPath)).ok).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    await computeAndWriteLinks(docPath, trainingPath);
+
+    const indexBytes = fs.readFileSync(indexPath);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    expect((manifest['index'] as { sha256?: string }).sha256).toBe(indexDigest(indexBytes));
+    expect((await verifyPack(docPath)).ok).toBe(true);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 });

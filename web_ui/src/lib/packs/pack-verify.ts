@@ -78,6 +78,7 @@ function sortKeysDeep(value: unknown): unknown {
   if (typeof value === 'object' && value !== null) {
     const sorted: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
@@ -87,7 +88,24 @@ function sortKeysDeep(value: unknown): unknown {
       `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
+  if (typeof value === 'string') assertValidUnicode(value);
   return value;
+}
+
+function assertValidUnicode(value: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+  }
 }
 
 /**

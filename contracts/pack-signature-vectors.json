@@ -290,7 +290,7 @@
       "trusted": [
         {
           "key_id": "vectors-rsa",
-          "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA25TYRP7XohyURvBcTi+ZW+kqn/CKwEZ1kapKf9lWygE2tdoW/j7mRTVaWZ6OwwpEtA4Xv90YcoBF4CLTsiat6f0Gmqf91+ncD+q0HmhCk7xMV3ea4eOrLFqiFSxwJbxUSEf2PUR3RFz76KRvnDe1mgBN2Rk7STGhi4ljkJkl5gl1MDwrxmMetK+JhTjnAA+JahD0Rxqiph2W1tlyUjYpjv1uoKRKhL4gbV9hTUcJJij2PmCxomB7cKiUzV6bwFLJAJI2AQXePvfF50NXoDtHaDJ8nyAY+dmEv5p/fuetJy0NnKX3SA9Db67z+dPKEcirJDoYNO5e9aTE99p1upM0twIDAQAB"
+          "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0/Jrs0/YiF5sDDocafBPeN9aQZxVWHzcrmhhi3K8jKCJUl+us2nSD6ZhKmxoqG+ZSoFqisQi4QYN4mOmUbZobyZiI8NaLq12FSNy+xMCz2K7p93+9YgRk4OjlHzN3j0aD++HlauLp/Z+aI5vOOOb2GxYFWnDvB1OCzYNU8ysJfJ6WWmZSgwC4fPBcq/Mo2L4NQyvOM5JLjgCUdsvYb+pRM8kRurjEDNomSw335Zs9pIL0J5WYIEr74X2FXmfv/jdGmDUURj34lO1mRJxI6c6o9baq6la5cA4LZtSjbWn533E4KY7URYGinoJSciSXkQ42clFyRd/q/7LnWnmocCXCQIDAQAB"
         }
       ],
       "ok": false
@@ -306,6 +306,12 @@
       "id": "canon-1",
       "manifest_b64": "eyJrIjoi8J+OkyIsIm4iOi0wLCJiaWciOjkwMDcxOTkyNTQ3NDA5OTEsInMiOiJ0YWJcdG5sXG5xdW90ZVwiYnNcXCJ9",
       "canonical_hex": "7b22626967223a393030373139393235343734303939312c226b223a22f09f8e93222c226e223a302c2273223a227461625c746e6c5c6e71756f74655c2262735c5c227d"
+    }
+  ],
+  "canonical_rejected": [
+    {
+      "id": "unpaired-surrogate-value",
+      "manifest_b64": "eyJuYW1lIjoiXHVkODAwIn0="
     }
   ]
 }

@@ -16,6 +16,7 @@ const FILE = path.resolve(here, '..', '..', '..', 'contracts', 'pack-signature-v
 interface VectorFile {
   vectors: Array<{ id: string; manifest_b64: string; signature: unknown; trusted: Array<{ key_id: string; public_key: string }>; ok: boolean }>;
   canonical: Array<{ id: string; manifest_b64: string; canonical_hex: string }>;
+  canonical_rejected: Array<{ id: string; manifest_b64: string }>;
 }
 
 const data = JSON.parse(fs.readFileSync(FILE, 'utf8')) as VectorFile;
@@ -24,6 +25,7 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
   it('has both accept and refuse vectors and the expected keys (not vacuous)', () => {
     expect(data.vectors.length).toBeGreaterThan(0);
     expect(data.canonical.length).toBeGreaterThan(0);
+    expect(data.canonical_rejected.length).toBeGreaterThan(0);
     expect(data.vectors.some((vec) => vec.ok)).toBe(true);
     expect(data.vectors.filter((vec) => !vec.ok).length).toBeGreaterThan(10);
     for (const vec of data.vectors) {
@@ -61,6 +63,7 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
       expect(JSON.stringify(maskRsa(data))).toContain('<per-run-rsa-key>');
       expect(regenerated.vectors.length).toBe(data.vectors.length);
       expect(regenerated.canonical.length).toBe(data.canonical.length);
+      expect(regenerated.canonical_rejected).toEqual(data.canonical_rejected);
       expect(maskRsa(regenerated)).toEqual(maskRsa(data));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -84,5 +87,9 @@ describe('contracts/pack-signature-vectors.json (desktop verifier)', () => {
 
   it.each(data.canonical.map((c) => [c.id, c] as const))('canonical bytes %s', (_id, c) => {
     expect(Buffer.from(canonicalManifestBytes(Buffer.from(c.manifest_b64, 'base64'))).toString('hex')).toBe(c.canonical_hex);
+  });
+
+  it.each(data.canonical_rejected.map((c) => [c.id, c] as const))('rejects malformed Unicode %s', (_id, c) => {
+    expect(() => canonicalManifestBytes(Buffer.from(c.manifest_b64, 'base64'))).toThrow(/unpaired surrogate/);
   });
 });

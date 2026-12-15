@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Pack integrity and cross-runtime parity (#411):** Pack installation now bounds archive extraction, validates prebuilt index digests and embedding identity, and preserves retained documents and links through upgrade and removal. Python, Packtool, Desktop, and browser pack validation agree on manifest, signature, and archive rules. Packtool refreshes an unsigned pack's index digest after linking and refuses to mutate signed packs; directory link writers serialize updates. Versioned training assets resolve from the installed pack, and malformed video metadata is handled safely.
+
 - Desktop search and Chat recover after clearing the library and importing replacement documents. A request interrupted by clear reports that the document store is temporarily unavailable (#437).
 - Desktop batch uploads report an outcome for each selected file in order. The Documents page lets users retry selected failures without resubmitting successful files. If two uploads target the same document name with different content, the first successful upload is retained and the conflicting file can be renamed and added again (#438).
 

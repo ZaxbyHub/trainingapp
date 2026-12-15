@@ -1509,24 +1509,47 @@ export class PackManager {
       : (activePackOwners[0]?.id ?? null);
 
     this.stmt('UPDATE docs SET pack_id = ? WHERE id = ?').run(owner, docId);
-    for (const departingId of new Set(departingPackIds)) {
-      // Removing one inactive version does not retire links belonging to a
-      // different active version of the same pack ID.
-      if (activePackOwners.some((candidate) => candidate.id === departingId)) continue;
-      // When a surviving publisher already links a chunk, retire the outgoing
-      // publisher's link instead of relabeling it. Otherwise transfer the link
-      // so a retained document with only a user/other-pack claim keeps it.
-      this.stmt(
-        `UPDATE links SET pack_id = ?
-         WHERE pack_id = ? AND chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)
+    const departingIds = [...new Set(departingPackIds)].filter(
+      (departingId) => !activePackOwners.some((candidate) => candidate.id === departingId),
+    );
+    if (departingIds.length === 0) return;
+
+    // Snapshot every chunk eligible for link transfer before changing any link
+    // ownership. A correlated survivor check inside UPDATE is sensitive to
+    // SQLite's row visitation order: links transferred for one departing pack
+    // can otherwise look like surviving rows while processing the next pack.
+    const eligibleChunkIds = new Set<string>();
+    for (const departingId of departingIds) {
+      const eligible = this.stmt(
+        `SELECT DISTINCT outgoing.chunk_id AS chunk_id
+         FROM links AS outgoing
+         JOIN chunks AS c ON c.id = outgoing.chunk_id
+         WHERE outgoing.pack_id = ? AND c.doc_id = ?
            AND NOT EXISTS (
              SELECT 1 FROM links AS survivor
-             WHERE survivor.chunk_id = links.chunk_id
+             WHERE survivor.chunk_id = outgoing.chunk_id
                AND (survivor.pack_id IS NULL OR EXISTS (
                  SELECT 1 FROM packs AS p WHERE p.id = survivor.pack_id AND p.active = 1
                ))
            )`,
-      ).run(owner, departingId, docId);
+      ).all(departingId, docId) as Array<{ chunk_id: string }>;
+      for (const { chunk_id } of eligible) eligibleChunkIds.add(chunk_id);
+    }
+
+    const chunkIds = [...eligibleChunkIds];
+    // Stay below SQLite's historical 999 bind-variable limit, including the
+    // new owner and departing pack parameters.
+    const chunkBatchSize = 500;
+    for (const departingId of departingIds) {
+      // Removing one inactive version does not retire links belonging to a
+      // different active version of the same pack ID.
+      for (let offset = 0; offset < chunkIds.length; offset += chunkBatchSize) {
+        const batch = chunkIds.slice(offset, offset + chunkBatchSize);
+        const placeholders = batch.map(() => '?').join(', ');
+        this.stmt(
+          `UPDATE links SET pack_id = ? WHERE pack_id = ? AND chunk_id IN (${placeholders})`,
+        ).run(owner, departingId, ...batch);
+      }
     }
   }
 

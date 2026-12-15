@@ -297,6 +297,13 @@ function injectShippedLink(packDir: string, slideId: string): void {
   restampIndexDigest(packDir);
 }
 
+function setSupersedes(packDir: string, references: string[]): void {
+  const manifestPath = path.join(packDir, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+  manifest.supersedes = references;
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+}
+
 /** Rewrite the model stamp inside the pack's prebuilt index. */
 function tamperIndexModel(packDir: string, modelId: string): void {
   withIndexDb(packDir, (db) => {
@@ -425,6 +432,81 @@ describe('AC2 pack lifecycle keeps the active version intact (issue #411)', () =
       await manager.remove('ac2-links2', '1.0.0');
       // The ACTIVE version's own link row is not the inactive version's.
       expect(count(db, "SELECT COUNT(*) AS n FROM links WHERE slide_id = 'slide-V2'")).toBe(1);
+    },
+  );
+
+  itReal(
+    '[AC2] removing a pack preserves every link on a user-retained chunk',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const pack = await buildAndUnpackPack('ac2-user-links', '1.0.0', 'user-retained links');
+      injectShippedLink(pack, 'slide-user-one');
+      injectShippedLink(pack, 'slide-user-two');
+      await manager.install(pack);
+
+      const doc = db.prepare(
+        'SELECT d.id FROM docs AS d JOIN chunks AS c ON c.doc_id = d.id JOIN links AS l ON l.chunk_id = c.id LIMIT 1',
+      ).get() as { id: string } | undefined;
+      if (doc === undefined) throw new Error('installed pack has no linked document');
+      db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(doc.id, 'user');
+      await manager.remove('ac2-user-links');
+
+      const links = db.prepare(
+        'SELECT slide_id, pack_id FROM links WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?) ORDER BY slide_id',
+      ).all(doc.id) as Array<{ slide_id: string; pack_id: string | null }>;
+      expect(links).toEqual([
+        { slide_id: 'slide-user-one', pack_id: null },
+        { slide_id: 'slide-user-two', pack_id: null },
+      ]);
+    },
+  );
+
+  itReal(
+    '[AC2] superseding multiple link publishers preserves every link on a user-retained chunk',
+    { timeout: 120_000 },
+    async () => {
+      const { root, store, db } = await openWorkspace();
+      const manager = await makeManager(store, root, 'hash');
+      const outgoingA = await buildAndUnpackPack('ac2-outgoing-a', '1.0.0', 'shared outgoing links');
+      const outgoingB = await buildAndUnpackPack('ac2-outgoing-b', '1.0.0', 'shared outgoing links');
+      injectShippedLink(outgoingA, 'slide-a-one');
+      injectShippedLink(outgoingA, 'slide-a-two');
+      injectShippedLink(outgoingB, 'slide-b-one');
+      await manager.install(outgoingA);
+      await manager.install(outgoingB);
+
+      const doc = db.prepare(
+        'SELECT d.id FROM docs AS d JOIN chunks AS c ON c.doc_id = d.id JOIN links AS l ON l.chunk_id = c.id LIMIT 1',
+      ).get() as { id: string } | undefined;
+      if (doc === undefined) throw new Error('installed pack has no linked document');
+      const sharedChunk = db.prepare(
+        "SELECT chunk_id FROM links WHERE slide_id = 'slide-b-one'",
+      ).get() as { chunk_id: string } | undefined;
+      if (sharedChunk === undefined) throw new Error('second pack has no imported link');
+      // Importing B's identical chunks authoritatively replaces their links.
+      // Seed both valid publisher attributions after both installs so this test
+      // isolates reconciliation of multiple departing publishers.
+      const insertLink = db.prepare(
+        'INSERT OR REPLACE INTO links (chunk_id, slide_id, pack_id, score, rank, computed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      insertLink.run(sharedChunk.chunk_id, 'slide-a-one', 'ac2-outgoing-a', 0.8, 1, '2026-12-14T00:00:00Z');
+      insertLink.run(sharedChunk.chunk_id, 'slide-a-two', 'ac2-outgoing-a', 0.85, 1, '2026-12-14T00:00:00Z');
+      insertLink.run(sharedChunk.chunk_id, 'slide-b-one', 'ac2-outgoing-b', 0.9, 1, '2026-12-14T00:00:00Z');
+      db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)').run(doc.id, 'user');
+      const incoming = await buildAndUnpackPack('ac2-successor', '1.0.0', 'distinct successor content');
+      setSupersedes(incoming, ['ac2-outgoing-a@1.0.0', 'ac2-outgoing-b@1.0.0']);
+      await manager.install(incoming);
+
+      const links = db.prepare(
+        'SELECT slide_id, pack_id FROM links WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?) ORDER BY slide_id',
+      ).all(doc.id) as Array<{ slide_id: string; pack_id: string | null }>;
+      expect(links).toEqual([
+        { slide_id: 'slide-a-one', pack_id: null },
+        { slide_id: 'slide-a-two', pack_id: null },
+        { slide_id: 'slide-b-one', pack_id: null },
+      ]);
     },
   );
 

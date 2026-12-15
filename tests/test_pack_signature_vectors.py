@@ -39,10 +39,13 @@ def _verdict(vector) -> bool:
 def test_vectors_are_not_vacuous():
     assert len(VECTORS["vectors"]) > 0
     assert len(VECTORS["canonical"]) > 0
+    assert len(VECTORS["canonical_rejected"]) > 0
     for vector in VECTORS["vectors"]:
         assert {"id", "manifest_b64", "signature", "trusted", "ok"} <= vector.keys()
     for case in VECTORS["canonical"]:
         assert {"id", "manifest_b64", "canonical_hex"} <= case.keys()
+    for case in VECTORS["canonical_rejected"]:
+        assert {"id", "manifest_b64"} <= case.keys()
     oks = [v["ok"] for v in VECTORS["vectors"]]
     assert any(oks)
     assert oks.count(False) > 10
@@ -56,6 +59,14 @@ def test_signature_verdict_matches_shared_vector(vector):
 @pytest.mark.parametrize("case", VECTORS["canonical"], ids=lambda c: c["id"])
 def test_canonical_bytes_match_shared_vector(case):
     assert canonical_manifest_bytes(base64.b64decode(case["manifest_b64"])).hex() == case["canonical_hex"]
+
+
+@pytest.mark.parametrize(
+    "case", VECTORS["canonical_rejected"], ids=lambda c: c["id"]
+)
+def test_canonicalization_rejects_malformed_unicode(case):
+    with pytest.raises(PackExtractError, match="not encodable as UTF-8"):
+        canonical_manifest_bytes(base64.b64decode(case["manifest_b64"]))
 
 
 def test_signature_value_accepts_the_88_character_boundary():
