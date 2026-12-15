@@ -53,7 +53,8 @@ jobs:
           if ($nativeExit -ne 0) { exit $nativeExit }
           if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
           [xml]$j = Get-Content pytest-junit.xml
-          $tot = [int]$j.testsuites.tests
+          $tot = [int]($j.DocumentElement.GetAttribute('tests'))
+          if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "pytest_total=$tot floor=3000"
           if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
       - name: Run documented pytest matrix
@@ -67,7 +68,8 @@ jobs:
           if ($nativeExit -ne 0) { exit $nativeExit }
           if (-not (Test-Path pytest-junit.xml)) { throw 'junit receipt missing' }
           [xml]$j = Get-Content pytest-junit.xml
-          $tot = [int]$j.testsuites.tests
+          $tot = [int]($j.DocumentElement.GetAttribute('tests'))
+          if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "pytest_total=$tot floor=3000"
           if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
       - name: Publish native test receipt
