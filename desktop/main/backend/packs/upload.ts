@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { pipeline as streamPipeline } from 'node:stream/promises';
 import { MAX_PACK_ARCHIVE_BYTES, MAX_PACK_MULTIPART_BYTES } from './pack-size-limits.js';
 
 export { MAX_PACK_ARCHIVE_BYTES, MAX_PACK_MULTIPART_BYTES } from './pack-size-limits.js';
@@ -92,7 +92,7 @@ export async function stagePackUpload(
         fileTruncated = true;
         fail(new PackUploadError(`pack archive exceeds the ${MAX_PACK_ARCHIVE_BYTES} byte upload cap`, 413));
       });
-      pending.file = pipeline(file, fs.createWriteStream(archivePath, { flags: 'wx' })).catch(() => {
+      pending.file = streamPipeline(file, fs.createWriteStream(archivePath, { flags: 'wx' })).catch(() => {
         fail(new PackUploadError('could not stage pack archive'));
       });
     });

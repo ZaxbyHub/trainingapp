@@ -51,7 +51,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInflateRaw } from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { pipeline as streamPipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import {
   centralDirectorySizeAt,
@@ -248,9 +248,9 @@ async function streamEntry(
   const writer = fs.createWriteStream(entry.target, { flags: 'wx', highWaterMark: STREAM_CHUNK_BYTES });
   try {
     if (entry.compressionMethod === 8) {
-      await pipeline(source, createInflateRaw(), countAndLimit, writer);
+      await streamPipeline(source, createInflateRaw(), countAndLimit, writer);
     } else {
-      await pipeline(source, countAndLimit, writer);
+      await streamPipeline(source, countAndLimit, writer);
     }
   } catch (error) {
     if (error instanceof PackRefusal) throw error;

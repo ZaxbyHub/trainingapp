@@ -1220,7 +1220,8 @@ describe('#320 AC3 P1: bounded ZIP32 parsing and streaming stay in the child', (
     expect(child).toMatch(/findEocdOffset\s*\(/);
     expect(child).toMatch(/createReadStream\s*\(/);
     expect(child).toMatch(/createInflateRaw\s*\(/);
-    expect(child).toMatch(/pipeline\s*\(/);
+    expect(child).toMatch(/import\s*\{\s*pipeline\s+as\s+streamPipeline\s*\}\s*from\s*['"]node:stream\/promises['"]/);
+    expect(child).toMatch(/\bstreamPipeline\s*\(/);
     expect(child).toContain('MAX_PACK_ARCHIVE_BYTES');
     expect(child).not.toMatch(/readFileSync\s*\(/);
 
