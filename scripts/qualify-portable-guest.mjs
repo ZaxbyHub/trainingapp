@@ -477,12 +477,12 @@ async function runGuest() {
     // parsing: the crash text lands in the stderr file even while an error
     // dialog hangs the process.
     const brokenRunCmd = path.join(stage, 'broken-run.cmd');
-    fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExe.split('/').join('\\')}" > "${brokenErrFile.split('/').join('\\')}" 2>&1\r\n`);
+    fs.writeFileSync(brokenRunCmd, `@echo off\r\n"${brokenExe.split('/').join('\\')}" --enable-logging > "${brokenErrFile.split('/').join('\\')}" 2>&1\r\n`);
     try { fs.rmSync(brokenErrFile, { force: true }); } catch { /* fresh */ }
     const brokenJob = launchInJob(cmdExe,
       ['/c', brokenRunCmd.split('/').join('\\')],
       brokenDir,
-      { ...process.env });
+      { ...process.env, ELECTRON_ENABLE_LOGGING: '1' });
     // SEQUENCING (executed-run finding): the sidecar flushes are only
     // observable through the poller, so every gate waits on its own
     // marker; the escalation uses the OBSERVED pid.
