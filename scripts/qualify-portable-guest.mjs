@@ -478,7 +478,7 @@ async function runGuest() {
     const brokenJob = launchInJob(cmdExe,
       ['/c', brokenRunCmd.split('/').join('\\')],
       brokenDir,
-      { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY });
+      { ...process.env });
     // SEQUENCING (executed-run finding): the sidecar flushes are only
     // observable through the poller, so every gate waits on its own
     // marker; the escalation uses the OBSERVED pid.
@@ -491,12 +491,13 @@ async function runGuest() {
       // the observed root so the wrapper can complete its protocol.
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
     }
+    const observedStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
+    candidateAttempts.push({ dep: candidateDep, pid: brokenJob.getPid(), protocol: brokenJob.getOutput().slice(0, 200), stderr: observedStderr.slice(0, 300), wrapperErrors: brokenJob.getErrors().slice(0, 200) });
     const closeErr = await brokenJob.waitFor(/^JOB-CLOSE-ERR:/, 60000);
     const done = await brokenJob.waitFor(/^JOB-DONE$/, 60000);
     if (closeErr || !done) continue;
     brokenDigest = candidateDigest;
-    const brokenAppStderr = fs.existsSync(brokenErrFile) ? fs.readFileSync(brokenErrFile, 'utf8') : '';
-    candidateAttempts.push({ dep: candidateDep, stderr: brokenAppStderr.slice(0, 300), protocol: brokenJob.getOutput().slice(0, 120) });
+    const brokenAppStderr = observedStderr;
     const brokenText = brokenJob.getOutput() + '\n' + brokenAppStderr;
     const match = rejectionRe.exec(brokenText);
     if (match && brokenText.toLowerCase().includes(candidateDep.toLowerCase())) {
