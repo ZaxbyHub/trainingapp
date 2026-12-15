@@ -81,6 +81,7 @@ function makeSession(overrides: {
   uploadFile?: ReturnType<typeof vi.fn>;
   uploadBatch?: ReturnType<typeof vi.fn>;
   clearDocuments?: ReturnType<typeof vi.fn>;
+  deleteDocument?: ReturnType<typeof vi.fn>;
 }): DesktopSession {
   const apiClient = {
     listDocuments:
@@ -96,6 +97,7 @@ function makeSession(overrides: {
       overrides.uploadBatch ??
       vi.fn(async () => ({ total_files: 0, successful: 0, failed: 0, results: [] })),
     clearDocuments: overrides.clearDocuments ?? vi.fn(async () => ({ status: 'cleared' })),
+    deleteDocument: overrides.deleteDocument ?? vi.fn(async () => ({ status: 'deleted' })),
   } as unknown as ApiClient;
   return {
     baseUrl: 'http://127.0.0.1:4567',
@@ -678,16 +680,40 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
   });
 
-  it('DELETE is clear-all via the header button (no per-document delete in the contract)', async () => {
+  it('deletes the selected revision by stable store id when pack and user rows share a source path', async () => {
+    const sharedPath = 'C:/docs/manual.pdf';
+    let rows = [
+      { id: sharedPath, doc_id: 'doc-pack-412', can_delete: false, chunk_count: 4 },
+      { id: sharedPath, doc_id: 'doc-user-412', can_delete: true, chunk_count: 12 },
+    ];
+    const listDocuments = vi.fn(async () => ({ documents: rows, total: rows.length }));
+    const deleteDocument = vi.fn(async (id: string) => {
+      rows = rows.filter((row) => row.doc_id !== id);
+      return { status: 'deleted' };
+    });
+    renderWithSession(makeSession({ listDocuments, deleteDocument }));
+    await waitFor(() => expect(screen.getAllByText('manual.pdf')).toHaveLength(2));
+
+    expect(screen.getByLabelText('Delete manual.pdf')).toBeTruthy();
+    expect(screen.getAllByLabelText('Delete manual.pdf')).toHaveLength(1);
+    fireEvent.click(screen.getByLabelText('Delete manual.pdf'));
+    fireEvent.click(screen.getByLabelText('Confirm delete manual.pdf'));
+
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('doc-user-412'));
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByText('manual.pdf')).toHaveLength(1);
+    expect(screen.queryByLabelText('Delete manual.pdf')).toBeNull();
+  });
+
+  it('keeps clear-all available through the backend header action', async () => {
     const clearDocuments = vi.fn(async () => ({ status: 'cleared' }));
     const listDocuments = vi.fn(async () => ({
-      documents: [{ id: 'C:/docs/manual.pdf', chunk_count: 12 }],
+      documents: [{ id: 'C:/docs/manual.pdf', can_delete: false, chunk_count: 12 }],
       total: 1,
     }));
     renderWithSession(makeSession({ listDocuments, clearDocuments }));
     await waitFor(() => expect(screen.getByText(/manual\.pdf/i)).toBeTruthy());
 
-    // Per-document delete buttons are NOT rendered in Electron mode.
     expect(screen.queryByLabelText(/delete manual\.pdf/i)).toBeNull();
 
     // Two-step clear-all confirm, then the backend was cleared + re-listed.

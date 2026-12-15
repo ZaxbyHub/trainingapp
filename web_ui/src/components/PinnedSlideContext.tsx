@@ -36,6 +36,7 @@ export interface PinnedSlideContextProps {
   pinnedSlide: PinnedSlide;
   onDismiss: () => void;
   onExplainThisStep?: () => void;
+  onReturnToSlide?: () => void;
 }
 
 /** Section > Title — section only when a non-blank string; never a bare " > ".
@@ -51,7 +52,7 @@ export function pinnedSlideLabel(
 }
 
 export const PinnedSlideContext: React.FC<PinnedSlideContextProps> = React.memo(
-  ({ pinnedSlide, onDismiss, onExplainThisStep }) => {
+  ({ pinnedSlide, onDismiss, onExplainThisStep, onReturnToSlide }) => {
     const stale = pinnedSlide.stale === true;
     return (
       <section
@@ -67,6 +68,17 @@ export const PinnedSlideContext: React.FC<PinnedSlideContextProps> = React.memo(
           {stale && ' — stale (player session moved on; not attached to questions)'}
         </span>
         <span className="chat-pin__actions">
+          {onReturnToSlide && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={onReturnToSlide}
+              data-testid="pinned-slide-return"
+              aria-label={`Return to slide ${pinnedSlideLabel(pinnedSlide)}`}
+            >
+              Return to slide
+            </Button>
+          )}
           {!stale && (
             <Button
               size="sm"

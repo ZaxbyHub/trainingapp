@@ -53,7 +53,7 @@ function sqliteVecVersion() {
 // missing stamp before comparing rows; driver_stamp is per-runtime (carried
 // as explicit evidence in every verdict, never silently fallback-named), so
 // driver drift is visible instead of surfacing as an opaque row mismatch.
-const CONTRACT_STAMP = 'store-schema-v5';
+const CONTRACT_STAMP = 'store-schema-v6';
 const DRIVER_STAMP = 'interop-node-1';
 
 function fail(message) {

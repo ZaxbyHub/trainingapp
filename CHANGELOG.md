@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Desktop API parity (#412):** Desktop questions can use the active training slide and linked procedures. API requests receive the clinical refusal before inference when applicable. PDF citations show the source page and supporting excerpt, and Desktop can delete individual user documents while preserving pack-owned content. Pack uploads and signed updates stage archives to disk, including large Storyline packs. Electron uses the signed-in OS user's library and hides the browser profile controls.
+
 - **Pack integrity and cross-runtime parity (#411):** Pack installation now bounds archive extraction, validates prebuilt index digests and embedding identity, and preserves retained documents and links through upgrade and removal. Python, Packtool, Desktop, and browser pack validation agree on manifest, signature, and archive rules. Packtool refreshes an unsigned pack's index digest after linking and refuses to mutate signed packs; directory link writers serialize updates. Versioned training assets resolve from the installed pack, and malformed video metadata is handled safely.
 
 - Desktop search and Chat recover after clearing the library and importing replacement documents. A request interrupted by clear reports that the document store is temporarily unavailable (#437).

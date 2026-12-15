@@ -46,8 +46,11 @@ contextBridge.exposeInMainWorld('desktopApi', {
   // the updates:available push. The checker never executes an installer.
   getUpdateStatus: () => ipcRenderer.invoke('desktop:updates:status'),
   setUpdateOptIn: (enabled: boolean) => ipcRenderer.invoke('desktop:updates:set-opt-in', enabled),
+  setUpdateFeed: (url: string | null) => ipcRenderer.invoke('desktop:updates:set-feed', url),
+  pickUpdateFeed: () => ipcRenderer.invoke('desktop:updates:pick-feed'),
   checkForUpdates: () => ipcRenderer.invoke('desktop:updates:check-now'),
   applyPackUpdate: (packId: string) => ipcRenderer.invoke('desktop:updates:apply', packId),
+  installPackFromPicker: () => ipcRenderer.invoke('desktop:packs:install-from-picker'),
   // F-008/PRR-008: the shell deny-alls window-open and navigation, so the app
   // update notice reaches the OS browser ONLY through this allowlisted handler.
   openUpdateExternal: (url: string) => ipcRenderer.invoke('desktop:updates:open-external', url),

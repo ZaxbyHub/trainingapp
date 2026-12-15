@@ -75,9 +75,10 @@ resolve to (the default URL uses the Releases "latest" asset pattern).
 
 - **Packs:** Documents page → Knowledge Packs → **Update** on the badge row. Requires the
   opt-in; installation reuses the hardened zip pipeline, then the new version becomes active.
-  Pack artifacts are capped at **50 MiB** — the loopback install route refuses larger zips, and
+  Pack archives are capped at **512 MiB** compressed. The loopback route streams uploads to disk, and
   the feed schema enforces the same ceiling on pack `size_bytes` (app installers are manual
   downloads and use the app entry's own cap).
+  Larger pack downloads get more time to finish. A download times out after 60 seconds without progress.
 - **App binary:** Settings → Updates → download from the notice → run the installer
   (per-user NSIS; profiles, packs, and settings survive — `deleteAppDataOnUninstall` is false).
 

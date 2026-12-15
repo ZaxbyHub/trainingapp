@@ -43,7 +43,7 @@ NODE_DRIVER = Path(__file__).resolve().parent / "interop_node.mjs"
 FIXTURE_LITERAL = "contracts/tests/store-interop/fixture.json"
 # Issue #325 AC3: paired contract/driver stamps (mirrors interop_node.mjs).
 # run_interop.py refuses a mismatched pair BEFORE comparing rows.
-CONTRACT_STAMP = "store-schema-v5"
+CONTRACT_STAMP = "store-schema-v6"
 DRIVER_STAMP_PYTHON = "interop-python-1"
 SCHEMA_LITERAL = "contracts/store.schema.sql"
 # sqlite-vec computes L2 distances in float32, so returned values differ from

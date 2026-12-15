@@ -82,8 +82,8 @@
         "size_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 52428800,
-          "description": "pack artifacts install through the loopback route which caps zips at 50 MiB"
+          "maximum": 536870912,
+          "description": "Maximum compressed size of a pack artifact accepted by the loopback installer (512 MiB)."
         },
         "download_url": {
           "type": "string",

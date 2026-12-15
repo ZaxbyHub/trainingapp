@@ -62,7 +62,7 @@ import stat
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from jsonschema import Draft202012Validator, FormatChecker
 
@@ -911,3 +911,41 @@ class PackManager:
     def list_installed(self) -> List[PackRecord]:
         with _registry_lock:
             return [PackRecord.from_dict(row) for row in self._rows()]  # type: ignore[arg-type]
+
+    @staticmethod
+    def _claimed_doc_ids(rows: List[Dict[str, Any]]) -> Set[str]:
+        """All pack-owned document ids, including retained inactive versions."""
+        return {
+            info["doc_id"]
+            for row in rows
+            for info in (row.get("docs") or {}).values()
+            if isinstance(info, dict) and isinstance(info.get("doc_id"), str)
+        }
+
+    def list_user_documents(self) -> List[Dict[str, Any]]:
+        """List user documents with pack ownership resolved under registry lock."""
+        with _registry_lock:
+            rows = self._rows()
+            return self.store.get_all_documents(self._claimed_doc_ids(rows))
+
+    def delete_user_document(self, reference: str) -> str:
+        """Delete an exact user document reference without racing pack changes.
+
+        Lock order matches install/rollback/remove (registry then vector store).
+        The VectorStore rechecks ownership and resolves the reference while its
+        own write lock is held. The pack lifecycle's legacy delete_document path
+        remains separate and keeps its pack-chunk fallback.
+        """
+        with _registry_lock:
+            rows = self._rows()
+            return self.store.delete_user_document(
+                reference, self._claimed_doc_ids(rows)
+            )
+
+    def resolve_pinned_slide(
+        self, slide_id: str, pack_id: Optional[str] = None
+    ) -> List[Any]:
+        """Resolve only active training-pack slide and linked SOP evidence."""
+        from pinned_slide import resolve_pinned_slide
+
+        return resolve_pinned_slide(self, slide_id, pack_id)

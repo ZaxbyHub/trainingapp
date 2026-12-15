@@ -6,7 +6,7 @@ import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
 import { DropZone } from '../components/DropZone';
 import { DocumentList } from '../components/DocumentList';
 import { useToast } from '../components/ToastProvider';
-import type { DocumentEntry } from '../types/document';
+import { documentEntryIdentity, type DocumentEntry } from '../types/document';
 import { extractDocument, SUPPORTED_EXTENSIONS } from '../lib/processing/extractor-factory';
 import { TextChunker } from '../lib/processing/text-chunker';
 import { loadDocuments, saveDocuments, upsertDocument, deleteDocument as deleteDocumentFromStore, onDocumentsRemoteChange } from '../lib/storage/document-store';
@@ -278,6 +278,8 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
   const fileType = (fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.') + 1) : '').toLowerCase();
   return {
     id: doc.id,
+    ...(doc.doc_id !== undefined ? { serverDocId: doc.doc_id } : {}),
+    ...(doc.can_delete !== undefined ? { canDelete: doc.can_delete } : {}),
     fileName,
     fileSize: 0,
     fileType,
@@ -367,11 +369,10 @@ function releaseUploadDoc(
 export function DocumentsPage() {
   // U3b: surface user-facing failures (and delete success) as toasts.
   const { showToast } = useToast();
-  // B9 (issue #67): inside Electron the desktop backend store is authoritative.
-  // Uploads go through apiClient (/ingest/file), listing through GET /documents,
-  // and deletion is the contract's clear-all (no per-document delete exists in
-  // the frozen contract) behind an explicit confirm. Browser-local behavior is
-  // byte-identical when the preload bridge is absent.
+  // Electron uses the desktop backend as the authoritative document store:
+  // uploads and listing use its API, and #412 adds per-document delete by
+  // stable store id with a server ownership guard. Browser-local behavior is
+  // unchanged when the preload bridge is absent.
   const { session: desktopSession } = useDesktopSession();
   const electronMode = isElectron() && desktopSession !== null;
   const [clearAllConfirming, setClearAllConfirming] = useState(false);
@@ -2081,10 +2082,39 @@ export function DocumentsPage() {
   // the deleted document; the state update below re-arms the debounce with the
   // post-delete list (read from the ref at fire time).
   const handleDelete = useCallback(async (docId: string) => {
-    // B9 (issue #67): Electron mode hides the per-document delete (the frozen
-    // contract only exposes clear-all) — the button is not rendered at all,
-    // so reaching here means a stale caller; keep it a safe no-op.
-    if (electronMode) return;
+    if (electronMode) {
+      if (!desktopSession) return;
+      const entry = latestDocumentsRef.current.find((doc) => documentEntryIdentity(doc) === docId);
+      if (!entry || entry.canDelete === false) return;
+      setDeletingId(docId);
+      let deleted = false;
+      try {
+        // Keep the source path as the visible row id. Prefer the server's
+        // stable document identity for deletion; older responses fall back to
+        // the exact path id (never a basename guess).
+        await desktopSession.apiClient.deleteDocument(entry.serverDocId ?? entry.id);
+        deleted = true;
+        const listing = await desktopSession.apiClient.listDocuments();
+        setDocuments(listing.documents.map(serverDocToEntry));
+        window.dispatchEvent(new CustomEvent('documents-changed'));
+        showToast('Document deleted', 'success');
+      } catch (error) {
+        if (deleted) {
+          // The server confirmed deletion; keep the visible row in sync even
+          // if the follow-up list request failed.
+          setDocuments((previous) => previous.filter((doc) => documentEntryIdentity(doc) !== docId));
+          window.dispatchEvent(new CustomEvent('documents-changed'));
+          const message = error instanceof Error ? error.message : String(error);
+          showToast(`Document deleted, but the desktop library could not refresh: ${message}`, 'error');
+        } else {
+          console.error('Failed to delete desktop document:', error);
+          showToast('Failed to delete document. Please try again.', 'error');
+        }
+      } finally {
+        setDeletingId(null);
+      }
+      return;
+    }
     setDeletingId(docId);
 
     try {
@@ -2143,7 +2173,7 @@ export function DocumentsPage() {
     } finally {
       setDeletingId(null);
     }
-  }, [electronMode]);
+  }, [desktopSession, electronMode, showToast]);
 
   // B9 (issue #67): Electron-mode clear-all (the contract's DELETE /documents).
   // Two-step confirm because it removes EVERY document on the backend.
@@ -2305,7 +2335,7 @@ export function DocumentsPage() {
         )}
         <DocumentList
           documents={documents}
-          onDelete={electronMode ? undefined : handleDelete}
+          onDelete={handleDelete}
           deletingId={deletingId}
           onCancelIndexing={electronMode ? undefined : handleCancelIndexing}
         />

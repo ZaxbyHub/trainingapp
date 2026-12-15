@@ -42,7 +42,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeForSearch } from '../ingest/normalize.js';
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 /** Structural subset of a better-sqlite3 Database this module needs. */
 export interface StoreDb {
@@ -524,6 +524,17 @@ export function migrate(db: StoreDb): number {
     // Stores already at v5 re-attempt the manifest reconciliation on every
     // migrate() entry (heals a pending store once its manifest is readable).
     reconcileDocClaims(db);
+  }
+  if (version < 6) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE chunks ADD COLUMN page_number INTEGER');
+      db.prepare("UPDATE meta SET value = '6' WHERE key = 'schema_version'").run();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
   return readSchemaVersion(db);
 }

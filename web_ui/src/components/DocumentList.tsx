@@ -8,7 +8,7 @@
  */
 
 import React, { useCallback, useState, useRef, useLayoutEffect } from 'react';
-import type { DocumentEntry } from '../types/document';
+import { documentEntryIdentity, type DocumentEntry } from '../types/document';
 import { Button, Icon, IconButton, ProgressBar, StatusPill, type IconName } from '../ui';
 import { cx } from '../ui/cx';
 import { DOC_DATE_FORMAT_OPTIONS, ITEM_HEIGHT, STACKED_ITEM_HEIGHT, STACKED_MAX_WIDTH } from './documentRowLayout';
@@ -17,9 +17,7 @@ import '../pages/documents.css';
 interface DocumentListProps {
   documents: DocumentEntry[];
   /**
-   * B9 (issue #67): optional. When omitted (Electron mode — the frozen
-   * contract only exposes clear-all, rendered by the page header), the
-   * per-document delete button is not rendered at all.
+   * Optional. When omitted, the per-document delete button is not rendered.
    */
   onDelete?: (docId: string) => void;
   deletingId: string | null;
@@ -162,6 +160,7 @@ const DocumentItem = React.memo<{
    *  row (its Confirm button is about to be replaced) before the row goes away. */
   onDeleteConfirmed?: (docId: string) => void;
 }>(({ doc, onDelete, isDeleting, onCancelIndexing, onDeleteConfirmed }) => {
+  const rowIdentity = documentEntryIdentity(doc);
   // U5: two-step delete confirmation. First click of the trash icon arms the
   // inline confirm (reusing the SidebarConversationItem idiom); Confirm fires
   // onDelete, Cancel reverts. Keeps the virtualized 60px row height by showing
@@ -211,9 +210,9 @@ const DocumentItem = React.memo<{
   const handleConfirmDelete = useCallback(() => {
     pendingFocusRef.current = null;
     setIsConfirming(false);
-    onDelete?.(doc.id);
-    onDeleteConfirmed?.(doc.id);
-  }, [doc.id, onDelete, onDeleteConfirmed]);
+    onDelete?.(rowIdentity);
+    onDeleteConfirmed?.(rowIdentity);
+  }, [rowIdentity, onDelete, onDeleteConfirmed]);
 
   const handleCancelDelete = useCallback(() => {
     pendingFocusRef.current = 'trash';
@@ -323,9 +322,9 @@ const DocumentItem = React.memo<{
         </div>
       ) : (
         <div className="app-doc__actions">
-          {onDelete ? (
+          {onDelete && doc.canDelete !== false ? (
             /* Delete trigger button (arms the inline confirm). Not rendered in
-               B9 Electron mode (no per-document delete in the frozen contract). */
+               B9 Electron mode unless the backend exposes per-document deletion. */
             <IconButton
               icon="trash"
               size="sm"
@@ -361,8 +360,8 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
     const lastScrollTopRef = useRef(0);
     const listOffsetRef = useRef(0);
     const previousHeightRef = useRef(itemHeight);
-    // The document whose row holds keyboard focus. Keyed by id (not index) so it
-    // survives a layout switch; that row is always kept mounted (see below).
+    // The document row holding keyboard focus. Keyed by stable row identity (not
+    // index) so it survives a layout switch; that row stays mounted (see below).
     const [focusedId, setFocusedId] = useState<string | null>(null);
     // Kept current so handleDeleteConfirmed can stay referentially stable (the memoized
     // rows must not re-render on every list update).
@@ -386,8 +385,8 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
     const pendingRemovalIdsRef = useRef<Set<string>>(new Set());
 
     const findRow = (id: string): HTMLElement | undefined =>
-      Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-doc-id]') ?? []).find(
-        (el) => el.dataset.docId === id
+      Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-document-identity]') ?? []).find(
+        (el) => el.dataset.documentIdentity === id
       );
 
     // Confirm removes the focused Confirm button (and, once the delete lands, the row):
@@ -398,16 +397,16 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
       const docs = documentsRef.current;
       const pending = pendingRemovalIdsRef.current;
       pending.add(docId);
-      const index = docs.findIndex((doc) => doc.id === docId);
-      const isLive = (doc: DocumentEntry) => !pending.has(doc.id);
+      const index = docs.findIndex((doc) => documentEntryIdentity(doc) === docId);
+      const isLive = (doc: DocumentEntry) => !pending.has(documentEntryIdentity(doc));
       const neighbour = docs.slice(index + 1).find(isLive) ?? docs.slice(0, index).reverse().find(isLive);
       const listEl = listRef.current;
       pendingDeletesRef.current += 1;
       const target =
         neighbour === undefined
           ? undefined
-          : Array.from(listEl?.querySelectorAll<HTMLElement>('[data-doc-id]') ?? [])
-              .find((el) => el.dataset.docId === neighbour.id)
+          : Array.from(listEl?.querySelectorAll<HTMLElement>('[data-document-identity]') ?? [])
+              .find((el) => el.dataset.documentIdentity === documentEntryIdentity(neighbour))
               ?.querySelector<HTMLElement>('[data-doc-action="delete"]');
       target?.focus();
       // A natively disabled control (a delete already running on that row) ignores focus():
@@ -441,7 +440,7 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
       previousLengthRef.current = documents.length;
       const pendingRemovals = pendingRemovalIdsRef.current;
       if (pendingRemovals.size > 0) {
-        const present = new Set(documents.map((doc) => doc.id));
+        const present = new Set(documents.map(documentEntryIdentity));
         pendingRemovals.forEach((id) => {
           if (!present.has(id)) pendingRemovals.delete(id);
         });
@@ -583,7 +582,7 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
     // The focused row (and its neighbours, so Tab / Shift+Tab still reach the next
     // and previous rows) stays mounted wherever the window is: unmounting a focused
     // control drops focus to <body>. Rendered in index order to keep tab order.
-    const focusedIndex = focusedId === null ? -1 : documents.findIndex((doc) => doc.id === focusedId);
+    const focusedIndex = focusedId === null ? -1 : documents.findIndex((doc) => documentEntryIdentity(doc) === focusedId);
     const renderedSet = new Set<number>();
     for (let i = startIndex; i < endIndex; i++) renderedSet.add(i);
     if (focusedIndex >= 0) {
@@ -624,20 +623,22 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
         <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
           {renderedIndices.map((index) => {
             const doc = documents[index]!;
+            const rowIdentity = documentEntryIdentity(doc);
             return (
               <div
-                key={doc.id}
+                key={rowIdentity}
                 role="listitem"
                 // Pinned rows make the mounted set non-contiguous: say where each sits.
                 aria-setsize={totalItems}
                 aria-posinset={index + 1}
                 data-doc-id={doc.id}
+                data-document-identity={rowIdentity}
                 className="app-doc-list__item"
-                onFocus={() => setFocusedId(doc.id)}
+                onFocus={() => setFocusedId(rowIdentity)}
                 onBlur={(event) => {
                   // Focus moving to another control in the same row keeps it pinned.
                   if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                    setFocusedId((current) => (current === doc.id ? null : current));
+                    setFocusedId((current) => (current === rowIdentity ? null : current));
                   }
                 }}
                 style={{
@@ -651,7 +652,7 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
                 <DocumentItem
                   doc={doc}
                   onDelete={onDelete}
-                  isDeleting={deletingId === doc.id}
+                  isDeleting={deletingId === rowIdentity}
                   onCancelIndexing={onCancelIndexing}
                   onDeleteConfirmed={handleDeleteConfirmed}
                 />

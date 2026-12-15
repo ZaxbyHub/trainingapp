@@ -299,6 +299,20 @@ describe('ApiClient', () => {
     });
   });
 
+  describe('deleteDocument', () => {
+    it('DELETEs one encoded document id as a single path segment', async () => {
+      mockFetch.mockResolvedValue(createSuccessResponse({ status: 'deleted' }));
+      const client = new ApiClient('http://127.0.0.1:4567', 'token', 'X-Desktop-Token');
+      await client.deleteDocument('C:/docs/manual.pdf');
+
+      const [url] = mockFetch.mock.calls[0] as [string, unknown];
+      const opts = getLastCallOptions();
+      expect(url).toBe('http://127.0.0.1:4567/documents/C%3A%2Fdocs%2Fmanual.pdf');
+      expect(opts.method).toBe('DELETE');
+      expect(opts.headers).toEqual(expect.objectContaining({ 'X-Desktop-Token': 'token' }));
+    });
+  });
+
   describe('ask', () => {
     it('POST /ask with question in body', async () => {
       mockFetch.mockResolvedValue(createSuccessResponse({ question: 'q', answer: 'a', sources: [], context_length: 0, inference_time: 10 }));

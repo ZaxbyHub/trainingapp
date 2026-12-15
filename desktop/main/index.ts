@@ -11,7 +11,7 @@
 // be installed before any other module evaluates, so dependency-evaluation
 // console output is captured from the very first line.
 import { activateDiagnosticsLogging, attachRendererCapture } from './logging.js';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,17 +79,20 @@ import { migrateLegacyStoreLayout, resolveProfileLayout } from './backend/store/
 import {
   applyPackUpdate,
   checkAppUpdateVerified,
-  downloadArtifactBytes,
   fetchFeedText,
   loadUpdatesState,
-  loopbackPackInstaller,
+  loopbackPackInstallerFile,
+  readPackFeedFile,
   runUpdateCheck,
   saveUpdatesState,
+  validateSignedFeedDocument,
   DEFAULT_UPDATE_FEED_URL,
   UPDATE_FEED_PUBLIC_KEY,
   type AppUpdateCandidate,
   type PackUpdateCandidate,
 } from './update-checker.js';
+import { downloadArtifactFileWithElectron } from './electron-artifact-transport.js';
+import { MAX_PACK_ARCHIVE_BYTES } from './backend/packs/pack-size-limits.js';
 import {
   DEFAULT_TOKEN_HEADER_NAME,
   getLoopbackGuard,
@@ -732,8 +735,10 @@ export function bootstrap(): void {
         appliedAt: string;
       } | null;
     }
-    const updatesFeedUrl = (): string =>
-      loadUpdatesState(updatesProfileDir).feedUrl ?? DEFAULT_UPDATE_FEED_URL;
+    const updatesFeedUrl = (): string => {
+      const state = loadUpdatesState(updatesProfileDir);
+      return state.feedFile !== undefined ? 'pack-feed.json' : state.feedUrl ?? DEFAULT_UPDATE_FEED_URL;
+    };
     const emptyUpdatesStatus = (): UpdatesStatusPayload => ({
       optIn: loadUpdatesState(updatesProfileDir).optIn,
       feedUrl: updatesFeedUrl(),
@@ -777,10 +782,23 @@ export function bootstrap(): void {
       const generation = ++updateCheckGeneration;
       const state = loadUpdatesState(updatesProfileDir);
       if (!state.optIn) return;
+      const fetchConfiguredFeed = async (url: string): Promise<string> => {
+        if (state.feedFile === undefined) return fetchFeedText(url);
+        const text = readPackFeedFile(state.feedFile);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new Error('selected pack-feed.json is not valid JSON');
+        }
+        const provenance = validateSignedFeedDocument(parsed, [UPDATE_FEED_PUBLIC_KEY]);
+        if (!provenance.ok) throw new Error(provenance.detail ?? 'selected pack feed failed trust validation');
+        return text;
+      };
       const outcome = await runUpdateCheck(
         state,
         await installedPackRecords(),
-        { fetchFeed: fetchFeedText },
+        { fetchFeed: fetchConfiguredFeed },
         [UPDATE_FEED_PUBLIC_KEY],
       );
       if (outcome.skipped) return;
@@ -811,6 +829,7 @@ export function bootstrap(): void {
         saveUpdatesState(updatesProfileDir, {
           optIn: enabled,
           ...(current.feedUrl !== undefined ? { feedUrl: current.feedUrl } : {}),
+          ...(current.feedFile !== undefined ? { feedFile: current.feedFile } : {}),
         });
       } catch (err) {
         // F-016: mirror check-now's structured failure instead of rejecting
@@ -843,6 +862,125 @@ export function bootstrap(): void {
         pushUpdatesStatus();
       }
       return { ok: true as const, status: updatesStatus, persisted: true as const };
+    });
+    ipcMain.handle('desktop:updates:set-feed', (_event, feedUrl: unknown) => {
+      if (feedUrl !== null && typeof feedUrl !== 'string') {
+        return { ok: false as const, detail: 'feed URL must be HTTPS or null' };
+      }
+      if (typeof feedUrl === 'string') {
+        if (feedUrl.length > 2048) return { ok: false as const, detail: 'feed URL is too long' };
+        let parsed: URL;
+        try {
+          parsed = new URL(feedUrl);
+        } catch {
+          return { ok: false as const, detail: 'feed URL is not valid' };
+        }
+        if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+          return { ok: false as const, detail: 'feed URL must use HTTPS without credentials' };
+        }
+      }
+      try {
+        const current = loadUpdatesState(updatesProfileDir);
+        saveUpdatesState(updatesProfileDir, {
+          optIn: current.optIn,
+          ...(typeof feedUrl === 'string' ? { feedUrl } : {}),
+        });
+      } catch {
+        return { ok: false as const, detail: 'could not save the update feed setting' };
+      }
+      updateCheckGeneration += 1;
+      lastOutcomeEntries = {};
+      updatesStatus = emptyUpdatesStatus();
+      pushUpdatesStatus();
+      return {
+        ok: true as const,
+        source: feedUrl === null ? 'default' as const : 'https' as const,
+      };
+    });
+    ipcMain.handle('desktop:updates:pick-feed', async () => {
+      let selectedPath: string | undefined;
+      try {
+        const focusedWindow = BrowserWindow.getFocusedWindow();
+        const choice = focusedWindow === null
+          ? await dialog.showOpenDialog({
+              title: 'Select a signed pack-feed.json',
+              properties: ['openFile'],
+              filters: [{ name: 'Signed pack feed', extensions: ['json'] }],
+            })
+          : await dialog.showOpenDialog(focusedWindow, {
+              title: 'Select a signed pack-feed.json',
+              properties: ['openFile'],
+              filters: [{ name: 'Signed pack feed', extensions: ['json'] }],
+            });
+        if (choice.canceled) return { ok: false as const, cancelled: true as const };
+        selectedPath = choice.filePaths[0];
+        if (selectedPath === undefined || path.basename(selectedPath).toLowerCase() !== 'pack-feed.json') {
+          return { ok: false as const, detail: 'select a file named pack-feed.json' };
+        }
+        const text = readPackFeedFile(selectedPath);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          return { ok: false as const, detail: 'selected pack-feed.json is not valid JSON' };
+        }
+        const provenance = validateSignedFeedDocument(parsed, [UPDATE_FEED_PUBLIC_KEY]);
+        if (!provenance.ok) return { ok: false as const, detail: provenance.detail ?? 'selected pack feed failed trust validation' };
+        const current = loadUpdatesState(updatesProfileDir);
+        try {
+          saveUpdatesState(updatesProfileDir, { optIn: current.optIn, feedFile: path.resolve(selectedPath) });
+        } catch {
+          return { ok: false as const, detail: 'could not save the selected pack feed setting' };
+        }
+        updateCheckGeneration += 1;
+        lastOutcomeEntries = {};
+        updatesStatus = emptyUpdatesStatus();
+        pushUpdatesStatus();
+        return { ok: true as const, source: 'local' as const, filename: 'pack-feed.json' as const };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'could not select a trusted pack feed';
+        return { ok: false as const, detail: /pack-feed\.json|signature|schema|HTTPS|feed document/i.test(detail) ? detail : 'could not select a trusted pack feed' };
+      }
+    });
+    ipcMain.handle('desktop:packs:install-from-picker', async () => {
+      try {
+        const focusedWindow = BrowserWindow.getFocusedWindow();
+        const choice = focusedWindow === null
+          ? await dialog.showOpenDialog({
+              title: 'Install a Knowledge Pack',
+              properties: ['openFile'],
+              filters: [{ name: 'Knowledge Pack ZIP', extensions: ['zip'] }],
+            })
+          : await dialog.showOpenDialog(focusedWindow, {
+              title: 'Install a Knowledge Pack',
+              properties: ['openFile'],
+              filters: [{ name: 'Knowledge Pack ZIP', extensions: ['zip'] }],
+            });
+        if (choice.canceled) return { ok: false as const, cancelled: true as const };
+        const archivePath = choice.filePaths[0];
+        if (archivePath === undefined) return { ok: false as const, detail: 'no pack archive was selected' };
+        let info: ReturnType<typeof lstatSync>;
+        try {
+          info = lstatSync(archivePath);
+        } catch {
+          return { ok: false as const, detail: 'selected pack archive is unavailable' };
+        }
+        if (!info.isFile() || info.isSymbolicLink()) return { ok: false as const, detail: 'selected pack archive must be a regular file' };
+        if (info.size <= 0 || info.size > MAX_PACK_ARCHIVE_BYTES) {
+          return { ok: false as const, detail: `pack archive must be between 1 byte and ${MAX_PACK_ARCHIVE_BYTES} bytes` };
+        }
+        const filename = path.basename(archivePath);
+        if (!filename.toLowerCase().endsWith('.zip')) return { ok: false as const, detail: 'pack install accepts .zip archives only' };
+        const installed = await loopbackPackInstallerFile(
+          backendHandle.url,
+          getLaunchToken(),
+          DEFAULT_TOKEN_HEADER_NAME,
+        )(archivePath, filename);
+        return { ok: true as const, packId: installed.packId, version: installed.version };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'pack install failed';
+        return { ok: false as const, detail: /HTTP \d+|signature|zip|archive|pack install|file cap|loopback|upload|identity|JSON/i.test(detail) ? detail : 'pack install failed' };
+      }
     });
     ipcMain.handle('desktop:updates:check-now', async () => {
       if (!loadUpdatesState(updatesProfileDir).optIn) {
@@ -882,8 +1020,8 @@ export function bootstrap(): void {
           candidate,
           entry,
           {
-            downloadArtifact: downloadArtifactBytes,
-            installPack: loopbackPackInstaller(backendHandle.url, getLaunchToken(), DEFAULT_TOKEN_HEADER_NAME),
+            downloadArtifactFile: downloadArtifactFileWithElectron,
+            installZipFile: loopbackPackInstallerFile(backendHandle.url, getLaunchToken(), DEFAULT_TOKEN_HEADER_NAME),
           },
           [UPDATE_FEED_PUBLIC_KEY],
         );

@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import app_paths
 from config import default_gguf_threads
-from document_processor import DocumentProcessor
+from document_processor import DocumentChunk, DocumentProcessor
 from learn_panel import build_learn_results
 from llm_interface import InferenceConfig, QueryCancelled, SmartLLM
 from vector_store import VectorStore
@@ -440,6 +440,7 @@ class RAGEngine:
         conversation_history: Optional[list] = None,
         cancellation_event: Optional[threading.Event] = None,
         stream_callback: Optional[Callable[[str], None]] = None,
+        pinned_evidence: Optional[List[DocumentChunk]] = None,
     ) -> QueryResult:
         """
         Answer a question using RAG.
@@ -453,6 +454,8 @@ class RAGEngine:
             cancellation_event: Optional threading.Event that signals cancellation.
                 If set, the query will stop at the next checkpoint and return
                 a cancelled result.
+            pinned_evidence: Up to five trusted active-pack chunks resolved by
+                the API from a slide identity; renderer text is never accepted.
 
         Returns:
             QueryResult with answer and metadata
@@ -705,6 +708,33 @@ class RAGEngine:
             chunks_retrieved = len(final_chunks)
             final_chunks_with_scores = [(chunk, None) for chunk in final_chunks]
 
+        # A trusted active-pack pin is first in the context budget and citation
+        # list. It is bounded by the resolver and does not consume regular
+        # retrieval top-k. Deduplicate chunks already found by ordinary RAG.
+        if pinned_evidence:
+            def _evidence_key(chunk):
+                chunk_id = getattr(chunk, "chunk_id", None)
+                if chunk_id:
+                    return ("chunk", chunk_id)
+                doc_id = getattr(chunk, "doc_id", None)
+                return (doc_id or chunk.source, chunk.chunk_index)
+
+            pinned = list(pinned_evidence[:5])
+            pinned_keys = {_evidence_key(chunk) for chunk in pinned}
+            ordinary = [
+                pair
+                for pair in final_chunks_with_scores
+                if _evidence_key(pair[0]) not in pinned_keys
+            ]
+            final_chunks_with_scores = [(chunk, None) for chunk in pinned] + ordinary
+            context = "\n\n---\n\n".join(
+                chunk.text for chunk, _score in final_chunks_with_scores
+            )
+            sources = list(
+                dict.fromkeys(chunk.source for chunk, _score in final_chunks_with_scores)
+            )
+            chunks_retrieved = len(final_chunks_with_scores)
+
         # Checkpoint (c): After reranking (or non-reranking path)
         if cancellation_event is not None and cancellation_event.is_set():
             logger.info("Query cancelled by user")
@@ -825,7 +855,7 @@ class RAGEngine:
                 "source_path": getattr(chunk, "source_path", None),
                 "page": chunk.page,
                 "chunk_index": chunk.chunk_index,
-                "snippet": chunk.text[:300] if chunk.text else "",
+                "snippet": chunk.text[:600] if chunk.text else "",
                 # C4 (issue #71): pack attribution for citations; None for
                 # unpackaged chunks.
                 "pack_id": getattr(chunk, "pack_id", None),
@@ -894,7 +924,11 @@ class RAGEngine:
             source_display (str): display name for the document
             source_path (str): original file path
         """
-        docs = self.vector_store.get_all_documents()
+        pack_manager = getattr(self, "_shared_pack_manager", None)
+        if pack_manager is not None:
+            docs = pack_manager.list_user_documents()
+        else:
+            docs = self.vector_store.get_all_documents()
         for doc in docs:
             if "chunk_count" not in doc:
                 doc["chunk_count"] = doc.get("chunks", 0)

@@ -16,10 +16,16 @@
 // mode) or a transparent HTTP proxy to the spawned sidecar (sidecar mode).
 // Electron-free: runs under plain node (CI conformance + acceptance checks).
 import http from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { originAllowed, type LoopbackGuard } from '../security/loopback-guard.js';
 import { DEFAULT_ALLOWED_ORIGINS, DEFAULT_TOKEN_HEADER_NAME } from '../security/defaults.js';
-import { RESERVED_PROFILE_HEADER_NAME, ModelNotConfiguredError, type Citation, type CitedChunk, type EngineQueryResult, type EngineSurface, type Grounding, type IngestFileInput, type ModelStatus, type PackSurface } from './types.js';
+import { RESERVED_PROFILE_HEADER_NAME, ModelNotConfiguredError, type Citation, type CitedChunk, type EngineQueryResult, type EngineSurface, type Grounding, type IngestFileInput, type ModelStatus, type PackSurface, type PinnedSlideEvidence } from './types.js';
+import { deleteDocument } from './store/document-surface.js';
+import { parsePinnedSlide, PinnedSlideUnavailableError, resolvePinnedSlide, type PinnedSlideRequest } from './pinned-slide.js';
+import { classifyTopic, type SafetyTurnMetadata } from './safety-classifier.js';
+import { SAFETY_REFUSAL_TEXT } from './safety-notice.js';
+import { PackUploadError, stagePackUpload } from './packs/upload.js';
 import { PackManagerError } from './store/pack-manager.js';
 import { StoreUnavailableError, type StoreHandle } from './store/sqlite-store.js';
 import { ExternalProviderError } from './net/provider-error.js';
@@ -32,10 +38,7 @@ function isExternalKey(key: string): boolean {
 
 const JSON_BODY_CAP_BYTES = 1024 * 1024; // 1 MB for JSON routes
 const MULTIPART_BODY_CAP_BYTES = 60 * 1024 * 1024; // 60 MB (contract cap is 50 MB)
-/** C7 review round: the /packs/install CONTRACT cap is 50MB — enforced here
- * explicitly after the buffer read (the 60MB multipart headroom absorbs form
- * boundaries) so both backends refuse the same oversized uploads. */
-const PACK_ZIP_UPLOAD_CAP_BYTES = 50 * 1024 * 1024;
+const LEGACY_PACK_BUFFER_CAP_BYTES = 50 * 1024 * 1024;
 
 export interface BackendServerOptions {
   guard: LoopbackGuard;
@@ -136,6 +139,7 @@ export const CONTRACT_ROUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['/ingest/file', new Set(['POST'])],
   ['/ingest/batch', new Set(['POST'])],
   ['/documents', new Set(['GET', 'DELETE'])],
+  ['/documents/{doc_id}', new Set(['DELETE'])],
   ['/search', new Set(['POST'])],
   ['/settings', new Set(['GET', 'PUT'])],
   // universal-provider-settings-overhaul: desktop-backend-only connection test
@@ -250,7 +254,7 @@ function readBody(req: IncomingMessage, capBytes: number): Promise<Buffer | null
   });
 }
 
-function parseQuestionRequest(body: Buffer | null): { ok: true; value: { question: string; n_results?: number; history?: unknown[] } } | { ok: false; errors: string[] } {
+function parseQuestionRequest(body: Buffer | null): { ok: true; value: { question: string; n_results?: number; history?: unknown[]; pinned_slide?: PinnedSlideRequest } } | { ok: false; errors: string[] } {
   if (body === null || body.length === 0) return { ok: false, errors: ['body: request body is required'] };
   let parsed: unknown;
   try {
@@ -279,8 +283,23 @@ function parseQuestionRequest(body: Buffer | null): { ok: true; value: { questio
       errors.push('history: must contain at most 20 turns');
     }
   }
+  const pinnedSlide = obj.pinned_slide === undefined ? null : parsePinnedSlide(obj.pinned_slide);
+  if (obj.pinned_slide !== undefined && pinnedSlide === null) {
+    errors.push('pinned_slide: expected a bounded slide_id and optional pack_id');
+  }
   if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, value: { question, n_results, history: Array.isArray(obj.history) ? obj.history : undefined } };
+  return { ok: true, value: { question, n_results, history: Array.isArray(obj.history) ? obj.history : undefined, ...(pinnedSlide === null ? {} : { pinned_slide: pinnedSlide }) } };
+}
+
+function documentIdentifier(path: string): string | null {
+  const segment = /^\/documents\/([^/]+)$/.exec(path)?.[1];
+  if (segment === undefined) return null;
+  try {
+    const value = decodeURIComponent(segment);
+    return value.length > 0 && value.length <= 2048 && !/[\x00-\x1f\x7f]/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseSearchRequest(body: Buffer | null): { ok: true; value: { query: string; n_results: number } } | { ok: false; errors: string[] } {
@@ -522,13 +541,13 @@ function requirePackSurface(
 /**
  * C4 (issue #71): the serialized citations array for an /ask result,
  * derived from the internal cited chunks (which are never sent verbatim).
- * Always an array (possibly empty); `page` is null on this backend, which
- * stores no page column.
+ * Older chunks and non-paginated sources have no page number.
  */
 function citationsFromResult(result: { cited?: CitedChunk[] }): Citation[] {
   return (result.cited ?? []).map((cited) => ({
     source: cited.source ?? '',
-    page: null,
+    page: cited.pageNumber ?? null,
+    ...(cited.excerpt === undefined ? {} : { excerpt: cited.excerpt }),
     pack_id: cited.packId ?? null,
     pack_version: cited.packVersion ?? null,
     pack_published_at: cited.packPublishedAt ?? null,
@@ -548,7 +567,7 @@ export async function runAskStream(
   res: ServerResponse,
   engine: EngineSurface,
   question: string,
-  opts: { n_results?: number; history?: unknown[] },
+  opts: { n_results?: number; history?: unknown[]; pinnedSlide?: PinnedSlideEvidence; refusal?: SafetyTurnMetadata },
   cors?: CorsContext,
 ): Promise<void> {
   let streamOpen = true;
@@ -587,9 +606,15 @@ export async function runAskStream(
     }
   });
   try {
+    if (opts.refusal !== undefined) {
+      emit({ token: SAFETY_REFUSAL_TEXT });
+      emit({ done: true, sources: [], context_length: 0, inference_time: 0, grounding: 'general', learn: [], citations: [], safety: opts.refusal });
+      return;
+    }
     const result = await engine.query(question, {
       nResults: opts.n_results,
       history: opts.history,
+      ...(opts.pinnedSlide === undefined ? {} : { pinnedSlide: opts.pinnedSlide }),
       cancellationEvent: cancellation,
       streamCallback: (token) => emit({ token }),
     });
@@ -742,7 +767,8 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
       ? <T,>(fn: () => Promise<T>): Promise<T> => opts.scheduler!.runGeneration(fn)
       : <T,>(fn: () => Promise<T>): Promise<T> => fn();
     const path = (req.url ?? '/').split('?')[0] ?? '/';
-    const methods = CONTRACT_ROUTES.get(path);
+    const routePath = /^\/documents\/[^/]+$/.test(path) ? '/documents/{doc_id}' : path;
+    const methods = CONTRACT_ROUTES.get(routePath);
     if (methods === undefined) {
       sendJson(res, 404, { detail: 'Not found' }, cors);
       return;
@@ -754,7 +780,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
 
     void (async () => {
       try {
-        switch (`${req.method} ${path}`) {
+        switch (`${req.method} ${routePath}`) {
           case 'GET /health':
             sendJson(res, 200, { status: 'ok', engine_ready: true }, cors);
             return;
@@ -784,6 +810,27 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               validationError(res, parsed.errors, cors);
               return;
             }
+            const classification = classifyTopic(parsed.value.question);
+            if (classification.outOfScope) {
+              const safety: SafetyTurnMetadata = { category: 'clinical', matchedRules: classification.matchedRules };
+              console.info('[trainingapp-audit]', { event: 'clinical_refusal', ...safety });
+              if (path === '/ask/stream') {
+                await runAskStream(res, engine, parsed.value.question, { refusal: safety }, cors);
+              } else {
+                sendJson(res, 200, { question: parsed.value.question, answer: SAFETY_REFUSAL_TEXT, sources: [], context_length: 0, inference_time: 0, grounding: 'general', learn: [], citations: [], safety }, cors);
+              }
+              return;
+            }
+            const pinnedOptions = (): { pinnedSlide?: PinnedSlideEvidence } => {
+              const pin = parsed.value.pinned_slide;
+              if (pin === undefined) return {};
+              const external = engine.externalSnapshot?.();
+              if (external?.['external.enabled'] === true && external['external.grounded'] === false) return {};
+              const store = opts.getDocumentStore?.() ?? null;
+              const evidence = store === null ? undefined : resolvePinnedSlide(store, pin);
+              if (evidence === undefined) throw new PinnedSlideUnavailableError();
+              return { pinnedSlide: evidence };
+            };
             if (path === '/ask') {
               // Issue #246 (AC5): a gpu-test swap refuses with the same 503 as
               // the stream preflight — before any generation work starts.
@@ -798,6 +845,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                   engine.query(parsed.value.question, {
                     nResults: parsed.value.n_results,
                     history: parsed.value.history,
+                    ...pinnedOptions(),
                   }),
                 );
               } catch (err) {
@@ -850,7 +898,18 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                 return;
               }
               try {
-                await engine.preflight?.();
+                const hasPin = parsed.value.pinned_slide !== undefined;
+                if (!hasPin) await engine.preflight?.();
+                await runGeneration(async () => {
+                  // Resolve after queued pack updates and before model readiness checks.
+                  const pin = pinnedOptions();
+                  if (hasPin) await engine.preflight?.();
+                  await runAskStream(res, engine, parsed.value.question, {
+                    n_results: parsed.value.n_results,
+                    history: parsed.value.history,
+                    ...pin,
+                  }, cors);
+                });
               } catch (err) {
                 if (err instanceof ModelNotConfiguredError) {
                   sendJson(res, 503, { detail: err.detail }, cors);
@@ -858,12 +917,6 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                 }
                 throw err;
               }
-              await runGeneration(() =>
-                runAskStream(res, engine, parsed.value.question, {
-                  n_results: parsed.value.n_results,
-                  history: parsed.value.history,
-                }, cors),
-              );
             }
             return;
           }
@@ -980,6 +1033,24 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             await engine.clearDocuments();
             sendJson(res, 200, { status: 'cleared' }, cors);
             return;
+          case 'DELETE /documents/{doc_id}': {
+            const identifier = documentIdentifier(path);
+            if (identifier === null) {
+              validationError(res, ['doc_id: expected a non-empty document identifier'], cors);
+              return;
+            }
+            const store = opts.getDocumentStore?.() ?? null;
+            if (store === null) throw new StoreUnavailableError();
+            const result = deleteDocument(store, identifier);
+            if (result === 'conflict') {
+              sendJson(res, 409, { detail: 'The document has a pack claim or its identifier is ambiguous.' }, cors);
+            } else if (result === 'not_found') {
+              sendJson(res, 404, { detail: 'Document not found' }, cors);
+            } else {
+              sendJson(res, 200, { status: 'deleted' }, cors);
+            }
+            return;
+          }
           case 'POST /search': {
             const body = await readBody(req, JSON_BODY_CAP_BYTES);
             if (body === null) {
@@ -1208,41 +1279,33 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             return;
           }
           case 'POST /packs/install': {
-            // C7 (issue #74): multipart zip upload (field `file`, 50MB
-            // contract cap via the shared body cap). The surface extracts
-            // safely and drives PackManager.install(folder).
             const packs = requirePackSurface(res, opts.packs, cors);
             if (packs === null) return;
-            const zipBody = await readBody(req, MULTIPART_BODY_CAP_BYTES);
-            if (zipBody === null) {
-              sendJson(res, 413, { detail: 'File too large. Maximum size is 50MB.' }, cors);
-              return;
-            }
-            if (zipBody.length > PACK_ZIP_UPLOAD_CAP_BYTES) {
-              sendJson(res, 413, { detail: 'File too large. Maximum size is 50MB.' }, cors);
-              return;
-            }
-            let zipFile: { name: string; data: Uint8Array } | undefined;
+            const assertAdmittedStore = acquireDocumentStore();
             try {
-              const form = await new Request('http://127.0.0.1/', {
-                method: 'POST',
-                headers: { 'content-type': req.headers['content-type'] ?? 'multipart/form-data' },
-                body: new Uint8Array(zipBody),
-              }).formData();
-              const file = form.get('file');
-              if (file instanceof File && file.size > 0) {
-                zipFile = { name: file.name || 'pack.zip', data: new Uint8Array(await file.arrayBuffer()) };
+              const staged = await stagePackUpload(req, req.headers['content-type'] ?? '');
+              let installed;
+              try {
+                assertAdmittedStore();
+                if (packs.installZipFile !== undefined) {
+                  installed = await packs.installZipFile(staged.path, staged.filename);
+                } else {
+                  // Legacy in-process adapters keep the previous buffer limit.
+                  if ((await stat(staged.path)).size > LEGACY_PACK_BUFFER_CAP_BYTES) {
+                    sendJson(res, 413, { detail: 'This pack adapter accepts files up to 50 MiB.' }, cors);
+                    return;
+                  }
+                  installed = await packs.installZip(await readFile(staged.path), staged.filename);
+                }
+              } finally {
+                await staged.cleanup();
               }
-            } catch {
-              // Malformed multipart falls through to the 400 below.
-            }
-            if (zipFile === undefined) {
-              sendJson(res, 400, { detail: 'Missing/invalid file part (multipart field "file")' }, cors);
-              return;
-            }
-            try {
-              sendJson(res, 200, await packs.installZip(zipFile.data, zipFile.name), cors);
+              sendJson(res, 200, installed, cors);
             } catch (err) {
+              if (err instanceof PackUploadError) {
+                sendJson(res, err.status, { detail: err.message }, cors);
+                return;
+              }
               if (packConflict(res, err, cors)) return;
               if (err instanceof RangeError || (err instanceof Error && err.message.includes('accepts .zip'))) {
                 validationError(res, [err.message], cors);
@@ -1312,6 +1375,8 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
         if (!res.headersSent) {
           if (err instanceof StoreUnavailableError) {
             sendJson(res, 503, { detail: err.message }, cors);
+          } else if (err instanceof PinnedSlideUnavailableError) {
+            sendJson(res, 409, { detail: err.message }, cors);
           } else {
             sendJson(res, 500, { detail: 'An internal error occurred' }, cors);
           }

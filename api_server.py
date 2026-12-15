@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import sys
 import threading
@@ -17,20 +18,25 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_to_bytes
 
 from fastapi import FastAPI, File, HTTPException, Request, Security, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, root_validator, validator
 
 from auth import get_auth_status, require_auth
 from config import get_settings, settings
 from learn_panel import build_learn_results
 from llm_interface import QueryCancelled
-from pack_extract import limits_from_settings, safe_extract_pack_zip
+from pack_extract import (
+    MAX_PACK_ZIP_UPLOAD_BYTES,
+    limits_from_settings,
+    safe_extract_pack_zip,
+)
 from pack_manager import PackManager, PackManagerError
+from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
 from rag_engine import GROUNDING_GENERAL, RAGConfig, RAGEngine, grounding_for_result
 
 # rag_engine converts a cancelled query into a normal QueryResult whose answer
@@ -38,6 +44,9 @@ from rag_engine import GROUNDING_GENERAL, RAGConfig, RAGEngine, grounding_for_re
 # detects cancellation from the result itself (app_gui.py matches the same
 # literal for the same reason).
 CANCELLED_ANSWER = "[Cancelled]"
+PINNED_SLIDE_UNAVAILABLE = (
+    "The selected training slide is unavailable. Reopen the slide and try again."
+)
 
 # SSE streaming support (pip install sse-starlette)
 try:
@@ -191,6 +200,34 @@ engine: Optional[RAGEngine] = None
 pack_manager: Optional[PackManager] = None
 
 
+class PinnedSlideRequest(BaseModel):
+    """Bounded renderer identity for trusted server-side slide resolution."""
+
+    slide_id: str = Field(
+        ..., min_length=1, max_length=128
+    )
+    pack_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128
+    )
+
+    @validator("slide_id", "pack_id")
+    def validate_pin_identifier(cls, value):
+        if value is None:
+            return value
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) is None:
+            raise ValueError("pin identifiers must be 1..128 allowed characters")
+        return value
+
+    @root_validator(pre=True)
+    def reject_explicit_null_pack_id(cls, values):
+        if isinstance(values, dict) and "pack_id" in values and values["pack_id"] is None:
+            raise ValueError("pack_id must be omitted when it is unused")
+        return values
+
+    class Config:
+        extra = "forbid"
+
+
 class QuestionRequest(BaseModel):
     """Request model for asking questions."""
 
@@ -205,6 +242,13 @@ class QuestionRequest(BaseModel):
         description="Prior conversation turns, each with `role` and `content`. "
         "At most 20 turns; each `content` value is truncated to 4000 chars.",
     )
+    pinned_slide: Optional[PinnedSlideRequest] = None
+
+    @root_validator(pre=True)
+    def reject_explicit_null_pin(cls, values):
+        if isinstance(values, dict) and "pinned_slide" in values and values["pinned_slide"] is None:
+            raise ValueError("pinned_slide must be omitted when unused")
+        return values
 
     @validator("question")
     def validate_question_not_whitespace(cls, v):
@@ -240,6 +284,8 @@ class DocumentInfo(BaseModel):
 
     id: str = Field(..., description="Document source path")
     chunk_count: int = Field(..., description="Number of chunks for this document")
+    doc_id: Optional[str] = None
+    can_delete: Optional[bool] = None
 
 
 class DocumentsResponse(BaseModel):
@@ -274,10 +320,16 @@ class Citation(BaseModel):
     """
 
     source: str
-    page: Optional[int] = None
+    page: Optional[int] = Field(default=None, ge=1)
+    excerpt: Optional[str] = Field(default=None, max_length=600)
     pack_id: Optional[str] = None
     pack_version: Optional[str] = None
     pack_published_at: Optional[str] = None
+
+
+class SafetyMetadata(BaseModel):
+    category: Literal["clinical"]
+    matchedRules: List[str]
 
 
 def _citations_for(result) -> List[Citation]:
@@ -288,15 +340,17 @@ def _citations_for(result) -> List[Citation]:
     """
     citations: List[Citation] = []
     for chunk in getattr(result, "retrieved_chunks", None) or []:
-        citations.append(
-            Citation(
-                source=chunk.get("source_display") or "",
-                page=chunk.get("page"),
-                pack_id=chunk.get("pack_id"),
-                pack_version=chunk.get("pack_version"),
-                pack_published_at=chunk.get("pack_published_at"),
-            )
-        )
+        excerpt = (chunk.get("snippet") or "")[:600]
+        citation_fields = {
+            "source": chunk.get("source_display") or "",
+            "page": chunk.get("page"),
+            "pack_id": chunk.get("pack_id"),
+            "pack_version": chunk.get("pack_version"),
+            "pack_published_at": chunk.get("pack_published_at"),
+        }
+        if excerpt:
+            citation_fields["excerpt"] = excerpt
+        citations.append(Citation(**citation_fields))
     return citations
 
 
@@ -315,6 +369,33 @@ class QuestionResponse(BaseModel):
     grounding: Literal["grounded", "general"]
     learn: Optional[List[LearnResult]] = None
     citations: Optional[List[Citation]] = None
+    safety: Optional[SafetyMetadata] = None
+
+
+def _clinical_refusal(question: str) -> Optional[QuestionResponse]:
+    """Return the normal answer envelope without loading or querying a model."""
+    classification = classify_topic(question)
+    if not classification.out_of_scope:
+        return None
+    safety = {
+        "category": "clinical",
+        "matchedRules": list(classification.matched_rules),
+    }
+    logger.info(
+        "[trainingapp-audit] %s",
+        json.dumps({"event": "clinical_refusal", **safety}, separators=(",", ":")),
+    )
+    return QuestionResponse(
+        question=question,
+        answer=SAFETY_REFUSAL_TEXT,
+        sources=[],
+        context_length=0,
+        inference_time=0.0,
+        grounding=GROUNDING_GENERAL,
+        learn=[],
+        citations=[],
+        safety=SafetyMetadata(**safety),
+    )
 
 
 def _learn_for(result) -> List[dict]:
@@ -853,7 +934,7 @@ async def test_gpu_inference(auth: dict = Security(require_auth())):
 # library (guard matrix G1-G6), whose limits are config-driven via
 # RAG_PACKS_SECURITY_*; deep hardening is no longer deferred.
 
-PACK_ZIP_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+PACK_ZIP_MAX_UPLOAD_BYTES = MAX_PACK_ZIP_UPLOAD_BYTES
 
 
 class PackRollbackRequest(BaseModel):
@@ -878,7 +959,33 @@ def _require_pack_manager() -> PackManager:
     return pack_manager
 
 
-def _extract_pack_zip(content: bytes, filename: str) -> str:
+def _resolve_pinned_evidence(request: QuestionRequest):
+    pin = request.pinned_slide
+    if pin is None:
+        return None
+    manager = pack_manager or getattr(engine, "_shared_pack_manager", None)
+    if manager is None:
+        raise HTTPException(status_code=409, detail=PINNED_SLIDE_UNAVAILABLE)
+    try:
+        return manager.resolve_pinned_slide(pin.slide_id, pin.pack_id)
+    except Exception:
+        # Do not expose pack paths, manifest details, or resolver internals.
+        logger.info("Pinned slide resolution refused")
+        raise HTTPException(status_code=409, detail=PINNED_SLIDE_UNAVAILABLE) from None
+
+
+def _upload_size(file: UploadFile) -> int:
+    """Measure the framework-spooled upload without reading it into memory."""
+    try:
+        file.file.seek(0, os.SEEK_END)
+        size = file.file.tell()
+        file.file.seek(0)
+    except (AttributeError, OSError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Uploaded file is unreadable") from error
+    return size
+
+
+def _extract_pack_zip(content: Any, filename: str) -> str:
     """Extract an uploaded pack zip via the shared C8 hardening library
     (pack_extract.safe_extract_pack_zip, guard matrix G1-G6: manifest
     presence, per-entry path safety + resolved containment before any write,
@@ -921,15 +1028,18 @@ async def install_pack(
     pm = _require_pack_manager()
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
-    content = await file.read()
-    if len(content) > PACK_ZIP_MAX_UPLOAD_BYTES:
+    wire_size = _upload_size(file)
+    if wire_size > PACK_ZIP_MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
-            detail="File too large. Maximum size is 50MB. Uploaded file is "
-            f"{len(content) / (1024 * 1024):.1f}MB",
+            detail="File too large. Maximum size is 512 MiB. Uploaded file is "
+            f"{wire_size / (1024 * 1024):.1f} MiB",
         )
     try:
-        tmp_dir = await asyncio.to_thread(_extract_pack_zip, content, file.filename)
+        await file.seek(0)
+        tmp_dir = await asyncio.to_thread(
+            _extract_pack_zip, file.file, file.filename
+        )
     except PackManagerError as e:
         raise HTTPException(status_code=409, detail=str(e))
     try:
@@ -978,11 +1088,20 @@ async def remove_pack(
     return {"removed": removed}
 
 
-@app.post("/ask", response_model=QuestionResponse)
+@app.post(
+    "/ask",
+    response_model=QuestionResponse,
+    response_model_exclude_unset=True,
+)
 async def ask_question(request: QuestionRequest, auth: dict = Security(require_auth())):
     """Ask a question about the ingested documents."""
+    refusal = _clinical_refusal(request.question)
+    if refusal is not None:
+        return refusal
     if not engine:
         raise HTTPException(status_code=503, detail="Engine not initialized")
+
+    pinned_evidence = _resolve_pinned_evidence(request)
 
     if not engine.llm and hasattr(engine, "_ensure_llm"):
         # The engine defers LLM loading to first use; without this attempt the
@@ -1008,11 +1127,14 @@ async def ask_question(request: QuestionRequest, auth: dict = Security(require_a
 
     try:
         # Issue #37 R6: thread conversation_history through to the engine.
+        query_options = {
+            "n_results": request.n_results,
+            "conversation_history": request.history,
+        }
+        if pinned_evidence is not None:
+            query_options["pinned_evidence"] = pinned_evidence
         result = await asyncio.to_thread(
-            engine.query,
-            request.question,
-            n_results=request.n_results,
-            conversation_history=request.history,
+            engine.query, request.question, **query_options
         )
         return QuestionResponse(
             question=result.question,
@@ -1159,14 +1281,79 @@ async def clear_documents(auth: dict = Security(require_auth())):
         )
 
 
-@app.get("/documents", response_model=DocumentsResponse)
+@app.get(
+    "/documents",
+    response_model=DocumentsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_documents(auth: dict = Security(require_auth())):
     """List all ingested documents."""
     if not engine:
         raise HTTPException(status_code=503, detail="Engine not initialized")
 
     docs = engine.get_all_documents()
-    return DocumentsResponse(documents=docs, total=len(docs))
+    can_check_ownership = bool(
+        pack_manager or getattr(engine, "_shared_pack_manager", None)
+    )
+    mapped = [
+        DocumentInfo(
+            id=(doc.get("source_display") or doc.get("source_path") or doc["id"]),
+            chunk_count=doc.get("chunk_count", doc.get("chunks", 0)),
+            **({"doc_id": doc["doc_id"]} if doc.get("doc_id") is not None else {}),
+            can_delete=(bool(doc.get("can_delete")) if can_check_ownership else False),
+        )
+        for doc in docs
+    ]
+    return DocumentsResponse(documents=mapped, total=len(mapped))
+
+
+def _document_reference_from_request(request: Request, route_id: str) -> str:
+    """Validate one raw encoded URI segment, allowing an encoded legacy slash."""
+    raw_path = request.scope.get("raw_path")
+    prefix = b"/documents/"
+    if not isinstance(raw_path, bytes) or not raw_path.startswith(prefix):
+        raise HTTPException(status_code=422, detail="Invalid document id")
+    raw_segment = raw_path[len(prefix) :]
+    if (
+        not raw_segment
+        or b"/" in raw_segment
+        or re.search(br"%(?![0-9A-Fa-f]{2})", raw_segment)
+    ):
+        raise HTTPException(status_code=422, detail="Invalid document id")
+    try:
+        reference = unquote_to_bytes(raw_segment).decode("utf-8")
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid document id") from None
+    if (
+        not reference
+        or len(reference) > 2048
+        or reference != route_id
+        or any(ord(char) < 32 or ord(char) == 127 for char in reference)
+    ):
+        raise HTTPException(status_code=422, detail="Invalid document id")
+    return reference
+
+
+@app.delete("/documents/{doc_id:path}")
+async def delete_document(
+    doc_id: str, request: Request, auth: dict = Security(require_auth())
+):
+    """Delete one exact user document id or unique legacy path."""
+    reference = _document_reference_from_request(request, doc_id)
+    if not engine:
+        raise HTTPException(status_code=503, detail="Engine not initialized")
+    manager = pack_manager or getattr(engine, "_shared_pack_manager", None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="Document ownership is unavailable")
+    result = await asyncio.to_thread(manager.delete_user_document, reference)
+    if result == "deleted":
+        return {"status": "deleted"}
+    if result == "missing":
+        raise HTTPException(status_code=404, detail="Document not found")
+    if result in {"protected", "ambiguous"}:
+        raise HTTPException(status_code=409, detail="Document cannot be deleted")
+    logger.error("Document delete failed at the store boundary")
+    raise HTTPException(status_code=500, detail="An error occurred deleting the document")
 
 
 if HAS_SSE:
@@ -1176,8 +1363,37 @@ if HAS_SSE:
         request: QuestionRequest, auth: dict = Security(require_auth())
     ):
         """Ask a question with SSE streaming response."""
+        refusal = _clinical_refusal(request.question)
+        if refusal is not None:
+            safety = refusal.safety.model_dump() if refusal.safety else None
+
+            async def refusal_generator():
+                yield {
+                    "event": "message",
+                    "data": json.dumps({"token": SAFETY_REFUSAL_TEXT}),
+                }
+                yield {
+                    "event": "message",
+                    "data": json.dumps(
+                        {
+                            "done": True,
+                            "sources": [],
+                            "context_length": 0,
+                            "inference_time": 0.0,
+                            "grounding": GROUNDING_GENERAL,
+                            "learn": [],
+                            "citations": [],
+                            "safety": safety,
+                        }
+                    ),
+                }
+
+            return EventSourceResponse(refusal_generator())
+
         if not engine:
             raise HTTPException(status_code=503, detail="Engine not initialized")
+
+        pinned_evidence = _resolve_pinned_evidence(request)
 
         if not engine.llm and hasattr(engine, "_ensure_llm"):
             # Same lazy-load attempt as /ask: without it the lazy init inside
@@ -1221,15 +1437,16 @@ if HAS_SSE:
             # code assigned the unawaited asyncio.to_thread coroutine and then
             # called .done()/.result() on it, so the query never ran) and pass
             # a cancellation_event so a client disconnect stops generation.
+            query_options = {
+                "n_results": request.n_results,
+                "stream_callback": stream_callback,
+                "conversation_history": request.history,
+                "cancellation_event": cancellation_event,
+            }
+            if pinned_evidence is not None:
+                query_options["pinned_evidence"] = pinned_evidence
             query_task = asyncio.create_task(
-                asyncio.to_thread(
-                    engine.query,
-                    request.question,
-                    n_results=request.n_results,
-                    stream_callback=stream_callback,
-                    conversation_history=request.history,  # Issue #37 R6
-                    cancellation_event=cancellation_event,
-                )
+                asyncio.to_thread(engine.query, request.question, **query_options)
             )
 
             try:

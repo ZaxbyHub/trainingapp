@@ -134,6 +134,9 @@ export function PacksPanel({
   const [updateByPack, setUpdateByPack] = useState<Record<string, string>>({});
   const [applying, setApplying] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const nativePackPickerAvailable =
+    client.kind === 'desktop' && typeof window !== 'undefined' &&
+    typeof window.desktopApi?.installPackFromPicker === 'function';
   // PRF-003: lastApply is sticky in main's status, so every push/pull would
   // re-toast an old outcome. Consume by appliedAt — toast only the first
   // delivery of each apply result.
@@ -313,6 +316,27 @@ export function PacksPanel({
     },
     [client, refresh, showToast],
   );
+
+  const installFromNativePicker = useCallback(async (): Promise<void> => {
+    const bridge = window.desktopApi;
+    if (bridge?.installPackFromPicker === undefined) return;
+    setInstalling(true);
+    setWorking(true);
+    try {
+      const result = await bridge.installPackFromPicker();
+      if (!result.ok) {
+        if (!result.cancelled) showToast(result.detail, 'error');
+        return;
+      }
+      await refresh();
+      showToast(`Installed ${result.packId} v${result.version}`, 'success');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Pack install failed', 'error');
+    } finally {
+      setInstalling(false);
+      setWorking(false);
+    }
+  }, [refresh, showToast]);
 
   const handleRemove = useCallback(
     async (key: RowKey) => {
@@ -521,12 +545,17 @@ export function PacksPanel({
     <Button
       size="sm"
       variant="secondary"
-      onClick={() => inputRef.current?.click()}
+      onClick={() => {
+        if (nativePackPickerAvailable) void installFromNativePicker();
+        else inputRef.current?.click();
+      }}
       disabled={working}
       aria-disabled={working || undefined}
+      data-testid={nativePackPickerAvailable ? 'pack-install-picker' : undefined}
+      aria-label={nativePackPickerAvailable ? 'Choose a local pack archive to install' : undefined}
     >
       <Icon name="upload" size={16} />
-      {installing ? 'Installing…' : label}
+      {installing ? 'Installing…' : nativePackPickerAvailable ? 'Choose local pack .zip' : label}
     </Button>
   );
 

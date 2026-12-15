@@ -144,7 +144,7 @@ assemble `pack-feed.json` per
 attach it to the GitHub Release. Opted-in installs fetch the feed,
 verify the Ed25519 signature against the build-time-baked public key, and
 install through the same hardened loopback route as a drag-drop zip
-(every C8 guard applies; pack artifacts are capped at 50 MiB).
+(every C8 guard applies; pack archives are capped at 512 MiB compressed).
 
 ## Step 6 — Post-publish checks
 

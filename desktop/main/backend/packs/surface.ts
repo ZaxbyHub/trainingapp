@@ -7,9 +7,29 @@
 import fs from 'node:fs';
 import type { InstallPackResponse, PackInfo, PackSurface } from '../types.js';
 import type { PackManager } from '../store/pack-manager.js';
-import { extractPackZip } from './zip-install.js';
+import { extractPackZip, extractPackZipFile } from './zip-install.js';
 
-export function createPackSurface(manager: PackManager): PackSurface {
+export interface PackSurfaceWithFileInstall extends PackSurface {
+  installZipFile(archivePath: string, filename: string): Promise<InstallPackResponse>;
+}
+
+export function createPackSurface(manager: PackManager): PackSurfaceWithFileInstall {
+  const installDirectory = async (dir: string): Promise<InstallPackResponse> => {
+    try {
+      const result = await manager.install(dir);
+      return {
+        pack_id: result.packId,
+        version: result.version,
+        docs_installed: result.docsInstalled,
+        chunks_added: result.chunksAdded,
+        superseded: result.superseded,
+        warnings: result.warnings,
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
   return {
     list: async (): Promise<PackInfo[]> =>
       (await manager.listInstalled()).map((record) => ({
@@ -28,19 +48,16 @@ export function createPackSurface(manager: PackManager): PackSurface {
         maxEntries: security.maxEntries,
         maxCompressionRatio: security.maxCompressionRatio,
       });
-      try {
-        const result = await manager.install(dir);
-        return {
-          pack_id: result.packId,
-          version: result.version,
-          docs_installed: result.docsInstalled,
-          chunks_added: result.chunksAdded,
-          superseded: result.superseded,
-          warnings: result.warnings,
-        };
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
+      return installDirectory(dir);
+    },
+    installZipFile: async (archivePath, filename): Promise<InstallPackResponse> => {
+      const security = manager.packsSecurity;
+      const dir = await extractPackZipFile(archivePath, filename, {
+        maxUncompressedBytes: security.maxUncompressedBytes,
+        maxEntries: security.maxEntries,
+        maxCompressionRatio: security.maxCompressionRatio,
+      });
+      return installDirectory(dir);
     },
     rollback: (packId, toVersion) => manager.rollback(packId, toVersion),
     remove: (packId, version) => manager.remove(packId, version),

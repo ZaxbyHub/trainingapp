@@ -191,6 +191,65 @@ export async function extractPackZipOutOfProcess(
 }
 
 /**
+ * File-backed production entry for bounded upload/update paths. The archive
+ * remains at its caller-owned private path; only extraction output is staged
+ * in the worker workspace and adopted after the child exits successfully.
+ */
+export async function extractPackZipFileOutOfProcess(
+  zipPath: string,
+  filename: string,
+  limits: PackSecurityLimits,
+): Promise<string> {
+  const forkFn = resolvePackWorkerForkFn();
+  if (forkFn === null) {
+    throw new Error(
+      `${PACK_WORKER_ERROR_PREFIX}no utility-process launcher registered in this Electron process; refusing to extract a pack archive in the main process`,
+    );
+  }
+  const absoluteZipPath = path.resolve(zipPath);
+  let work: string;
+  try {
+    work = fs.mkdtempSync(path.join(os.tmpdir(), WORKSPACE_PREFIX));
+  } catch (err) {
+    throw new Error(
+      `${PACK_WORKER_ERROR_PREFIX}could not create the extraction workspace: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  try {
+    const outDir = path.join(work, WORKSPACE_OUT);
+    try {
+      const stat = fs.statSync(absoluteZipPath);
+      if (!stat.isFile()) throw new Error('archive path is not a regular file');
+      fs.mkdirSync(outDir);
+    } catch (err) {
+      throw new Error(
+        `${PACK_WORKER_ERROR_PREFIX}could not prepare the pack archive for extraction: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    await runChild(
+      forkFn,
+      packWorkerChildPath(),
+      [absoluteZipPath, outDir, filename, JSON.stringify(limits)],
+      outDir,
+      DEFAULT_PACK_TIMEOUT_MS,
+      () => removeWorkspace(work),
+    );
+    const adopted = fs.mkdtempSync(path.join(os.tmpdir(), ADOPTED_PREFIX));
+    try {
+      moveTree(outDir, adopted);
+    } catch (err) {
+      fs.rmSync(adopted, { recursive: true, force: true });
+      throw new Error(
+        `${PACK_WORKER_ERROR_PREFIX}could not adopt the extracted pack: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return adopted;
+  } finally {
+    removeWorkspace(work);
+  }
+}
+
+/**
  * TEST-CONTROL entry: the same extraction with the deadline / child-path
  * controls. Takes the bridge's OPTIONAL limits shape and resolves it the way
  * extractPackZip does (explicit fields beat the TRAININGAPP_PACKS_* env seam

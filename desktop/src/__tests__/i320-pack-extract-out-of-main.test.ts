@@ -304,9 +304,10 @@
 // in R25-1 keeps its Revision-24 wording.
 //
 // It extends the #319/#320 defect class to the LAST untrusted parse still
-// inside the privileged process: pack zip EXTRACTION (JSZip over attacker
-// supplied upload bytes, desktop/main/backend/packs/pack-extract.ts). The
-// extraction must move behind the registered launcher seam (the #289
+// inside the privileged process: pack zip EXTRACTION (a bounded ZIP32
+// streaming parser over attacker-supplied upload bytes,
+// desktop/main/backend/packs/pack-extract.ts). The extraction must move
+// behind the registered launcher seam (the #289
 // GPU-probe / #319 workbook / #320 document pattern), so a poisoned pack zip
 // can crash or wedge only a child OS process — never the Electron main
 // process that holds the store, the launch token and the filesystem.
@@ -576,10 +577,11 @@
 //   The extraction pipeline moves INTO the child (logic moved, not vanished):
 //   ZIP32 central-directory pre-filter (parseCentralDirectory +
 //   enforceDeclaredLimits from ./pack-archive-rules.ts), raw entry-name
-//   validation + symlink refusal, JSZip load + per-entry name/symlink
-//   re-validation, pack.json root-manifest presence, resolved-path
-//   containment per entry, per-entry writes under the written-bytes backstop
-//   — into the GIVEN absOutDir, never a self-chosen temp dir. On a
+//   validation + symlink refusal, local-header/range preflight, streamed
+//   stored/deflate entries via native zlib, pack.json root-manifest presence,
+//   resolved-path containment per entry, per-entry writes under the
+//   written-bytes backstop — into the GIVEN absOutDir, never a self-chosen
+//   temp dir. On a
 //   child-detected failure the child MAY remove its partial out dir (belt and
 //   braces); the PARENT workspace cleanup is the OWNER and must never depend
 //   on the child cooperating (the round-15 kill probe left a real partial
@@ -635,10 +637,10 @@
 //   byte-for-byte — a child-side `pack worker: ` prefix would corrupt them).
 //   C3 asserts class + name + message and NEVER a public code.
 //
-//   IMPORT GRAPH (frozen, R17-1): the child's transitive LOCAL closure may
-//   contain ONLY pack-extract-child.ts itself and pack-archive-rules.ts. Any
-//   other local module, any edge into store/**, and any bare package other
-//   than jszip or a classified Node built-in is a finding. In particular the
+//   IMPORT GRAPH (frozen, R17-1 and #412): the child's transitive LOCAL
+//   closure may contain ONLY pack-extract-child.ts, pack-archive-rules.ts,
+//   and pack-size-limits.ts. Any other local module, any edge into store/**,
+//   and any bare package or in-process-exec built-in is a finding. In particular the
 //   child NEVER imports pack-manager.ts (pack-manager.ts:47 ->
 //   sqlite-store.ts -> better-sqlite3/sqlite-vec native addons at
 //   sqlite-store.ts:51-59). The child has no PackManagerError import: its
@@ -809,10 +811,11 @@ const WORKER_PREFIX = /^pack worker:/;
 const SERVICE_NAME = 'TrainingApp pack extractor';
 const CHILD_RELATIVE = 'backend/packs/pack-extract-child.ts';
 const RULES_RELATIVE = 'backend/packs/pack-archive-rules.ts';
+const CAP_RELATIVE = 'backend/packs/pack-size-limits.ts';
 /** The ONLY local modules the pack child's transitive closure may contain. */
-const ALLOWED_LOCAL_CLOSURE = new Set<string>([CHILD_RELATIVE, RULES_RELATIVE]);
-/** The ONLY bare packages the closure may load (jszip) — plus built-ins. */
-const ALLOWED_BARE = new Set<string>(['jszip']);
+const ALLOWED_LOCAL_CLOSURE = new Set<string>([CHILD_RELATIVE, RULES_RELATIVE, CAP_RELATIVE]);
+/** The child uses Node built-ins and local rules only; bare packages are forbidden. */
+const ALLOWED_BARE = new Set<string>();
 /** The out dir basename inside the parent-owned workspace. */
 const WORKSPACE_OUT_BASENAME = 'out';
 /** The workspace input zip basename. */
@@ -1181,10 +1184,10 @@ function trackWorkspace(args: string[] | undefined): string | undefined {
 }
 
 // ==================================================================== //
-// P1 — no zip parsing left in the packs surface except the child        //
+// P1 — bounded ZIP32 parsing and streaming stay in the child             //
 // ==================================================================== //
-describe('#320 AC3 P1: no jszip load or .loadAsync remains under backend/packs except the child', () => {
-  it('every packs/** source except pack-extract-child.ts is parser-free; the child has them; the public seam survives', () => {
+describe('#320 AC3 P1: bounded ZIP32 parsing and streaming stay in the child', () => {
+  it('the pack surface has no JSZip parser; the child preflights and streams ranges; the public seam survives', () => {
     const files = listSourceFiles(PACKS_DIR);
     // Anti-vacuity: the scan covers the real packs surface.
     expect(files.length).toBeGreaterThan(3);
@@ -1192,6 +1195,7 @@ describe('#320 AC3 P1: no jszip load or .loadAsync remains under backend/packs e
     for (const expected of [
       'backend/packs/pack-extract.ts',
       'backend/packs/pack-archive-rules.ts',
+      'backend/packs/pack-size-limits.ts',
       'backend/packs/zip-install.ts',
       'backend/packs/surface.ts',
       CHILD_RELATIVE,
@@ -1203,16 +1207,22 @@ describe('#320 AC3 P1: no jszip load or .loadAsync remains under backend/packs e
     const violations: string[] = [];
     for (const file of files) {
       const rel = path.relative(MAIN_DIR, file).split(path.sep).join('/');
-      if (rel === CHILD_RELATIVE) continue;
       const source = stripComments(fs.readFileSync(file, 'utf8'));
       if (JSZIP_LOAD_PATTERN.test(source) || LOAD_ASYNC_PATTERN.test(source)) violations.push(rel);
     }
-    expect(violations, 'only the pack child may load jszip or call .loadAsync').toEqual([]);
+    expect(violations, 'the pack surface streams ZIP entries without JSZip or loadAsync').toEqual([]);
 
-    // Anti-vacuity: the parse moved into the child module, it did not vanish.
+    // Anti-vacuity: bounded parsing and decompression remain inside the child.
     const child = stripComments(fs.readFileSync(CHILD_SOURCE, 'utf8'));
-    expect(child).toMatch(JSZIP_LOAD_PATTERN);
-    expect(child).toMatch(LOAD_ASYNC_PATTERN);
+    expect(child).not.toMatch(JSZIP_LOAD_PATTERN);
+    expect(child).not.toMatch(LOAD_ASYNC_PATTERN);
+    expect(child).toMatch(/centralDirectorySizeAt\s*\(/);
+    expect(child).toMatch(/findEocdOffset\s*\(/);
+    expect(child).toMatch(/createReadStream\s*\(/);
+    expect(child).toMatch(/createInflateRaw\s*\(/);
+    expect(child).toMatch(/pipeline\s*\(/);
+    expect(child).toContain('MAX_PACK_ARCHIVE_BYTES');
+    expect(child).not.toMatch(/readFileSync\s*\(/);
 
     // Anti-gaming: the public bridge and its historical importers survive.
     const extract = stripComments(fs.readFileSync(EXTRACT_SOURCE, 'utf8'));
@@ -2736,7 +2746,7 @@ describe('#320 AC3 P2: the pack child import graph excludes pack-manager/sqlite-
             findings.push(`${item.rel} [${site.form}] loads the in-process-exec built-in ${canon} (spelled '${spec}')`);
           }
         } else if (ALLOWED_BARE.has(spec)) {
-          // jszip: the sanctioned parser, only inside the child
+          // Reserved for an explicitly reviewed runtime dependency.
         } else {
           findings.push(`${item.rel} [${site.form}] forbidden bare package ${spec} (${site.fragment})`);
         }
@@ -2745,11 +2755,15 @@ describe('#320 AC3 P2: the pack child import graph excludes pack-manager/sqlite-
     if (!seen.has(RULES_RELATIVE)) {
       findings.push(`the child must import the shared pack-archive-rules module (closure: ${[...seen].sort().join(', ')})`);
     }
+    if (!seen.has(CAP_RELATIVE)) {
+      findings.push(`the child must import the shared pack-size-limits module (closure: ${[...seen].sort().join(', ')})`);
+    }
     return findings;
   }
 
-  it('the transitive LOCAL closure is exactly {pack-extract-child.ts, pack-archive-rules.ts}; no store edge; only jszip + classified built-ins', () => {
+  it('the transitive LOCAL closure is exactly child + shared archive rules + size cap; no store edge or bare package', () => {
     expect(fs.existsSync(CHILD_SOURCE), 'the pack child module must exist').toBe(true);
+    expect([...ALLOWED_LOCAL_CLOSURE].sort()).toEqual([CHILD_RELATIVE, RULES_RELATIVE, CAP_RELATIVE].sort());
     const tree = new Map<string, string>();
     tree.set(CHILD_RELATIVE, fs.readFileSync(CHILD_SOURCE, 'utf8'));
     const findings = graphFindingsOfTree(tree);
@@ -2941,19 +2955,27 @@ describe('#320 AC3 P2: the pack child import graph excludes pack-manager/sqlite-
     const plannedChild = [
       "import fs from 'node:fs';",
       "import path from 'node:path';",
-      "import { enforceDeclaredLimits, enforceEntryNames, expandsBeyondCapMessage, missingManifestMessage, notZipMessage, parseCentralDirectory, symlinkEntryMessage, isZipFilename, checkEntryName, type FailFactory } from './pack-archive-rules.ts';",
+      "import { createInflateRaw } from 'node:zlib';",
+      "import { Readable, Transform } from 'node:stream';",
+      "import { pipeline } from 'node:stream/promises';",
+      "import { centralDirectorySizeAt, enforceDeclaredLimits, findEocdOffset, parseCentralDirectory, type FailFactory } from './pack-archive-rules.ts';",
+      "import { MAX_PACK_ARCHIVE_BYTES } from './pack-size-limits.ts';",
       "export const PACK_WORKER_ERROR_PREFIX = 'pack worker: ';",
-      'const fail: FailFactory = (message: string): Error => new Error(message);',
+      "const fail: FailFactory = (message: string): Error => new Error(message);",
       'export async function runPackChildMain(argv: string[], channel?: { postMessage(m: unknown): void }): Promise<number> {',
       '  const [zipPath, outDir, filename, limitsJson] = argv as [string, string, string, string];',
       '  const limits = JSON.parse(limitsJson);',
-      '  if (!isZipFilename(filename)) { channel?.postMessage({ ok: false, code: "not-zip", error: notZipMessage(filename) }); return 1; }',
-      '  const raw = fs.readFileSync(zipPath);',
-      '  const declared = parseCentralDirectory(raw, filename, fail).entries;',
+      '  const fd = fs.openSync(zipPath, "r");',
+      '  const archive = fs.fstatSync(fd);',
+      '  if (!archive.isFile() || archive.size > MAX_PACK_ARCHIVE_BYTES) throw new Error("archive size or file type refused");',
+      '  const tail = readAt(fd, archive.size - Math.min(archive.size, 65557), Math.min(archive.size, 65557));',
+      '  const eocd = findEocdOffset(tail);',
+      '  const centralSize = centralDirectorySizeAt(tail, eocd);',
+      '  if (centralSize > 64 * 1024 * 1024) throw new Error("central directory exceeds its cap");',
+      '  const declared = parseCentralDirectory(tail, filename, fail).entries;',
       '  enforceDeclaredLimits(declared, limits, filename, fail);',
-      '  enforceEntryNames(declared, filename, fail);',
-      "  const JSZip = (await import('jszip')).default;",
-      '  const loaded = await JSZip.loadAsync(raw);',
+      '  const source = fs.createReadStream(zipPath, { fd, autoClose: false, start: 0, end: archive.size - 1 });',
+      '  await pipeline(source, createInflateRaw(), new Transform({ transform(chunk, _enc, cb) { cb(null, chunk); } }));',
       '  // R18-1: the success report names EXACTLY the parent-passed out dir (argv[1]);',
       '  // any other dir is a malformed report the parent rejects (workspace removed,',
       '  // foreign tree untouched) before any adoption.',
@@ -2964,6 +2986,7 @@ describe('#320 AC3 P2: the pack child import graph excludes pack-manager/sqlite-
     const tree = new Map<string, string>();
     tree.set(CHILD_RELATIVE, plannedChild);
     tree.set(RULES_RELATIVE, fs.readFileSync(path.join(PACKS_DIR, 'pack-archive-rules.ts'), 'utf8'));
+    tree.set(CAP_RELATIVE, fs.readFileSync(path.join(PACKS_DIR, 'pack-size-limits.ts'), 'utf8'));
     expect(graphFindingsOfTree(tree)).toEqual([]);
   });
 });

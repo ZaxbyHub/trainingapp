@@ -28,8 +28,38 @@ import {
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import type { IngestConfig, IngestLimits } from '../ingest/config.js';
 
+export function deleteDocument(store: StoreHandle, identifier: string): 'deleted' | 'not_found' | 'conflict' {
+  const db = store.db;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const marker = db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string } | undefined;
+    if (marker?.value !== 'done') { db.exec('COMMIT'); return 'conflict'; }
+    const byId = db.prepare('SELECT id, pack_id FROM docs WHERE id = ?').get(identifier) as { id: string; pack_id: string | null } | undefined;
+    const matches = byId ? [byId] : db.prepare('SELECT id, pack_id FROM docs WHERE path = ?').all(identifier) as Array<{ id: string; pack_id: string | null }>;
+    if (matches.length === 0) { db.exec('COMMIT'); return 'not_found'; }
+    if (matches.length !== 1) { db.exec('COMMIT'); return 'conflict'; }
+    const doc = matches[0]!;
+    const claims = db.prepare('SELECT claimant FROM doc_claims WHERE doc_id = ?').all(doc.id) as Array<{ claimant: string }>;
+    if (claims.some((claim) => claim.claimant !== 'user') || (claims.length === 0 && doc.pack_id !== null)) { db.exec('COMMIT'); return 'conflict'; }
+    const chunks = db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(doc.id) as Array<{ id: string }>;
+    for (const chunk of chunks) {
+      db.prepare('DELETE FROM links WHERE chunk_id = ?').run(chunk.id);
+      db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.id);
+      db.prepare('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.id);
+    }
+    db.prepare('DELETE FROM doc_claims WHERE doc_id = ?').run(doc.id);
+    db.prepare('DELETE FROM chunks WHERE doc_id = ?').run(doc.id);
+    db.prepare('DELETE FROM docs WHERE id = ?').run(doc.id);
+    db.exec('COMMIT');
+    return 'deleted';
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export interface DocumentSurface {
-  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }>;
+  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean }>; total: number }>;
   clearDocuments(): Promise<void>;
   ingestDirectory(directory: string): Promise<IngestResult>;
   ingestFile(input?: IngestFileInput): Promise<IngestResult>;
@@ -129,7 +159,7 @@ export class StoreDocumentSurface implements DocumentSurface {
     return this.pipeline;
   }
 
-  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }> {
+  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean }>; total: number }> {
     const store = this.opts.getStore();
     if (store === null) {
       if (this.clearInFlight !== null || this.resetTarget !== null) throw new StoreUnavailableError();
@@ -137,14 +167,14 @@ export class StoreDocumentSurface implements DocumentSurface {
     }
     const rows = store.db
       .prepare(
-        'SELECT d.path AS path, COUNT(c.id) AS chunk_count FROM docs d LEFT JOIN chunks c ON c.doc_id = d.id ' +
+        "SELECT d.path AS path, d.id AS doc_id, COUNT(c.id) AS chunk_count, CASE WHEN (SELECT value FROM meta WHERE key = 'doc_claims_reconciled') = 'done' AND NOT EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id AND dc.claimant <> 'user') AND (d.pack_id IS NULL OR EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id)) THEN 1 ELSE 0 END AS can_delete FROM docs d LEFT JOIN chunks c ON c.doc_id = d.id " +
           'GROUP BY d.id ORDER BY d.path',
       )
-      .all() as Array<{ path: string; chunk_count: number }>;
+      .all() as Array<{ path: string; doc_id: string; chunk_count: number; can_delete: number }>;
     return {
       // The frozen contract documents DocumentInfo.id as the source path;
-      // content-hash identity lives in docs.id and is never exposed here.
-      documents: rows.map((row) => ({ id: row.path, chunk_count: row.chunk_count })),
+      // Expose the stable store id separately for unambiguous deletion.
+      documents: rows.map((row) => ({ id: row.path, doc_id: row.doc_id, can_delete: row.can_delete === 1, chunk_count: row.chunk_count })),
       total: rows.length,
     };
   }

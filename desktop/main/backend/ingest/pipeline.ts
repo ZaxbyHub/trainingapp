@@ -279,7 +279,11 @@ export class IngestPipeline {
     }
 
     this.emit(docId, 'chunk', 30);
-    const chunks = this.chunker.chunkText(extracted.text, path.basename(input.name), extracted.pages);
+    const chunks = extension === '.pdf' && extracted.pages
+      ? extracted.pages.flatMap((page) => this.chunker.chunkText(page.text, path.basename(input.name))
+          .map((chunk) => ({ ...chunk, page: page.pageNumber })))
+          .map((chunk, chunkIndex) => ({ ...chunk, chunkIndex }))
+      : this.chunker.chunkText(extracted.text, path.basename(input.name));
     if (chunks.length === 0) {
       return { success: false, documents: 0, chunks_added: 0, message: 'no chunks produced' };
     }
@@ -444,14 +448,14 @@ export class IngestPipeline {
 
       const insertChunk = stmt(
         db,
-        'INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash, page_number) VALUES (?, ?, ?, ?, ?, ?)',
       );
       const insertVector = stmt(db, 'INSERT INTO embeddings (chunk_id, embedding) VALUES (?, ?)');
       const insertFts = stmt(db, 'INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)');
       for (const chunk of chunks) {
         const normalized = normalizedText(chunk.text);
         const chunkId = sha256Hex(`${docId}:${chunk.chunkIndex}:${normalized}`);
-        insertChunk.run(chunkId, docId, chunk.chunkIndex, chunk.text, sha256Hex(normalized));
+        insertChunk.run(chunkId, docId, chunk.chunkIndex, chunk.text, sha256Hex(normalized), chunk.page ?? null);
         insertVector.run(chunkId, JSON.stringify(vectors[chunk.chunkIndex] ?? []));
         insertFts.run(chunkId, normalizeForSearch(chunk.text));
       }

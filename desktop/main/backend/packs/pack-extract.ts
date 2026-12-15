@@ -36,6 +36,7 @@
 // with no workspace root, so the sharing is behavioral parity pinned by the
 // frozen checks + the cross-backend suites (disclosed in the #75 PR body).
 import path from 'node:path';
+import fs from 'node:fs';
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { PackManagerError } from '../store/pack-manager.js';
 import { modelIdMatches as canonicalModelIdMatches } from './pack-model-id.js';
@@ -51,7 +52,8 @@ import {
   type CentralDirectoryEntry as SharedCentralDirectoryEntry,
   type PackSecurityLimits as SharedPackSecurityLimits,
 } from './pack-archive-rules.js';
-import { extractPackZipOutOfProcess } from './pack-worker.js';
+import { extractPackZipFileOutOfProcess, extractPackZipOutOfProcess } from './pack-worker.js';
+import { MAX_PACK_ARCHIVE_BYTES } from './pack-size-limits.js';
 
 /** Refusal factory for the shared rules: every refusal is a PackManagerError. */
 const packError = (message: string): Error => new PackManagerError(message);
@@ -533,4 +535,24 @@ export async function extractPackZip(
   limits?: Partial<PackSecurityLimits>,
 ): Promise<string> {
   return extractPackZipOutOfProcess(zip, filename, resolvePackLimits(process.env, limits));
+}
+
+/** Extract an already-staged archive without reading the compressed bytes into memory. */
+export async function extractPackZipFile(
+  zipPath: string,
+  filename: string,
+  limits?: Partial<PackSecurityLimits>,
+): Promise<string> {
+  if (!isZipFilename(filename)) throw new PackManagerError(`${filename}: pack install accepts .zip archives only`);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(zipPath);
+  } catch (error) {
+    throw new PackManagerError(`${filename}: could not read staged archive: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!stat.isFile()) throw new PackManagerError(`${filename}: staged archive path is not a regular file`);
+  if (stat.size > MAX_PACK_ARCHIVE_BYTES) {
+    throw new PackManagerError(`${filename}: archive exceeds the ${MAX_PACK_ARCHIVE_BYTES} byte compressed upload cap`);
+  }
+  return extractPackZipFileOutOfProcess(zipPath, filename, resolvePackLimits(process.env, limits));
 }

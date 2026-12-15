@@ -32,7 +32,7 @@ from pathlib import Path
 
 from normalize_search import normalize_search
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 # Shape mirror of contracts/store.schema.sql's links definition (v2).
 _LINKS_V2_DDL = """
@@ -362,6 +362,10 @@ def migrate(conn: sqlite3.Connection) -> int:
         # Stores already at v5 re-attempt the manifest reconciliation on
         # every migrate() entry (heals a pending store).
         _reconcile_doc_claims(conn)
+    if version < 6:
+        with conn:
+            conn.execute('ALTER TABLE chunks ADD COLUMN page_number INTEGER')
+            conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
     return _read_schema_version(conn)
 
 
@@ -451,7 +455,7 @@ def _selftest() -> int:
             )
             conn.commit()
             final = migrate(conn)
-            assert final == 5, f"expected final version 5, got {final}"
+            assert final == 6, f"expected final version 6, got {final}"
             cols = [
                 row[1] for row in conn.execute("PRAGMA table_info(packs)").fetchall()
             ]
@@ -490,7 +494,7 @@ def _selftest() -> int:
                 "pack_id",
             ], f"unexpected docs columns: {doc_cols}"
             version = _read_schema_version(conn)
-            assert version == 5, version
+            assert version == 6, version
             # v4 claims backfill: every docs row carries exactly the claim its
             # recorded owner implies ('pack:<id>' / 'user'); doc_claims keys on
             # docs.id (PC-3), not the sha. The active packs have NULL
@@ -615,7 +619,7 @@ def _selftest_v4_pending() -> int:
                 encoding="utf-8",
             )
             final = migrate(conn)
-            assert final == 5, f"expected final version 5, got {final}"
+            assert final == 6, f"expected final version 6, got {final}"
             marker = conn.execute(
                 "SELECT value FROM meta WHERE key = 'doc_claims_reconciled'"
             ).fetchone()
@@ -695,7 +699,7 @@ def _selftest_v4_pending() -> int:
             # Sub-leg B: unreadable manifest -> fail-closed 'pending' through
             # the v5 step.
             final = migrate(conn)
-            assert final == 5, f"expected final version 5, got {final}"
+            assert final == 6, f"expected final version 6, got {final}"
             marker = conn.execute(
                 "SELECT value FROM meta WHERE key = 'doc_claims_reconciled'"
             ).fetchone()
@@ -779,7 +783,7 @@ def _selftest_corrupt_mirror() -> int:
             conn.execute("DELETE FROM chunks_fts_data")
             conn.commit()
             final = migrate(conn)
-            assert final == 5, f"expected final version 5, got {final}"
+            assert final == 6, f"expected final version 6, got {final}"
             chunks_after = conn.execute(
                 "SELECT id, text FROM chunks ORDER BY rowid"
             ).fetchall()

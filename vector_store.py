@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
@@ -678,10 +679,30 @@ class VectorStore:
                 }
 
     def _save_metadata(self):
-        """Save store metadata to disk."""
+        """Atomically replace the on-disk store metadata document."""
         metadata_path = self.db_path / self.METADATA_FILE
-        with open(metadata_path, "w") as f:
-            json.dump(self.metadata, f, indent=2)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(metadata_path.parent),
+                prefix=f".{metadata_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                json.dump(self.metadata, temporary_file, indent=2)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, metadata_path)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    logger.warning("Could not remove temporary metadata file")
 
     def add_chunks(
         self,
@@ -1136,15 +1157,17 @@ class VectorStore:
     def get_chunks_by_doc_id(self, doc_id: str) -> List[DocumentChunk]:
         """Get all chunks for a document by doc_id
         (collision-safe alternative to get_chunks_by_source)."""
-        with self._lock:
-            try:
-                all_data = self.collection.get(
-                    where={"doc_id": doc_id}, include=["documents", "metadatas"]
-                )
-                chunks = []
-
-                if all_data.get("documents"):
-                    for doc, meta in zip(all_data["documents"], all_data["metadatas"]):
+        with _chroma_lock:
+            with self._lock:
+                try:
+                    all_data = self.collection.get(
+                        where={"doc_id": doc_id}, include=["documents", "metadatas"]
+                    )
+                    chunks = []
+                    docs = all_data.get("documents") or []
+                    metas = all_data.get("metadatas") or []
+                    ids = all_data.get("ids") or []
+                    for index, (doc, meta) in enumerate(zip(docs, metas)):
                         chunk = DocumentChunk(
                             text=doc,
                             source=meta["source"],
@@ -1152,13 +1175,53 @@ class VectorStore:
                             page=meta.get("page"),
                             doc_id=meta.get("doc_id"),
                             source_path=meta.get("source_path"),
+                            chunk_id=ids[index] if index < len(ids) else meta.get("chunk_id"),
+                            pack_id=meta.get("pack_id"),
+                            pack_version=meta.get("pack_version"),
+                            pack_published_at=meta.get("pack_published_at"),
                         )
                         chunks.append(chunk)
 
-                chunks.sort(key=lambda c: c.chunk_index)
+                    chunks.sort(key=lambda c: c.chunk_index)
+                    return chunks
+                except Exception:
+                    return []
+
+    def get_chunks_by_chunk_ids(self, chunk_ids: List[str]) -> List[DocumentChunk]:
+        """Fetch bounded, exact chunk identities for trusted pack link rows."""
+        ids = list(dict.fromkeys(i for i in chunk_ids if isinstance(i, str) and i))[:8]
+        if not ids:
+            return []
+        with _chroma_lock:
+            with self._lock:
+                try:
+                    data = self.collection.get(
+                        ids=ids, include=["documents", "metadatas"]
+                    )
+                except Exception:
+                    return []
+                docs = data.get("documents") or []
+                metas = data.get("metadatas") or []
+                stored_ids = data.get("ids") or []
+                chunks: List[DocumentChunk] = []
+                for chunk_id, text, meta in zip(stored_ids, docs, metas):
+                    if not isinstance(meta, dict) or "source" not in meta:
+                        continue
+                    chunks.append(
+                        DocumentChunk(
+                            text=text,
+                            source=meta["source"],
+                            chunk_index=meta.get("chunk_index", -1),
+                            page=meta.get("page"),
+                            doc_id=meta.get("doc_id"),
+                            source_path=meta.get("source_path"),
+                            chunk_id=chunk_id,
+                            pack_id=meta.get("pack_id"),
+                            pack_version=meta.get("pack_version"),
+                            pack_published_at=meta.get("pack_published_at"),
+                        )
+                    )
                 return chunks
-            except Exception:
-                return []
 
     def _delete_doc_id_keyed_chunks(self, doc_id: str) -> bool:
         """Delete chunks that carry doc_id metadata but no
@@ -2010,37 +2073,360 @@ class VectorStore:
                     ],
                 }
 
-    def get_all_documents(self) -> List[Dict[str, Any]]:
+    def get_all_documents(
+        self, pack_claimed_doc_ids: Optional[Set[str]] = None
+    ) -> List[Dict[str, Any]]:
         """Return metadata for all ingested documents.
 
         Returns list of dicts with: id, source_display, source_path, chunks, added_at.
         Handles both new-style entries (keyed by doc_id) and old-style (keyed by source).
         """
-        with self._lock:
-            result = []
-            for key, entry in self.metadata.get("documents", {}).items():
-                if isinstance(entry, dict):
-                    result.append(
-                        {
-                            "id": entry.get("doc_id", key),
-                            "source_display": entry.get("source_display", key),
-                            "source_path": entry.get("source_path", key),
-                            "chunks": entry.get("chunks", 0),
-                            "added_at": entry.get("added_at", ""),
-                        }
-                    )
-                else:
-                    # Legacy scalar value — shouldn't happen, but be defensive
-                    result.append(
-                        {
-                            "id": key,
-                            "source_display": key,
-                            "source_path": key,
-                            "chunks": 0,
-                            "added_at": "",
-                        }
-                    )
-            return result
+        claimed = pack_claimed_doc_ids or set()
+        with _chroma_lock:
+            with self._lock:
+                result = []
+                for key, entry in self.metadata.get("documents", {}).items():
+                    if isinstance(entry, dict):
+                        doc_id = entry.get("doc_id")
+                        result.append(
+                            {
+                                "id": doc_id or key,
+                                "doc_id": doc_id,
+                                "source_display": entry.get("source_display", key),
+                                "source_path": entry.get("source_path", key),
+                                "chunks": entry.get("chunks", 0),
+                                "added_at": entry.get("added_at", ""),
+                                "can_delete": bool(
+                                    doc_id not in claimed
+                                    and not entry.get("pack_id")
+                                    and not entry.get("pack_version")
+                                ),
+                            }
+                        )
+                    else:
+                        # Legacy scalar value — shouldn't happen, but be defensive
+                        result.append(
+                            {
+                                "id": key,
+                                "source_display": key,
+                                "source_path": key,
+                                "chunks": 0,
+                                "added_at": "",
+                                "doc_id": None,
+                                "can_delete": key not in claimed,
+                            }
+                        )
+                return result
+
+    def _resume_pending_user_delete_locked(
+        self, key: str, doc_id: str, marker: Dict[str, Any]
+    ) -> str:
+        """Finish one marker-backed deletion. Caller holds both store locks."""
+        documents = self.metadata.get("documents")
+        if not isinstance(documents, dict) or key not in documents:
+            return "ambiguous"
+        entry = documents[key]
+        if isinstance(entry, dict) and entry.get("doc_id") not in (None, doc_id):
+            return "ambiguous"
+
+        if (
+            marker.get("key") != key
+            or marker.get("doc_id") != doc_id
+            or marker.get("identity") not in ("doc_id", "legacy_source")
+            or not isinstance(marker.get("source_display"), str)
+            or not isinstance(marker.get("chunk_ids"), list)
+        ):
+            return "ambiguous"
+        chunk_ids = marker["chunk_ids"]
+        if (
+            not chunk_ids
+            or any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids)
+            or len(set(chunk_ids)) != len(chunk_ids)
+        ):
+            return "ambiguous"
+
+        try:
+            fetched = self.collection.get(ids=chunk_ids, include=["metadatas"])
+        except Exception as error:
+            logger.warning("delete_user_document: pending lookup failed: %s", error)
+            return "failed"
+        existing_ids = list(fetched.get("ids") or [])
+        metadatas = list(fetched.get("metadatas") or [])
+        if len(existing_ids) != len(metadatas) or any(
+            chunk_id not in chunk_ids for chunk_id in existing_ids
+        ):
+            return "ambiguous"
+        if any(not isinstance(meta, dict) for meta in metadatas):
+            return "ambiguous"
+
+        source_display = marker["source_display"]
+        source_path = marker.get("source_path")
+        for metadata in metadatas:
+            if (
+                metadata.get("pack_id")
+                or metadata.get("pack_version")
+                or metadata.get("pack_published_at")
+            ):
+                return "protected"
+            if metadata.get("source") != source_display:
+                return "ambiguous"
+            if metadata.get("source_path") not in (None, source_path):
+                return "ambiguous"
+            if marker["identity"] == "doc_id":
+                if metadata.get("doc_id") != doc_id:
+                    return "ambiguous"
+            elif metadata.get("doc_id"):
+                return "ambiguous"
+
+        if existing_ids:
+            try:
+                self.collection.delete(ids=existing_ids)
+            except Exception as error:
+                # A Chroma delete can be partially applied. The durable marker
+                # makes a retry repeat only these same row IDs.
+                self._bm25_needs_rebuild = True
+                logger.warning(
+                    "delete_user_document: exact Chroma deletion failed for %r: %s",
+                    doc_id,
+                    error,
+                )
+                return "failed"
+
+        self._bm25_needs_rebuild = True
+        pending_deletes = self.metadata.get("pending_user_deletes")
+        if not isinstance(pending_deletes, dict) or pending_deletes.get(key) != marker:
+            return "ambiguous"
+
+        previous_entry = entry
+        previous_documents_count = self.metadata.get("document_count")
+        had_documents_count = "document_count" in self.metadata
+        previous_chunk_count = self.metadata.get("chunk_count")
+        had_chunk_count = "chunk_count" in self.metadata
+        previous_pending = pending_deletes.copy()
+
+        del documents[key]
+        pending_deletes.pop(key)
+        self.metadata["document_count"] = len(documents)
+        try:
+            new_chunk_count = self.collection.count()
+            if not isinstance(new_chunk_count, int):
+                raise ValueError("count() did not return an integer")
+        except Exception:
+            new_chunk_count = max(
+                0,
+                (previous_chunk_count or 0) - len(chunk_ids),
+            )
+        self.metadata["chunk_count"] = new_chunk_count
+
+        try:
+            self._save_metadata()
+        except Exception as error:
+            # Atomic metadata replacement leaves the durable pending marker in
+            # place. Restore the same state in memory so an in-process retry
+            # can finish without broadening its Chroma selection.
+            documents[key] = previous_entry
+            if had_documents_count:
+                self.metadata["document_count"] = previous_documents_count
+            else:
+                self.metadata.pop("document_count", None)
+            if had_chunk_count:
+                self.metadata["chunk_count"] = previous_chunk_count
+            else:
+                self.metadata.pop("chunk_count", None)
+            self.metadata["pending_user_deletes"] = previous_pending
+            logger.warning(
+                "delete_user_document: metadata save failed for %r: %s",
+                doc_id,
+                error,
+            )
+            return "failed"
+        return "deleted"
+
+    def _delete_user_document_entry_locked(
+        self, key: str, entry: Any, doc_id: str
+    ) -> str:
+        """Delete a selected user entry by exact identity with durable recovery.
+
+        The caller holds ``_chroma_lock`` and ``self._lock``. Lifecycle callers
+        retain ``delete_document`` and its legacy basename/source fallback.
+        """
+        if not isinstance(doc_id, str) or not doc_id:
+            return "ambiguous"
+
+        pending_deletes = self.metadata.get("pending_user_deletes", {})
+        if not isinstance(pending_deletes, dict):
+            return "ambiguous"
+        if key in pending_deletes:
+            marker = pending_deletes[key]
+            if not isinstance(marker, dict):
+                return "ambiguous"
+            if marker.get("key") != key or marker.get("doc_id") != doc_id:
+                return "ambiguous"
+            return self._resume_pending_user_delete_locked(key, doc_id, marker)
+
+        try:
+            exact = self.collection.get(
+                where={"doc_id": doc_id}, include=["metadatas"]
+            )
+        except Exception as error:
+            logger.warning("delete_user_document: exact lookup failed: %s", error)
+            return "failed"
+
+        chunk_ids = list(exact.get("ids") or [])
+        metadatas = list(exact.get("metadatas") or [])
+        identity = "doc_id"
+        if chunk_ids:
+            if len(chunk_ids) != len(metadatas):
+                return "ambiguous"
+            if any(not isinstance(meta, dict) for meta in metadatas):
+                return "ambiguous"
+            if any(meta.get("doc_id") != doc_id for meta in metadatas):
+                return "ambiguous"
+            if any(
+                meta.get("pack_id")
+                or meta.get("pack_version")
+                or meta.get("pack_published_at")
+                for meta in metadatas
+            ):
+                return "protected"
+        else:
+            # Metadata with a stable ID but no exact rows could be a retry only
+            # when a pending marker exists. Without one, do not infer ownership
+            # from source and risk deleting a different same-source row.
+            if isinstance(entry, dict) and entry.get("doc_id"):
+                return "missing"
+            identity = "legacy_source"
+            source_display = (
+                entry.get("source_display", key)
+                if isinstance(entry, dict)
+                else key
+            )
+            try:
+                legacy = self.collection.get(
+                    where={"source": source_display}, include=["metadatas"]
+                )
+            except Exception as error:
+                logger.warning("delete_user_document: legacy lookup failed: %s", error)
+                return "failed"
+            chunk_ids = list(legacy.get("ids") or [])
+            metadatas = list(legacy.get("metadatas") or [])
+            if not chunk_ids:
+                return "missing"
+            if len(chunk_ids) != len(metadatas):
+                return "ambiguous"
+            if any(not isinstance(meta, dict) for meta in metadatas):
+                return "ambiguous"
+            if any(
+                meta.get("pack_id")
+                or meta.get("pack_version")
+                or meta.get("pack_published_at")
+                for meta in metadatas
+            ):
+                return "protected"
+            if any(meta.get("doc_id") for meta in metadatas):
+                return "ambiguous"
+            expected_chunks = (
+                entry.get("chunks") if isinstance(entry, dict) else None
+            )
+            if (
+                isinstance(expected_chunks, bool)
+                or not isinstance(expected_chunks, int)
+                or expected_chunks <= 0
+                or len(chunk_ids) != expected_chunks
+            ):
+                return "ambiguous"
+            expected_path = (
+                entry.get("source_path", source_display)
+                if isinstance(entry, dict)
+                else source_display
+            )
+            if any(
+                meta.get("source_path") not in (None, expected_path)
+                for meta in metadatas
+            ):
+                return "ambiguous"
+
+        source_display = (
+            entry.get("source_display", key) if isinstance(entry, dict) else key
+        )
+        source_path = (
+            entry.get("source_path", source_display)
+            if isinstance(entry, dict)
+            else source_display
+        )
+        marker = {
+            "key": key,
+            "doc_id": doc_id,
+            "identity": identity,
+            "source_display": source_display,
+            "source_path": source_path,
+            "chunk_ids": chunk_ids,
+        }
+
+        had_pending_map = "pending_user_deletes" in self.metadata
+        previous_pending = pending_deletes.copy()
+        pending_deletes[key] = marker
+        self.metadata["pending_user_deletes"] = pending_deletes
+        try:
+            self._save_metadata()
+        except Exception as error:
+            if had_pending_map:
+                self.metadata["pending_user_deletes"] = previous_pending
+            else:
+                self.metadata.pop("pending_user_deletes", None)
+            logger.warning(
+                "delete_user_document: could not persist pending delete for %r: %s",
+                doc_id,
+                error,
+            )
+            return "failed"
+        return self._resume_pending_user_delete_locked(key, doc_id, marker)
+
+    def delete_user_document(
+        self, reference: str, pack_claimed_doc_ids: Set[str]
+    ) -> str:
+        """Delete one exact user document reference under the store write lock.
+
+        Returns ``deleted``, ``missing``, ``ambiguous``, ``protected``, or
+        ``failed``. Unlike the lifecycle delete_document method, this boundary
+        never falls back to basename matching or pack-keyed chunk deletion.
+        """
+        if not isinstance(reference, str) or not reference:
+            return "missing"
+        with _chroma_lock:
+            with self._lock:
+                documents = self.metadata.get("documents", {})
+                stable_matches = []
+                path_matches = []
+                for key, entry in documents.items():
+                    if isinstance(entry, dict):
+                        doc_id = entry.get("doc_id")
+                        if doc_id and doc_id == reference:
+                            stable_matches.append((key, entry, doc_id or key))
+                        if (
+                            entry.get("source_display") == reference
+                            or entry.get("source_path") == reference
+                            or key == reference
+                        ):
+                            path_matches.append((key, entry, doc_id or key))
+                    elif key == reference:
+                        path_matches.append((key, entry, key))
+
+                matches = stable_matches if stable_matches else path_matches
+                if not matches:
+                    return "missing"
+                if len(matches) != 1:
+                    return "ambiguous"
+                key, entry, doc_id = matches[0]
+                if doc_id in pack_claimed_doc_ids:
+                    return "protected"
+                if isinstance(entry, dict) and (
+                    entry.get("pack_id") or entry.get("pack_version")
+                ):
+                    return "protected"
+                # Resolve and remove the same row without the lifecycle API's
+                # source/basename expansion semantics.
+                return self._delete_user_document_entry_locked(key, entry, doc_id)
 
 
 if __name__ == "__main__":

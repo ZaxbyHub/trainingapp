@@ -231,7 +231,7 @@ shares one validation core. Full threat model:
 - Compatibility gates (embedding model id, `index.schema_version`,
   `index.sqlite_vec_version`) refuse before any write; there is no
   auto-migration path.
-- The loopback upload route additionally caps pack zips at 50 MiB
+- The loopback upload route additionally caps pack zips at 512 MiB
   compressed.
 
 ## Signatures

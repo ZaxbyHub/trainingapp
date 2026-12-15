@@ -17,6 +17,7 @@
 //   BackendHostConfig.packsSecurity) and ZIP64 refusal.
 export {
   extractPackZip,
+  extractPackZipFile,
   isZipFilename,
   isSymlinkEntry,
   safeEntryName,

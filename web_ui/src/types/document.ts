@@ -7,6 +7,10 @@
  */
 export interface DocumentEntry {
   id: string;
+  /** Stable desktop store identity; `id` remains the display/source path. */
+  serverDocId?: string;
+  /** False when a knowledge pack owns this row. Undefined preserves old-server behavior. */
+  canDelete?: boolean;
   fileName: string;
   fileSize: number;
   fileType: string;
@@ -15,6 +19,11 @@ export interface DocumentEntry {
   chunkCount?: number;
   uploadedAt: number;
   errorMessage?: string;
+}
+
+/** Stable row identity for desktop revisions; browser/legacy rows keep `id`. */
+export function documentEntryIdentity(entry: Pick<DocumentEntry, 'id' | 'serverDocId'>): string {
+  return entry.serverDocId ?? entry.id;
 }
 
 /**

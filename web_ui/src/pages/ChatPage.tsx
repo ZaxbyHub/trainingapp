@@ -611,10 +611,12 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       const controller = abortControllerRef.current;
       releaseStream();
       controller?.abort();
-      try {
-        getLLMService(browserEngine).interrupt();
-      } catch (err) {
-        console.warn('[ChatPage] LLM interrupt failed during stream cancel', err);
+      if (mode === 'browser-local') {
+        try {
+          getLLMService(browserEngine).interrupt();
+        } catch (err) {
+          console.warn('[ChatPage] LLM interrupt failed during stream cancel', err);
+        }
       }
       if (reason !== 'unmount') {
         setTurnStopped(true);
@@ -824,7 +826,20 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           // desktop/main/backend/server.ts).
           streamManager.startSSEStream(
             session.sseUrl(),
-            { question: text, history },
+            {
+              question: text,
+              history,
+              ...(pinnedSlideRef.current && pinnedSlideRef.current.stale !== true
+                ? {
+                    pinned_slide: {
+                      slide_id: pinnedSlideRef.current.slideId,
+                      ...(pinnedSlideRef.current.packId
+                        ? { pack_id: pinnedSlideRef.current.packId }
+                        : {}),
+                    },
+                  }
+                : {}),
+            },
             session.token,
             'X-Desktop-Token'
           );
@@ -1354,6 +1369,12 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           pinnedSlide={pinnedSlide}
           onDismiss={() => onDismissPinnedSlide?.()}
           onExplainThisStep={() => { void handleSend('Explain what this step does'); }}
+          onReturnToSlide={onOpenTraining
+            ? () => onOpenTraining({
+                slideId: pinnedSlide.slideId,
+                ...(pinnedSlide.packId ? { packId: pinnedSlide.packId } : {}),
+              })
+            : undefined}
         />
       )}
 
