@@ -350,6 +350,10 @@ def _citations_for(result) -> List[Citation]:
         }
         if excerpt:
             citation_fields["excerpt"] = excerpt
+        # Historical non-PDF chunks use nonpositive sentinels instead of page numbers.
+        page = citation_fields["page"]
+        if isinstance(page, int) and page <= 0:
+            del citation_fields["page"]
         citations.append(Citation(**citation_fields))
     return citations
 

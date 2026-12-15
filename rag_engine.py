@@ -753,8 +753,9 @@ class RAGEngine:
             type(context),
             len(context) if context else "None",
         )
-        logger.debug("Sources: %s", sources)
-        logger.debug("Context preview: %s", context[:200] if context else "None")
+        if not pinned_evidence:
+            logger.debug("Sources: %s", sources)
+            logger.debug("Context preview: %s", context[:200] if context else "None")
 
         if not context:
             # Check cancellation before returning empty-context fallback

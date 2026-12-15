@@ -72,7 +72,7 @@ class TestAsyncioToThreadUsage:
             with patch("asyncio.to_thread", side_effect=mock_to_thread):
                 request = QuestionRequest(question="What is Python?", n_results=3)
                 client = TestClient(app)
-                response = client.post("/ask", json=request.model_dump())
+                response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 200
             # Verify engine.query was called through to_thread
@@ -192,7 +192,7 @@ class TestEventLoopNonBlocking:
             ) as ac:
                 # Start ask task (this will block in thread pool)
                 ask_task = asyncio.create_task(
-                    ac.post("/ask", json=ask_request.model_dump())
+                    ac.post("/ask", json=ask_request.model_dump(exclude_unset=True))
                 )
 
                 # Wait until the blocking work has actually begun.
@@ -274,7 +274,7 @@ class TestEventLoopNonBlocking:
             ) as ac:
                 # Execute both requests concurrently
                 ask_task = asyncio.create_task(
-                    ac.post("/ask", json=ask_request.model_dump())
+                    ac.post("/ask", json=ask_request.model_dump(exclude_unset=True))
                 )
                 search_task = asyncio.create_task(
                     ac.post("/search", json=search_request.model_dump())
@@ -407,7 +407,7 @@ class TestErrorPropagation:
 
             request = QuestionRequest(question="What is Python?", n_results=3)
             client = TestClient(app)
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             # Should get 500 error due to caught RuntimeError
             assert response.status_code == 500
@@ -452,7 +452,7 @@ class TestErrorPropagation:
         with patch("api_server.engine", None):
             request = QuestionRequest(question="What is Python?", n_results=3)
             client = TestClient(app)
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 503
             assert "not initialized" in response.json()["detail"].lower()
@@ -495,7 +495,7 @@ class TestReturnValuePreservation:
 
             request = QuestionRequest(question="What is Python?", n_results=3)
             client = TestClient(app)
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 200
             data = response.json()

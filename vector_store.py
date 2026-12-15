@@ -680,29 +680,31 @@ class VectorStore:
 
     def _save_metadata(self):
         """Atomically replace the on-disk store metadata document."""
-        metadata_path = self.db_path / self.METADATA_FILE
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(metadata_path.parent),
-                prefix=f".{metadata_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temporary_file:
-                temporary_path = temporary_file.name
-                json.dump(self.metadata, temporary_file, indent=2)
-                temporary_file.flush()
-                os.fsync(temporary_file.fileno())
-            os.replace(temporary_path, metadata_path)
+        # Serialize snapshots and replacements with in-process metadata changes.
+        with self._lock:
+            metadata_path = self.db_path / self.METADATA_FILE
             temporary_path = None
-        finally:
-            if temporary_path is not None:
-                try:
-                    os.unlink(temporary_path)
-                except OSError:
-                    logger.warning("Could not remove temporary metadata file")
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(metadata_path.parent),
+                    prefix=f".{metadata_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = temporary_file.name
+                    json.dump(self.metadata, temporary_file, indent=2)
+                    temporary_file.flush()
+                    os.fsync(temporary_file.fileno())
+                os.replace(temporary_path, metadata_path)
+                temporary_path = None
+            finally:
+                if temporary_path is not None:
+                    try:
+                        os.unlink(temporary_path)
+                    except OSError:
+                        logger.warning("Could not remove temporary metadata file")
 
     def add_chunks(
         self,

@@ -552,7 +552,6 @@ export function PacksPanel({
       disabled={working}
       aria-disabled={working || undefined}
       data-testid={nativePackPickerAvailable ? 'pack-install-picker' : undefined}
-      aria-label={nativePackPickerAvailable ? 'Choose a local pack archive to install' : undefined}
     >
       <Icon name="upload" size={16} />
       {installing ? 'Installing…' : nativePackPickerAvailable ? 'Choose local pack .zip' : label}

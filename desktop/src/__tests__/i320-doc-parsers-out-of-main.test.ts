@@ -1460,6 +1460,8 @@ const PACK_RUNNER_RELATIVE = 'backend/packs/pack-worker.ts';
 const PACK_CHILD_RELATIVE = 'backend/packs/pack-extract-child.ts';
 /**
  * Amendment (z9) (round 14, plan Revision 15 R15-2): the recorded BASE
+ * #412 amendment: the current streaming tree has 27 package loads, including
+ * busboy and no pack-child JSZip. Historical count rationale follows.
  * package-load table of desktop/main is 27 rows at 5d1f7338; the PLANNED
  * HEAD resolves 26 (extractors.ts loses its four in-main parser loads —
  * pdfjs-dist, mammoth and jszip x2 — and the doc child adds three). This spec
@@ -1469,7 +1471,7 @@ const PACK_CHILD_RELATIVE = 'backend/packs/pack-extract-child.ts';
  * wherever it is computed), EXACTLY 26 once it exists.
  */
 const BASE_PACKAGE_ROWS = 27;
-const HEAD_PACKAGE_ROWS = 26;
+const HEAD_PACKAGE_ROWS = 27; // #412: replace pack-child jszip with streaming dependencies and add busboy.
 function expectedPackageRowCount(): number {
   return fs.existsSync(path.join(MAIN_DIR, ...DOC_CHILD_RELATIVE.split('/'))) ? HEAD_PACKAGE_ROWS : BASE_PACKAGE_ROWS;
 }
@@ -2951,6 +2953,7 @@ const FROZEN_RUNTIME_EXPORTS: Readonly<Record<string, readonly string[]>> = {
     'enforceDeclaredLimits',
     'ensureContained',
     'extractPackZip',
+    'extractPackZipFile',
     'isSymlinkEntry',
     'isZipFilename',
     'modelIdMatches',
@@ -2969,6 +2972,7 @@ const FROZEN_RUNTIME_EXPORTS: Readonly<Record<string, readonly string[]>> = {
     'enforceDeclaredLimits',
     'ensureContained',
     'extractPackZip',
+    'extractPackZipFile',
     'isSymlinkEntry',
     'isZipFilename',
     'modelIdMatches',
@@ -2996,6 +3000,7 @@ const FROZEN_RUNTIME_EXPORTS: Readonly<Record<string, readonly string[]>> = {
   // the C3 spec imports from it.
   'backend/packs/pack-worker.ts': [
     'DEFAULT_PACK_TIMEOUT_MS',
+    'extractPackZipFileOutOfProcess',
     'extractPackZipOutOfProcess',
     // Revision 23 (recorded CHECK_WRONG sync with C3): the test-control
     // options variant joined the runner's frozen surface as the 8th name.
@@ -3051,6 +3056,7 @@ const FROZEN_IMPORT_EDGES: Readonly<Record<string, ReadonlyArray<{ file: string;
     { file: 'backend/packs/zip-install.ts', binding: 'enforceDeclaredLimits' },
     { file: 'backend/packs/zip-install.ts', binding: 'ensureContained' },
     { file: 'backend/packs/zip-install.ts', binding: 'extractPackZip' },
+    { file: 'backend/packs/zip-install.ts', binding: 'extractPackZipFile' },
     { file: 'backend/packs/zip-install.ts', binding: 'isSymlinkEntry' },
     { file: 'backend/packs/zip-install.ts', binding: 'isZipFilename' },
     { file: 'backend/packs/zip-install.ts', binding: 'modelIdMatches' },
@@ -3063,7 +3069,10 @@ const FROZEN_IMPORT_EDGES: Readonly<Record<string, ReadonlyArray<{ file: string;
     { file: 'backend/store/pack-manager.ts', binding: 'resolvePacksSecurity' },
     { file: 'backend/store/pack-manager.ts', binding: 'verifyPackSignature' },
   ],
-  'backend/packs/zip-install.ts': [{ file: 'backend/packs/surface.ts', binding: 'extractPackZip' }],
+  'backend/packs/zip-install.ts': [
+    { file: 'backend/packs/surface.ts', binding: 'extractPackZip' },
+    { file: 'backend/packs/surface.ts', binding: 'extractPackZipFile' },
+  ],
   // Round 7 / SRC-1: reranker.ts has exactly ONE base importer —
   // backend/index.ts:47-54 (the four VALUE bindings below; its `type
   // RerankerSurface` / `type WorkerMemoryReport` elements are type-only and
@@ -3098,6 +3107,7 @@ const PLANNED_IMPORT_EDGES: Readonly<Record<string, ReadonlyArray<{ file: string
   // so no EXISTING owner gains a planned consumer.
   'backend/packs/pack-worker.ts': [
     { file: 'backend/index.ts', binding: 'terminatePackWorkers' },
+    { file: 'backend/packs/pack-extract.ts', binding: 'extractPackZipFileOutOfProcess' },
     { file: 'backend/packs/pack-extract.ts', binding: 'extractPackZipOutOfProcess' },
     { file: 'index.ts', binding: 'setPackWorkerForkFn' },
   ],
@@ -4222,14 +4232,19 @@ const THIRD_PARTY_PACKAGE_CLASSIFICATION: Readonly<Record<string, ThirdPartyClas
     cls: 'NON-PARSER',
     reason: 'the storage engine: the app\'s own store plus read-only PREBUILT PACK indexes (signed-AC3 pack bytes, not #320 user documents); NATIVE ADDON; its sqlite-vec loadExtension is SRC-5-confined',
   },
+  busboy: {
+    cls: 'PARSER',
+    reason: 'multipart upload parser, confined to the pack upload handler',
+    allowedFiles: ['backend/packs/upload.ts'],
+  },
   electron: {
     cls: 'NON-PARSER',
     reason: 'the framework itself; the header-note (t) review found no electron export that evaluates code in the MAIN process; nativeImage decodes untrusted images in main — a Class-A sweep item, not code execution',
   },
   jszip: {
     cls: 'PARSER',
-    reason: 'zip archive reader/writer over untrusted bytes (the #320/#319 document containers and #320 AC3 pack uploads) — after the AC_CHANGED_BY_USER 2026-11-09 amendment, parsed ONLY in the three parse children; pack-extract.ts is no longer an allowed site',
-    allowedFiles: ['backend/ingest/doc-worker-child.ts', 'backend/ingest/xlsx-worker-child.ts', 'backend/packs/pack-extract-child.ts'],
+    reason: 'zip archive reader over untrusted documents, confined to the document and workbook children; #412 streams packs without JSZip',
+    allowedFiles: ['backend/ingest/doc-worker-child.ts', 'backend/ingest/xlsx-worker-child.ts'],
   },
   mammoth: {
     cls: 'PARSER',
@@ -7445,11 +7460,12 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     const allowedOf = (n: string): readonly string[] => table[n]?.allowedFiles ?? [];
     expect(
       Object.entries(table).filter(([, e]) => e.cls === 'PARSER').map(([n]) => n).sort(),
-      'PARSER === the plan-expected four (any other PARSER classification is reported to the plan critic)',
-    ).toEqual(['jszip', 'mammoth', 'pdfjs-dist', 'xlsx']);
-    expect([...allowedOf('jszip')].sort(), 'jszip allowed set === the S1 jszip leg sanctioned set (the three parse children — AC_CHANGED_BY_USER 2026-11-09)').toEqual(
-      [DOC_CHILD_RELATIVE, XLSX_CHILD_RELATIVE, PACK_CHILD_RELATIVE].sort(),
+      'PARSER classifications include the confined multipart parser introduced by #412',
+    ).toEqual(['busboy', 'jszip', 'mammoth', 'pdfjs-dist', 'xlsx']);
+    expect([...allowedOf('jszip')].sort(), 'jszip allowed set === the S1 jszip leg sanctioned set (the two document children)').toEqual(
+      [DOC_CHILD_RELATIVE, XLSX_CHILD_RELATIVE].sort(),
     );
+    expect([...allowedOf('busboy')], 'busboy is confined to the pack upload handler').toEqual(['backend/packs/upload.ts']);
     expect([...allowedOf('mammoth')], 'mammoth allowed set === the S1 mammoth leg set').toEqual([DOC_CHILD_RELATIVE]);
     expect([...allowedOf('pdfjs-dist')], 'pdfjs-dist allowed set === the S1 pdfjs-dist leg set').toEqual([DOC_CHILD_RELATIVE]);
     expect([...allowedOf('xlsx')], 'xlsx allowed set === the #289 T1 assignment (the xlsx child only)').toEqual([XLSX_CHILD_RELATIVE]);
@@ -7480,6 +7496,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
         "import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';\nexport const d = getDocument;",
         [{ kind: 'PARSER-OUTSIDE-ALLOWED', name: 'pdfjs-dist', file: 'backend/ingest/src6-probe.ts' }],
       ],
+      ['busboy outside its upload handler is rejected', "import Busboy from 'busboy';\nexport const parser = Busboy;", [{ kind: 'PARSER-OUTSIDE-ALLOWED', name: 'busboy', file: 'backend/ingest/src6-probe.ts' }]],
       ['NEGATIVE: a classified NON-PARSER import in a new file is ALLOWED', "import Ajv2020 from 'ajv/dist/2020';\nexport const Ajv = Ajv2020;", []],
       ['NEGATIVE: a NON-PARSER subpath normalises to the classified name', "import { env } from '@huggingface/transformers/base.js';\nvoid env;", []],
       ['NEGATIVE: builtin and node:-prefixed loads add no package', "import fs from 'node:fs';\nimport { createRequire } from 'node:module';\nexport const r = createRequire(import.meta.url);\nexport const x = r('node:path');", []],
@@ -9006,10 +9023,11 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     // not exist — the AC3 defect C3/C1 must catch.
     const files = listTsFiles(MAIN_DIR);
     expect(files.length).toBeGreaterThan(40); // anti-vacuity, same tree as above
-    const sanctioned = [DOC_CHILD_RELATIVE, XLSX_CHILD_RELATIVE, PACK_CHILD_RELATIVE].sort();
+    // #412 streams pack archives without JSZip; the two document children retain it.
+    const sanctioned = [DOC_CHILD_RELATIVE, XLSX_CHILD_RELATIVE].sort();
     expect(
       filesLoading(loadSitesOf(files), JSZIP_SPECIFIER),
-      'only the doc child, the xlsx child and the pack child may load jszip (AST inventory; AC_CHANGED_BY_USER 2026-11-09)',
+      'only the doc and xlsx children may load jszip (#412 streaming pack extraction)',
     ).toEqual(sanctioned);
     expect(filesCallingParserEntry(files, 'loadAsync'), 'only the same sanctioned set may call loadAsync(').toEqual(
       sanctioned,
@@ -9109,6 +9127,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     // above (the earlier 7-name literal was the round-23-impl self-inconsistency).
     expect(FROZEN_RUNTIME_EXPORTS[PACK_RUNNER_RELATIVE]).toEqual([
       'DEFAULT_PACK_TIMEOUT_MS',
+      'extractPackZipFileOutOfProcess',
       'extractPackZipOutOfProcess',
       'extractPackZipWithOptions',
       'nodeForkPackWorker',
@@ -9415,7 +9434,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     const electronDisagreements = rows.filter((r) => !r.electronAgrees);
     expect(electronDisagreements, 'Electron-as-Node parity: every site resolves to the SAME file as vitest\'s Node (cross-runtime divergence is a finding)').toEqual([]);
     // The ONE expected identity difference, pinned rather than hidden: under
-    // ELECTRON_RUN_AS_NODE the four `import ... from 'electron'` sites
+    // ELECTRON_RUN_AS_NODE the five allowlisted `import ... from 'electron'` sites
     // resolve to the runtime's OWN built-in module ('electron:electron' —
     // the same module the packaged main receives), while plain Node resolves
     // the devDependency wrapper node_modules/electron/index.js (which the
@@ -9428,7 +9447,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     if (electronExe) {
       const builtinRows = rows.filter((r) => r.electron !== '' && r.electron.includes(':') && !/^[a-z]:/i.test(r.electron));
       expect(new Set(builtinRows.map((r) => r.specifier)), "only the 'electron' package resolves to a runtime built-in under Electron-as-Node").toEqual(new Set(['electron']));
-      expect(builtinRows.map((r) => r.file).sort(), "the four base 'electron' import sites (index.ts, logging.ts, protocol.ts, security/config.ts)").toEqual(['index.ts', 'logging.ts', 'protocol.ts', 'security/config.ts']);
+      expect(builtinRows.map((r) => r.file).sort(), "the exact 'electron' import sites, including the #412 artifact adapter").toEqual(['electron-artifact-transport.ts', 'index.ts', 'logging.ts', 'protocol.ts', 'security/config.ts']);
       expect(new Set(builtinRows.map((r) => r.electron)), "Electron-as-Node's answer for 'electron' is its built-in URL").toEqual(new Set(['electron:electron']));
       expect(rows.filter((r) => !builtinRows.includes(r)).every((r) => r.electron === r.node), 'every OTHER site: Electron-as-Node resolves the IDENTICAL file').toBe(true);
     }

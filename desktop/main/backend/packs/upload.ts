@@ -10,9 +10,9 @@ import { MAX_PACK_ARCHIVE_BYTES, MAX_PACK_MULTIPART_BYTES } from './pack-size-li
 export { MAX_PACK_ARCHIVE_BYTES, MAX_PACK_MULTIPART_BYTES } from './pack-size-limits.js';
 
 export class PackUploadError extends Error {
-  readonly status: 400 | 413;
+  readonly status: 400 | 413 | 422;
 
-  constructor(message: string, status: 400 | 413 = 400) {
+  constructor(message: string, status: 400 | 413 | 422 = 400) {
     super(message);
     this.name = 'PackUploadError';
     this.status = status;
@@ -83,7 +83,7 @@ export async function stagePackUpload(
       }
       const safeName = path.basename(info.filename.replaceAll('\\', '/'));
       if (!safeName.toLowerCase().endsWith('.zip')) {
-        fail(new PackUploadError('pack install accepts .zip archives only'));
+        fail(new PackUploadError('pack install accepts .zip archives only', 422));
         file.resume();
         return;
       }

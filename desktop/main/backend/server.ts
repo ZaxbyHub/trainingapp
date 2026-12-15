@@ -122,7 +122,7 @@ export interface BackendServerOptions {
   onSettingsSectionEntry?: (section: { patch: Record<string, unknown> }) => void;
 }
 
-// The 20 contract operations (contracts/api.openapi.yaml). Unknown paths get
+// The 21 contract operations (contracts/api.openapi.yaml). Unknown paths get
 // 404, known paths with a wrong method get 405 — the route TABLE is the
 // conformance surface. (/telemetry/memory arrives with B8, issue #66: it is
 // token-guarded like every route — it reveals process memory — and degrades
