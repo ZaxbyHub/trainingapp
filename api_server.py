@@ -1105,7 +1105,11 @@ async def ask_question(request: QuestionRequest, auth: dict = Security(require_a
     if not engine:
         raise HTTPException(status_code=503, detail="Engine not initialized")
 
-    pinned_evidence = _resolve_pinned_evidence(request)
+    pinned_evidence = (
+        await asyncio.to_thread(_resolve_pinned_evidence, request)
+        if request.pinned_slide is not None
+        else None
+    )
 
     if not engine.llm and hasattr(engine, "_ensure_llm"):
         # The engine defers LLM loading to first use; without this attempt the
@@ -1295,7 +1299,7 @@ async def list_documents(auth: dict = Security(require_auth())):
     if not engine:
         raise HTTPException(status_code=503, detail="Engine not initialized")
 
-    docs = engine.get_all_documents()
+    docs = await asyncio.to_thread(engine.get_all_documents)
     can_check_ownership = bool(
         pack_manager or getattr(engine, "_shared_pack_manager", None)
     )
@@ -1397,7 +1401,11 @@ if HAS_SSE:
         if not engine:
             raise HTTPException(status_code=503, detail="Engine not initialized")
 
-        pinned_evidence = _resolve_pinned_evidence(request)
+        pinned_evidence = (
+            await asyncio.to_thread(_resolve_pinned_evidence, request)
+            if request.pinned_slide is not None
+            else None
+        )
 
         if not engine.llm and hasattr(engine, "_ensure_llm"):
             # Same lazy-load attempt as /ask: without it the lazy init inside

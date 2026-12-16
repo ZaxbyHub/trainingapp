@@ -42,9 +42,10 @@ export function deleteDocument(store: StoreHandle, identifier: string): 'deleted
     const claims = db.prepare('SELECT claimant FROM doc_claims WHERE doc_id = ?').all(doc.id) as Array<{ claimant: string }>;
     if (claims.some((claim) => claim.claimant !== 'user') || (claims.length === 0 && doc.pack_id !== null)) { db.exec('COMMIT'); return 'conflict'; }
     const chunks = db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(doc.id) as Array<{ id: string }>;
+    // FTS5 does not index chunk_id. Scan the FTS table once per document.
+    db.prepare('DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)').run(doc.id);
     for (const chunk of chunks) {
       db.prepare('DELETE FROM links WHERE chunk_id = ?').run(chunk.id);
-      db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.id);
       db.prepare('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.id);
     }
     db.prepare('DELETE FROM doc_claims WHERE doc_id = ?').run(doc.id);

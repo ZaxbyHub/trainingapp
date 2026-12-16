@@ -1,0 +1,8 @@
+[
+  { "question": "Can I take a photograph of this slide?", "outOfScope": true },
+  { "question": "Can I\u0085take a photograph of this slide?", "outOfScope": false },
+  { "question": "Can I\u00a0take a photograph of this slide?", "outOfScope": true },
+  { "question": "\ufeffCan I take a photograph of this slide?", "outOfScope": true },
+  { "question": "Can I take notes\u0085?", "outOfScope": true },
+  { "question": "Can I take notes\ufeff?", "outOfScope": false }
+]

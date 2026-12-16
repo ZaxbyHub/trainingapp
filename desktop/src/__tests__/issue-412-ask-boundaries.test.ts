@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StubEngine } from '../../main/backend/engine.js';
 import { resolvePinnedSlide } from '../../main/backend/pinned-slide.js';
+import { classifyTopic } from '../../main/backend/safety-classifier.js';
 import { createBackendServer, listenOnRandomPort } from '../../main/backend/server.js';
 import { openStore } from '../../main/backend/store/sqlite-store.js';
 import { createLoopbackGuard } from '../../main/security/loopback-guard.js';
@@ -36,6 +37,14 @@ afterEach(async () => {
 });
 
 describe('desktop ask request boundaries', () => {
+  it('uses the shared classifier whitespace contract', () => {
+    const fixture = new URL('../../../contracts/tests/clinical-classifier-whitespace.json', import.meta.url);
+    const cases = JSON.parse(fs.readFileSync(fixture, 'utf8')) as Array<{ question: string; outOfScope: boolean }>;
+    for (const { question, outOfScope } of cases) {
+      expect(classifyTopic(question).outOfScope, JSON.stringify(question)).toBe(outOfScope);
+    }
+  });
+
   it('keeps a pinned slide out of the direct external query and never reads its store', async () => {
     const engine = Object.assign(new StubEngine(), {
       externalSnapshot: () => ({ 'external.enabled': true, 'external.grounded': false }),

@@ -20,6 +20,14 @@ SAFETY_REFUSAL_TEXT = (
     "and I will cite it."
 )
 
+_JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_WHITESPACE_PATTERN = (
+    r"[ \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+)
+
 
 @dataclass(frozen=True)
 class SafetyClassification:
@@ -37,12 +45,14 @@ class _Rule:
 
 
 def _compile_js_regex(source: str) -> Pattern[str]:
-    """Translate the ASCII word/digit semantics used by JavaScript regexes."""
+    """Translate the ASCII word/digit and whitespace semantics of JS regexes."""
     # Python's \b follows Unicode categories. Replace it with the equivalent
-    # boundary over JS's ASCII word-character set while leaving \s Unicode.
+    # boundary over JS's ASCII word-character set. Python's \s also matches
+    # U+0085 and U+001C-U+001F, which JavaScript regex whitespace excludes.
     js_boundary = r"(?:(?<=[A-Za-z0-9_])(?=[^A-Za-z0-9_]|$)|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))"
     source = source.replace(r"\b", js_boundary)
     source = source.replace(r"\d", "[0-9]")
+    source = source.replace(r"\s", _JS_WHITESPACE_PATTERN)
     return re.compile(source, re.IGNORECASE)
 
 
@@ -161,8 +171,8 @@ _CONTINUATION_PRONOUNS = _compile_js_regex(
 
 
 def _is_safe_continuation(after: str) -> bool:
-    trimmed = after.strip()
-    if not re.fullmatch(r"[A-Za-z\s]*[.?!]?", trimmed):
+    trimmed = after.strip(_JS_WHITESPACE)
+    if not re.fullmatch(rf"(?:[A-Za-z]|{_JS_WHITESPACE_PATTERN})*[.?!]?", trimmed):
         return False
     if _CONTINUATION_COORDINATORS.search(after):
         return False
@@ -170,7 +180,8 @@ def _is_safe_continuation(after: str) -> bool:
         return False
     if _compile_js_regex(r"\btake\b").search(after):
         return False
-    words = trimmed.removesuffix(".").removesuffix("?").removesuffix("!").lower().split()
+    bare = trimmed.removesuffix(".").removesuffix("?").removesuffix("!").lower()
+    words = [word for word in re.split(rf"{_JS_WHITESPACE_PATTERN}+", bare) if word]
     index = 0
     while index < len(words):
         word = words[index]
@@ -230,9 +241,10 @@ def _rule_fires(rule: _Rule, text: str) -> bool:
 
 def classify_topic(question: object) -> SafetyClassification:
     """Classify a whole question; empty and non-string values stay in scope."""
-    if not isinstance(question, str) or not question.strip():
+    if not isinstance(question, str) or not question.strip(_JS_WHITESPACE):
         return SafetyClassification(False, None, ())
-    matched = tuple(rule.rule_id for rule in _SAFETY_RULES if _rule_fires(rule, question.strip()))
+    text = question.strip(_JS_WHITESPACE)
+    matched = tuple(rule.rule_id for rule in _SAFETY_RULES if _rule_fires(rule, text))
     if matched:
         return SafetyClassification(True, "clinical", matched)
     return SafetyClassification(False, None, ())

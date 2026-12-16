@@ -611,6 +611,7 @@ class VectorStore:
                     return
 
                 try:
+                    replacement = BM25Index()
                     all_data = self.collection.get(include=["documents", "metadatas"])
                     docs = all_data.get("documents") or []
                     metas = all_data.get("metadatas") or []
@@ -645,15 +646,26 @@ class VectorStore:
                             )
                             all_chunks.append(chunk)
                         if all_chunks:
-                            self.bm25_index = BM25Index()
-                            self.bm25_index.build_index(all_chunks)
+                            replacement.build_index(all_chunks)
                             logger.info(
                                 "[OK] BM25 index rebuilt on first search: %d chunks",
                                 len(all_chunks),
                             )
                 except Exception as e:
                     logger.warning("BM25 index rebuild failed on first search: %s", e)
+                    # build_index may have partially mutated its target before
+                    # raising; leave a known-empty index for vector-only
+                    # fallback rather than exposing stale keyword results.
+                    try:
+                        replacement = BM25Index()
+                    except Exception as reset_error:
+                        replacement = None
+                        logger.warning(
+                            "Could not reset BM25 index after rebuild failure: %s",
+                            reset_error,
+                        )
 
+                self.bm25_index = replacement
                 # Always reset flag, even on failure - don't keep retrying
                 self._bm25_needs_rebuild = False
 
@@ -705,6 +717,41 @@ class VectorStore:
                         os.unlink(temporary_path)
                     except OSError:
                         logger.warning("Could not remove temporary metadata file")
+
+    @staticmethod
+    def _ingest_doc_key(metadata: Dict[str, Any]) -> Optional[str]:
+        """Return the same stable key used by document metadata entries."""
+        key = metadata.get("doc_id") or metadata.get("source")
+        return key if isinstance(key, str) else None
+
+    def _block_pending_user_deletes_for_ingest_locked(
+        self, doc_keys: Set[str]
+    ) -> Set[str]:
+        """Retry pending exact user deletions and block those identities.
+
+        Callers hold ``_chroma_lock`` followed by ``self._lock``. PackManager
+        callers already hold the registry lock outside both store locks.
+        """
+        pending_deletes = self.metadata.get("pending_user_deletes", {})
+        if not isinstance(pending_deletes, dict):
+            return set()
+
+        blocked = {key for key in doc_keys if key in pending_deletes}
+        for key in blocked:
+            marker = pending_deletes.get(key)
+            if (
+                isinstance(marker, dict)
+                and marker.get("key") == key
+                and isinstance(marker.get("doc_id"), str)
+                and marker["doc_id"]
+            ):
+                # The current ingest remains blocked even if this retry
+                # completes and clears the marker. A later operation can
+                # explicitly re-add the document after the delete is settled.
+                self._resume_pending_user_delete_locked(
+                    key, marker["doc_id"], marker
+                )
+        return blocked
 
     def add_chunks(
         self,
@@ -779,6 +826,49 @@ class VectorStore:
         with _chroma_lock:
             # All ChromaDB and BM25 operations inside _chroma_lock
             with self._lock:
+                doc_keys = {
+                    key
+                    for key in (
+                        getattr(chunk, "doc_id", None) or chunk.source
+                        for chunk in chunks
+                    )
+                    if isinstance(key, str)
+                }
+                blocked_doc_keys = (
+                    self._block_pending_user_deletes_for_ingest_locked(doc_keys)
+                )
+                blocked_pack_keys = set()
+                for chunk in chunks:
+                    meta_key = getattr(chunk, "doc_id", None) or chunk.source
+                    if (
+                        isinstance(meta_key, str)
+                        and meta_key in blocked_doc_keys
+                        and any(
+                            getattr(chunk, field, None)
+                            for field in (
+                                "pack_id",
+                                "pack_version",
+                                "pack_published_at",
+                            )
+                        )
+                    ):
+                        blocked_pack_keys.add(meta_key)
+                if blocked_pack_keys:
+                    raise ValueError(
+                        "Cannot ingest pack chunks while an exact user deletion "
+                        f"is pending: {sorted(blocked_pack_keys)}"
+                    )
+                if chunks and all(
+                    isinstance(meta_key, str) and meta_key in blocked_doc_keys
+                    for meta_key in (
+                        getattr(chunk, "doc_id", None) or chunk.source
+                        for chunk in chunks
+                    )
+                ):
+                    raise ValueError(
+                        "Cannot ingest a document while its exact user deletion "
+                        "is pending"
+                    )
                 for batch_idx, (texts, ids, metadatas) in enumerate(batch_data):
                     batch_embeddings = all_embeddings[
                         embedding_idx : embedding_idx + len(texts)
@@ -799,7 +889,11 @@ class VectorStore:
                         )
 
                     new_indices = [
-                        j for j, id_ in enumerate(ids) if id_ not in existing_ids
+                        j
+                        for j, id_ in enumerate(ids)
+                        if id_ not in existing_ids
+                        and self._ingest_doc_key(metadatas[j])
+                        not in blocked_doc_keys
                     ]
 
                     if new_indices:
@@ -834,6 +928,8 @@ class VectorStore:
                 # Update metadata with doc_id-aware entries
                 for chunk in chunks:
                     meta_key = getattr(chunk, "doc_id", None) or chunk.source
+                    if isinstance(meta_key, str) and meta_key in blocked_doc_keys:
+                        continue
                     if meta_key not in self.metadata["documents"]:
                         self.metadata["documents"][meta_key] = {
                             "doc_id": getattr(chunk, "doc_id", None) or chunk.source,
@@ -925,6 +1021,53 @@ class VectorStore:
 
         # ChromaDB operations inside _chroma_lock
         with _chroma_lock:
+            # Pending user deletes are durable across failed delete attempts.
+            # Resolve them under the same Chroma -> instance lock order as the
+            # delete path, then keep the exact document out of this write.
+            with self._lock:
+                doc_keys = set()
+                for meta in metadatas:
+                    key = self._ingest_doc_key(meta)
+                    if key is not None:
+                        doc_keys.add(key)
+                blocked_doc_keys = (
+                    self._block_pending_user_deletes_for_ingest_locked(doc_keys)
+                )
+                blocked_pack_keys = set()
+                for meta in metadatas:
+                    key = self._ingest_doc_key(meta)
+                    if (
+                        key is not None
+                        and key in blocked_doc_keys
+                        and (
+                            meta.get("pack_id")
+                            or meta.get("pack_version")
+                            or meta.get("pack_published_at")
+                        )
+                    ):
+                        blocked_pack_keys.add(key)
+                if blocked_pack_keys:
+                    raise ValueError(
+                        "Cannot ingest pack chunks while an exact user deletion "
+                        f"is pending: {sorted(blocked_pack_keys)}"
+                    )
+
+                allowed_indices = []
+                for index, meta in enumerate(metadatas):
+                    meta_key = self._ingest_doc_key(meta)
+                    if meta_key is None or meta_key not in blocked_doc_keys:
+                        allowed_indices.append(index)
+                ids = [ids[index] for index in allowed_indices]
+                documents = [documents[index] for index in allowed_indices]
+                embeddings = [embeddings[index] for index in allowed_indices]
+                metadatas = [metadatas[index] for index in allowed_indices]
+            if blocked_doc_keys and not ids:
+                raise ValueError(
+                    "Cannot ingest a document while its exact user deletion is pending"
+                )
+            if not ids:
+                return
+
             # Batch existence check BEFORE any writes
             all_existing_ids = set()
             try:
@@ -1538,15 +1681,26 @@ class VectorStore:
         query_embedding = self.embedder.encode_single(query)
 
         if hybrid_search:
-            self._rebuild_bm25_if_needed()
-            if self.bm25_index is None:
+            # Legacy pack deletes mutate the corpus under the Chroma lock.
+            with _chroma_lock:
+                self._rebuild_bm25_if_needed()
+                bm25_index = self.bm25_index
+                bm25_hits = (
+                    [
+                        (index, score, bm25_index.chunks[index])
+                        for index, score in bm25_index.search(query, top_k=n_results * 2)
+                        if 0 <= index < len(bm25_index.chunks)
+                    ]
+                    if bm25_index is not None
+                    else None
+                )
+            if bm25_hits is None:
                 # BM25 rebuild failed or not available — fall back to vector-only
                 hybrid_search = False
             else:
                 vector_results = self.search(
                     query, n_results=n_results * 2, query_embedding=query_embedding
                 )
-                bm25_results = self.bm25_index.search(query, top_k=n_results * 2)
 
                 # --- Namespace-safe RRF ---
                 OFFSET = (
@@ -1557,8 +1711,9 @@ class VectorStore:
                     (i, score) for i, (_, _, score) in enumerate(vector_results)
                 ]
                 bm25_ranked = [
-                    (corpus_idx + OFFSET, score) for corpus_idx, score in bm25_results
+                    (index + OFFSET, score) for index, score, _ in bm25_hits
                 ]
+                bm25_chunks = {index: chunk for index, _, chunk in bm25_hits}
 
                 fused = rrf_fuse([vector_ranked, bm25_ranked])
 
@@ -1631,10 +1786,9 @@ class VectorStore:
 
                 for fused_id, fused_score in fused:
                     if fused_id >= OFFSET:
-                        # BM25 result — resolve against bm25_index.chunks
-                        corpus_idx = fused_id - OFFSET
-                        if corpus_idx < len(self.bm25_index.chunks):
-                            chunk = self.bm25_index.chunks[corpus_idx]
+                        # Resolve the hit captured with its score under the store lock.
+                        chunk = bm25_chunks.get(fused_id - OFFSET)
+                        if chunk is not None:
                             _resolve(
                                 getattr(chunk, "chunk_id", None),
                                 fused_score,

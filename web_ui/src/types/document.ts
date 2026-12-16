@@ -11,6 +11,12 @@ export interface DocumentEntry {
   serverDocId?: string;
   /** False when a knowledge pack owns this row. Undefined preserves old-server behavior. */
   canDelete?: boolean;
+  /** True only for entries returned by the desktop document listing. */
+  serverListed?: boolean;
+  /** True while this renderer's upload has not matched one server-listed row. */
+  pendingUpload?: boolean;
+  /** Native file path used to match a completed upload to its server listing. */
+  uploadSourcePath?: string;
   fileName: string;
   fileSize: number;
   fileType: string;

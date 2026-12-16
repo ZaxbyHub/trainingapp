@@ -230,6 +230,126 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     expect(mockStore.saveDocuments).not.toHaveBeenCalled();
   });
 
+  it('PR 456: requires an authoritative exact identity before deleting an uploaded row', async () => {
+    let finishListing!: (listing: { documents: Array<{ id: string; chunk_count: number }>; total: number }) => void;
+    const uploadedListing = new Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }>(
+      (resolve) => { finishListing = resolve; }
+    );
+    const listDocuments = vi.fn()
+      .mockResolvedValueOnce({ documents: [], total: 0 })
+      .mockImplementationOnce(() => uploadedListing)
+      .mockResolvedValueOnce({ documents: [], total: 0 });
+    const uploadFile = vi.fn(async () => ({ success: true, documents: 1, chunks_added: 4 }));
+    const deleteDocument = vi.fn(async () => ({ status: 'deleted' }));
+    renderWithSession(makeSession({ listDocuments, uploadFile, deleteDocument }));
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    const sourcePath = 'C:/docs/notes.txt';
+    Object.defineProperty(file, 'path', { value: sourcePath });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByText('notes.txt')).toBeTruthy());
+    expect(screen.queryByLabelText('Delete notes.txt')).toBeNull();
+    expect(deleteDocument).not.toHaveBeenCalled();
+
+    // Older desktop listings may omit doc_id. Their exact listed source path
+    // remains a safe delete target once the optimistic row is reconciled.
+    finishListing({ documents: [{ id: sourcePath, chunk_count: 4 }], total: 1 });
+    await waitFor(() => expect(screen.getByLabelText('Delete notes.txt')).toBeTruthy());
+    fireEvent.click(screen.getByLabelText('Delete notes.txt'));
+    fireEvent.click(screen.getByLabelText('Confirm delete notes.txt'));
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith(sourcePath));
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(3));
+
+    cleanup();
+    const ambiguousListing = vi.fn(async () => ({
+      documents: [
+        { id: 'C:/docs/duplicate.txt', chunk_count: 1, can_delete: true },
+        { id: 'C:/docs/./duplicate.txt', chunk_count: 2, can_delete: true },
+      ],
+      total: 2,
+    }));
+    renderWithSession(makeSession({ listDocuments: ambiguousListing }));
+    await waitFor(() => expect(screen.getByText('duplicate.txt')).toBeTruthy());
+    expect(screen.queryByLabelText('Delete duplicate.txt')).toBeNull();
+  });
+
+  it('PR 456: preserves concurrent optimistic uploads after a confirmed delete', async () => {
+    let serverRows = [
+      { id: 'C:/docs/target.pdf', doc_id: 'target-id', can_delete: true, chunk_count: 1 },
+    ];
+    const listDocuments = vi.fn(async () => ({ documents: serverRows, total: serverRows.length }));
+    let finishUpload!: (result: {
+      total_files: number;
+      successful: number;
+      failed: number;
+      results: Array<{ filename: string; success: boolean; chunks_added: number }>;
+    }) => void;
+    const uploadBatch = vi.fn(() => new Promise<{
+      total_files: number;
+      successful: number;
+      failed: number;
+      results: Array<{ filename: string; success: boolean; chunks_added: number }>;
+    }>((resolve) => { finishUpload = resolve; }));
+    const deleteDocument = vi.fn(async (id: string) => {
+      serverRows = serverRows.filter((row) => row.doc_id !== id);
+      return { status: 'deleted' };
+    });
+    renderWithSession(makeSession({ listDocuments, uploadBatch, deleteDocument }));
+    await waitFor(() => expect(screen.getByText('target.pdf')).toBeTruthy());
+
+    const input = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]');
+      expect(el).toBeTruthy();
+      return el as HTMLInputElement;
+    });
+    const first = new File(['one'], 'one.txt', { type: 'text/plain' });
+    const second = new File(['two'], 'two.txt', { type: 'text/plain' });
+    Object.defineProperty(first, 'path', { value: 'C:/docs/one.txt' });
+    Object.defineProperty(second, 'path', { value: 'C:/docs/two.txt' });
+    fireEvent.change(input, { target: { files: [first, second] } });
+
+    await waitFor(() => expect(uploadBatch).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText('one.txt')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('two.txt')).toBeTruthy());
+
+    fireEvent.click(screen.getByLabelText('Delete target.pdf'));
+    fireEvent.click(screen.getByLabelText('Confirm delete target.pdf'));
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('target-id'));
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('target.pdf')).toBeNull());
+    expect(screen.getByText('one.txt')).toBeTruthy();
+    expect(screen.getByText('two.txt')).toBeTruthy();
+
+    // The first row has only a same-name listing from another directory. Keep
+    // it pending and non-deletable; reconcile the exact second path normally.
+    serverRows = [
+      { id: 'C:/archive/one.txt', doc_id: 'other-one', can_delete: true, chunk_count: 1 },
+      { id: 'C:/docs/two.txt', doc_id: 'server-two', can_delete: true, chunk_count: 1 },
+    ];
+    finishUpload({
+      total_files: 2,
+      successful: 2,
+      failed: 0,
+      results: [
+        { filename: 'one.txt', success: true, chunks_added: 1 },
+        { filename: 'two.txt', success: true, chunks_added: 1 },
+      ],
+    });
+
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.getAllByText('one.txt')).toHaveLength(2));
+    expect(screen.getAllByLabelText('Delete one.txt')).toHaveLength(1);
+    await waitFor(() => expect(screen.getByLabelText('Delete two.txt')).toBeTruthy());
+    expect(deleteDocument).toHaveBeenCalledTimes(1);
+  });
+
   it('offers a confirmed single-file failure for selected batch retry', async () => {
     const listDocuments = vi.fn(async () => ({ documents: [], total: 0 }));
     const uploadFile = vi.fn(async () => ({
@@ -631,6 +751,7 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     listAfterClear.reject(new Error('listing unavailable'));
 
     await screen.findByText(/Documents were cleared, but the desktop library could not refresh: listing unavailable/i);
+    expect(listDocuments).toHaveBeenCalledTimes(2);
     expect(screen.queryAllByText(/Upload outcome unknown/i)).toHaveLength(0);
     expect(screen.queryByText('one.txt')).toBeNull();
     expect(screen.queryByText('two.txt')).toBeNull();

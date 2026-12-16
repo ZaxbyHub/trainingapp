@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -13,10 +15,73 @@ from pack_manager import _registry_lock
 
 _SLIDE_DOC = re.compile(r"(?:^|/)slide-[0-9]+-([A-Za-z0-9_.:-]+)\.json$")
 _MAX_PACK_INDEX_BYTES = 512 * 1024 * 1024
+_MAX_PACK_MANIFEST_BYTES = 1024 * 1024
 
 
 class PinnedSlideUnavailable(Exception):
     """The requested pin could not be proven against active pack evidence."""
+
+
+def _copy_with_pack_claim(
+    chunk: DocumentChunk, row: Dict[str, Any], source: str
+) -> DocumentChunk:
+    attributed = replace(
+        chunk,
+        source=source,
+        pack_id=row.get("pack_id"),
+        pack_version=row.get("version"),
+        pack_published_at=row.get("published_at"),
+    )
+    # Some store adapters attach the stable chunk id as a runtime attribute.
+    chunk_id = getattr(chunk, "chunk_id", None)
+    if chunk_id is not None:
+        attributed.chunk_id = chunk_id
+    return attributed
+
+
+def _declared_link_index_path(row: Dict[str, Any]) -> Optional[Path]:
+    """Resolve a declared link index, or return None for legacy/no-index packs."""
+    install_path = row.get("install_path")
+    if not isinstance(install_path, str) or not install_path:
+        raise PinnedSlideUnavailable("active document pack manifest is unavailable")
+    root = Path(install_path)
+    manifest_path = root / "pack.json"
+    try:
+        if (
+            manifest_path.is_symlink()
+            or not manifest_path.is_file()
+        ):
+            raise PinnedSlideUnavailable("active document pack manifest is unavailable")
+        with manifest_path.open("rb") as stream:
+            raw_manifest = stream.read(_MAX_PACK_MANIFEST_BYTES + 1)
+        if len(raw_manifest) > _MAX_PACK_MANIFEST_BYTES:
+            raise PinnedSlideUnavailable("active document pack manifest is unavailable")
+        manifest = json.loads(raw_manifest)
+    except (OSError, UnicodeError, ValueError) as error:
+        raise PinnedSlideUnavailable("active document pack manifest is unavailable") from error
+    if not isinstance(manifest, dict):
+        raise PinnedSlideUnavailable("active document pack manifest is unavailable")
+    if "index" not in manifest:
+        return None
+    index = manifest["index"]
+    if not isinstance(index, dict) or not isinstance(index.get("path"), str):
+        raise PinnedSlideUnavailable("active document link metadata is unavailable")
+    from pack_extract import PackExtractError, safe_entry_name
+
+    try:
+        relative_path = safe_entry_name(index["path"])
+        resolved_root = root.resolve()
+        index_path = root.joinpath(*relative_path.split("/"))
+        resolved_index_path = index_path.resolve()
+        resolved_index_path.relative_to(resolved_root)
+        current_path = root
+        for part in relative_path.split("/"):
+            current_path = current_path / part
+            if current_path.is_symlink():
+                raise PinnedSlideUnavailable("active document link metadata is unavailable")
+    except (PackExtractError, OSError, ValueError) as error:
+        raise PinnedSlideUnavailable("active document link metadata is unavailable") from error
+    return index_path
 
 
 def resolve_pinned_slide(
@@ -58,12 +123,15 @@ def _resolve_pinned_slide_locked(
     if not isinstance(slide_doc_id, str) or not slide_doc_id:
         raise PinnedSlideUnavailable("slide document identity is unavailable")
     slide_chunks = pack_manager.store.get_chunks_by_doc_id(slide_doc_id)
+    # The active registry row proves this content-hash document is claimed by
+    # the selected pack. The store's chunk metadata can name a different
+    # claimant because the last installed shared copy wrote those fields.
     slide_chunks = [
-        chunk
+        _copy_with_pack_claim(
+            chunk, slide_row, f"{slide_row['pack_id']}/{slide_path}"
+        )
         for chunk in slide_chunks
-        if chunk.pack_id == slide_row.get("pack_id")
-        and chunk.pack_version == slide_row.get("version")
-        and chunk.source == f"{slide_row['pack_id']}/{slide_path}"
+        if getattr(chunk, "doc_id", None) == slide_doc_id
     ][:2]
     if not slide_chunks:
         raise PinnedSlideUnavailable("active slide chunks are unavailable")
@@ -84,12 +152,15 @@ def _resolve_pinned_slide_locked(
 
     link_rows: List[Tuple[float, int, str, Dict[str, Any]]] = []
     for row in active_doc_rows:
-        index_path = Path(row.get("install_path", "")) / "index.sqlite"
-        if (
-            not index_path.is_file()
-            or index_path.is_symlink()
-            or index_path.stat().st_size > _MAX_PACK_INDEX_BYTES
-        ):
+        declared_index_path = _declared_link_index_path(row)
+        index_path = declared_index_path or Path(row["install_path"]) / "index.sqlite"
+        if index_path.is_symlink():
+            raise PinnedSlideUnavailable("active document link metadata is unavailable")
+        if not index_path.exists():
+            if declared_index_path is not None:
+                raise PinnedSlideUnavailable("active document link metadata is unavailable")
+            continue
+        if not index_path.is_file() or index_path.stat().st_size > _MAX_PACK_INDEX_BYTES:
             raise PinnedSlideUnavailable("active document link metadata is unavailable")
         uri = index_path.resolve().as_uri() + "?mode=ro"
         try:
@@ -144,10 +215,9 @@ def _resolve_pinned_slide_locked(
         if (
             chunk is None
             or doc_path is None
-            or chunk.pack_id != row.get("pack_id")
-            or chunk.pack_version != row.get("version")
-            or chunk.source != f"{row['pack_id']}/{doc_path}"
         ):
             raise PinnedSlideUnavailable("linked SOP chunks are unavailable")
-        linked_chunks.append(chunk)
+        linked_chunks.append(
+            _copy_with_pack_claim(chunk, row, f"{row['pack_id']}/{doc_path}")
+        )
     return slide_chunks + linked_chunks
