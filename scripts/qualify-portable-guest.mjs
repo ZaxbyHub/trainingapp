@@ -796,8 +796,8 @@ async function runGuest() {
   // FBR2-1: shutdown uncertainty makes a successful receipt IMPOSSIBLE —
   // it must not merely coexist with a passing step (the validator's
   // step-required check accepts any matching passing step). This gate runs
-  // BEFORE the first validate/write (the cleanup-verified gate below the
-  // write is a separate, pre-existing safeguard).
+  // BEFORE the first validate/write (the separate cleanup-verified gate
+  // above the write is a pre-existing safeguard).
   if (shutdownUncertain.length) {
     fail(`qualification shutdown could not be verified; no receipt published (${shutdownUncertain.slice(0, 6).join('; ')})`);
   }
