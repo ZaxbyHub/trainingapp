@@ -283,6 +283,24 @@ export class ApiClient {
     return response.json();
   }
 
+  /** Delete one document by its stable store id (or an older server's exact path id). */
+  async deleteDocument(id: string): Promise<DeleteDocumentsResponse> {
+    if (!isOnline()) {
+      throw new ApiError(0, 'Network unavailable. Please check your connection.');
+    }
+
+    const response = await fetch(`${this.baseUrl}/documents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.requestHeaders(),
+    });
+
+    if (!response.ok) {
+      throw new ApiError(response.status, await parseErrorResponse(response));
+    }
+
+    return response.json();
+  }
+
   /**
    * C7 (issue #74): list installed knowledge pack versions.
    * @returns Promise resolving to every installed (pack, version) row

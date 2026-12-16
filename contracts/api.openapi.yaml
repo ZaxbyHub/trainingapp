@@ -110,6 +110,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/QuestionResponse"
+        "409":
+          description: The requested training slide is unavailable or ambiguous
         "422":
           description: Request validation failed
         "500":
@@ -154,6 +156,8 @@ paths:
             text/event-stream:
               schema:
                 $ref: "#/components/schemas/StreamEvent"
+        "409":
+          description: The requested training slide is unavailable or ambiguous
         "422":
           description: Request validation failed
         "503":
@@ -277,6 +281,40 @@ paths:
           description: Clear error
         "503":
           description: Engine not initialized
+  /documents/{doc_id}:
+    delete:
+      tags: [documents]
+      summary: Delete one user-owned document
+      operationId: deleteDocument
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          description: Stable document identifier or a unique exact source path.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
+      responses:
+        "200":
+          description: Document and its search rows deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [deleted]
+        "422":
+          description: Malformed identifier
+        "404":
+          description: Document not found
+        "409":
+          description: Document is protected by pack ownership or the identifier is ambiguous
+        "503":
+          description: Document store unavailable
   /search:
     post:
       tags: [search]
@@ -526,7 +564,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: ".zip knowledge pack archive, max 50MB"
+                  description: ".zip knowledge pack archive, max 512 MiB"
       responses:
         "200":
           description: Installation outcome
@@ -537,9 +575,11 @@ paths:
         "400":
           description: Missing/invalid file part or not a zip archive
         "409":
-          description: Pack manager refused the install (downgrade, already active, invalid pack)
+          description: >-
+            Pack manager refused the install (downgrade, already active, invalid pack), or another
+            pack upload/install is in progress. Retry after the active operation completes.
         "413":
-          description: File exceeds the 50MB limit
+          description: Pack archive exceeds the 512 MiB limit
         "503":
           description: Pack management is not wired on this host
 
@@ -780,6 +820,34 @@ components:
           items:
             $ref: "#/components/schemas/HistoryTurn"
           description: Prior conversation turns for contextualized retrieval
+        pinned_slide:
+          $ref: "#/components/schemas/PinnedSlideRequest"
+    PinnedSlideRequest:
+      type: object
+      description: Identity of a slide in a currently active training pack.
+      required: [slide_id]
+      additionalProperties: false
+      properties:
+        slide_id:
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+          maxLength: 128
+        pack_id:
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+          maxLength: 128
+    SafetyRefusal:
+      type: object
+      description: Clinical-safety refusal metadata.
+      required: [category, matchedRules]
+      properties:
+        category:
+          type: string
+          enum: [clinical]
+        matchedRules:
+          type: array
+          items:
+            type: string
     QuestionResponse:
       type: object
       required: [question, answer, sources, context_length, inference_time, grounding]
@@ -797,6 +865,8 @@ components:
         inference_time:
           type: number
           format: float
+        safety:
+          $ref: "#/components/schemas/SafetyRefusal"
         citations:
           type: array
           description: Pack-attributed per-chunk citations (C4, issue #71) - one entry per retrieved chunk feeding the answer, in ranking order; pack fields are null for unpackaged documents; additive since v2.2, consumers may ignore it.
@@ -844,7 +914,12 @@ components:
           description: Same display value as the entries of QuestionResponse.sources
         page:
           type: integer
+          minimum: 1
           nullable: true
+        excerpt:
+          type: string
+          maxLength: 600
+          description: A bounded verbatim prefix of the cited chunk.
         pack_id:
           type: string
           nullable: true
@@ -986,6 +1061,8 @@ components:
               type: integer
             inference_time:
               type: number
+            safety:
+              $ref: "#/components/schemas/SafetyRefusal"
             learn:
               type: array
               description: Learn-panel results (D6, issue #82), same shape as QuestionResponse.learn - direct hits unioned with linked slides, ranked, deduped by slide, capped at MAX_LEARN_RESULTS = 5.
@@ -1097,6 +1174,12 @@ components:
         id:
           type: string
           description: Document source path
+        doc_id:
+          type: string
+          description: Stable document identifier for single-document deletion.
+        can_delete:
+          type: boolean
+          description: Whether deletion is eligible without removing pack-owned content.
         chunk_count:
           type: integer
     SearchRequest:

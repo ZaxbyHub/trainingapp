@@ -240,6 +240,7 @@ export interface CancellationFlag {
 export interface EngineQueryOptions {
   nResults?: number;
   history?: unknown[];
+  pinnedSlide?: PinnedSlideEvidence;
   streamCallback?: (token: string) => void;
   cancellationEvent?: CancellationFlag;
   /**
@@ -267,19 +268,27 @@ export interface CitedChunk {
   score: number;
   /** C4 (issue #71): pack attribution of the precedence-winning claim; absent/null for unpackaged chunks. */
   source?: string;
+  pageNumber?: number;
+  excerpt?: string;
   packId?: string | null;
   packVersion?: string | null;
   packPublishedAt?: string | null;
 }
 
+export interface PinnedSlideEvidence {
+  slideId: string;
+  packId: string;
+  chunks: Array<CitedChunk & { text: string; source: string }>;
+}
+
 /**
  * C4 (issue #71): one /ask citation as serialized on the wire (mirror of the
- * OpenAPI Citation schema; `page` is always null on this backend, which has
- * no page column).
+ * OpenAPI Citation schema). Older and non-paginated documents have no page.
  */
 export interface Citation {
   source: string;
   page: number | null;
+  excerpt?: string;
   pack_id: string | null;
   pack_version: string | null;
   pack_published_at: string | null;
@@ -324,6 +333,7 @@ export interface InstallPackResponse {
 export interface PackSurface {
   list(): Promise<PackInfo[]>;
   installZip(zip: Uint8Array, filename: string): Promise<InstallPackResponse>;
+  installZipFile?(archivePath: string, filename: string): Promise<InstallPackResponse>;
   rollback(packId: string, toVersion: string): Promise<void>;
   remove(packId: string, version?: string): Promise<number>;
 }

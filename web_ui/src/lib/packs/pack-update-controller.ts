@@ -49,6 +49,21 @@ export interface UpdatesBridge {
   applyPackUpdate(packId: string): Promise<UpdateActionResult>;
   onUpdateAvailable(callback: (status: UpdateStatus) => void): () => void;
   openUpdateExternal?(url: string): Promise<{ ok: boolean; detail?: string }>;
+  /** #412 Electron-only local/HTTPS signed feed selection. */
+  setUpdateFeed?(url: string | null): Promise<{
+    ok: boolean;
+    source?: 'default' | 'https';
+    filename?: string;
+    cancelled?: true;
+    detail?: string;
+  }>;
+  pickUpdateFeed?(): Promise<{
+    ok: boolean;
+    source?: 'local';
+    filename?: 'pack-feed.json';
+    cancelled?: true;
+    detail?: string;
+  }>;
 }
 
 /**

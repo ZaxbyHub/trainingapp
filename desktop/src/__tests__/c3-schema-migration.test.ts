@@ -115,7 +115,7 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
   itReal('openStore migrates a v2 store through v5: shape, mapping, and data preserved', async () => {
     const { openStore } = await import('../../main/backend/store/sqlite-store.js');
     const { CURRENT_SCHEMA_VERSION } = await import('../../main/backend/store/migrate.js');
-    expect(CURRENT_SCHEMA_VERSION).toBe(5);
+    expect(CURRENT_SCHEMA_VERSION).toBe(6);
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-migrate-'));
     tempDirs.push(dir);
@@ -128,10 +128,10 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }).value,
-      ).toBe('5');
+      ).toBe('6');
 
       // packs: v3 shape — PK (id, version) + active/install_path.
       const packCols = (
@@ -233,7 +233,7 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
     try {
       const db = store.db as unknown as SqlDb;
       // Ladder ran through v5; identity tables are byte-identical.
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       const chunkRows = db.prepare('SELECT id, text, content_hash FROM chunks ORDER BY rowid').all() as Array<{
         id: string;
         text: string;
@@ -346,6 +346,7 @@ async function seedV3Store(
     }
     db.exec('DROP TABLE doc_claims');
     db.prepare("DELETE FROM meta WHERE key = 'doc_claims_reconciled'").run();
+    db.exec('ALTER TABLE chunks DROP COLUMN page_number');
     db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run();
   } finally {
     store.close();
@@ -401,7 +402,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('done');
@@ -483,7 +484,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('pending');
@@ -561,6 +562,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
       const insertClaim = db.prepare('INSERT OR IGNORE INTO doc_claims (doc_id, claimant) VALUES (?, ?)');
       insertClaim.run('doc-1', 'pack:pack-a');
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('doc_claims_reconciled', 'pending')").run();
+      db.exec('ALTER TABLE chunks DROP COLUMN page_number');
       db.prepare("UPDATE meta SET value = '4' WHERE key = 'schema_version'").run();
       if (withManifest) writeRetainedManifest(packDir, 'pack-a', [createHash('sha256').update('v4-pending doc bytes').digest('hex')]);
     } finally {
@@ -582,7 +584,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('done');
@@ -607,7 +609,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(5);
+      expect(store.schemaVersion).toBe(6);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('pending');

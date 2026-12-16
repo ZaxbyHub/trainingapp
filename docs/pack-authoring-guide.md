@@ -150,8 +150,27 @@ Required top-level fields: `id`, `name`, `version`, `published_at`,
 | `embedding` | `{model_id, dims, normalize}` — all required. Packtool's pin is `bge-small-en-v1.5` (384 dims, L2-normalized; `packtool/build/pack-json.ts` / ADR-0006). |
 | `chunking` | `{strategy, size, overlap}` — enum `fixed-words`, `fixed-tokens`, `page-aware`, `slide-aware`. |
 | `docs[]` | `{path, sha256, title, mime}` (+optional per-doc `published_at`). `path` is pack-relative, forward-slash separated, no `..` segments; `sha256` is the hex digest of the raw doc bytes BEFORE chunking. |
-| `index` | `{path, schema_version, sqlite_vec_version}` when a prebuilt index ships. `schema_version` must match `STORE_SCHEMA_VERSION` in `packtool/build/pack-json.ts` (currently `3` — the pack ARTIFACT index version; the desktop store's seeded `schema_version` in `contracts/store.schema.sql` is independent and currently `5`); `sqlite_vec_version` must equal the pin `0.1.9` (ADR-0005). |
+| `index` | `{path, schema_version, sqlite_vec_version}` when a prebuilt index ships. `schema_version` must match `STORE_SCHEMA_VERSION` in `packtool/build/pack-json.ts` (currently `3` — the pack ARTIFACT index version; the desktop store's seeded `schema_version` in `contracts/store.schema.sql` is independent and currently `6`); `sqlite_vec_version` must equal the pin `0.1.9` (ADR-0005). |
 | `signature` | `{algorithm, value, key_id}` detached signature block. |
+
+The Python server records a validated `index.path` in the pack registry for
+new installs, so pinned-slide link lookup does not need to parse the manifest
+on each request. Older registry rows use a bounded compatibility reader: it
+streams at most 64 MiB of raw `pack.json` and keeps at most 1 MiB after
+removing JSON whitespace outside strings. If an older installed pack exceeds
+either limit, a pin that identifies one active slide still returns the slide
+and omits linked SOP evidence. Reinstall the older pack to refresh its
+registry metadata. These request-time bounds do not limit the pack format or
+installation.
+
+Desktop reads the retained `pack.json` to resolve the slide path of an installed
+training pack. Keep each manifest at or below 2 MiB by splitting unusually large
+courses or shortening their titles. Pins without a pack ID also require the
+active managed training manifests to fit within 16 MiB across at most 32 packs.
+With an explicit pack ID, Desktop can still return the selected slide while
+omitting linked SOPs if it cannot verify global slide identity within those
+bounds. An oversized manifest needs to be rebuilt before its slides can be
+pinned.
 
 ## Embeddings
 
@@ -231,7 +250,7 @@ shares one validation core. Full threat model:
 - Compatibility gates (embedding model id, `index.schema_version`,
   `index.sqlite_vec_version`) refuse before any write; there is no
   auto-migration path.
-- The loopback upload route additionally caps pack zips at 50 MiB
+- The loopback upload route additionally caps pack zips at 512 MiB
   compressed.
 
 ## Signatures

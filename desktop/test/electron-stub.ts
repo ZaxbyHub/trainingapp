@@ -152,6 +152,8 @@ export const shell = {
 
 export const dialog = {
   showErrorBox: vi.fn(),
+  showMessageBox: vi.fn(async (..._args: unknown[]) => ({ response: 0, checkboxChecked: false })),
+  showOpenDialog: vi.fn(async (..._args: unknown[]) => ({ canceled: true, filePaths: [] as string[] })),
   // issue #248: the diagnostics export's native save dialog. Defaults to
   // cancelled; specs override the resolved value per case.
   showSaveDialog: vi.fn((): Promise<{ canceled: boolean; filePath?: string }> =>
@@ -256,6 +258,10 @@ export function __resetElectronStub(): void {
   session.defaultSession.setPermissionRequestHandler.mockReset();
   session.defaultSession.setPermissionCheckHandler.mockReset();
   dialog.showErrorBox.mockClear();
+  dialog.showMessageBox.mockReset();
+  dialog.showMessageBox.mockResolvedValue({ response: 0, checkboxChecked: false });
+  dialog.showOpenDialog.mockReset();
+  dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
   dialog.showSaveDialog.mockClear();
   dialog.showSaveDialog.mockReturnValue(Promise.resolve({ canceled: true }));
 }

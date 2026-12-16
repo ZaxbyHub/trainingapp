@@ -41,6 +41,7 @@ STORE_SCHEMA_VERSION = 3
 DEFAULT_MAX_UNCOMPRESSED_BYTES = 2147483648
 DEFAULT_MAX_ENTRIES = 5000
 DEFAULT_MAX_COMPRESSION_RATIO = 100.0
+MAX_PACK_ZIP_UPLOAD_BYTES = 512 * 1024 * 1024
 _RATIO_FLOOR_BYTES = 16 * 1024 * 1024
 
 #: Deepest manifest container nesting this module will process. Every consumer
@@ -235,14 +236,35 @@ def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
 
 
 def safe_extract_pack_zip(
-    content: bytes, filename: str, limits: PackSecurityLimits
+    content: Any, filename: str, limits: PackSecurityLimits
 ) -> str:
-    """Extract an uploaded pack zip into a fresh temp dir under the G1-G6
-    guard matrix. Returns the temp dir; the caller removes it."""
+    """Extract a bytes payload or seekable upload spool under the G1-G6 gates.
+
+    File objects are passed directly to ZipFile so a multipart upload stays
+    spooled instead of being copied into one large in-memory bytes object.
+    Returns the temp dir; the caller removes it.
+    """
     if not filename.lower().endswith(".zip"):
         raise PackExtractError(f"{filename}: pack install accepts .zip archives only")
+    archive_source = content
+    if isinstance(content, bytes):
+        wire_size = len(content)
+        archive_source = io.BytesIO(content)
+    else:
+        try:
+            if not content.seekable():
+                raise PackExtractError(f"{filename}: uploaded archive is not seekable")
+            content.seek(0, os.SEEK_END)
+            wire_size = content.tell()
+            content.seek(0)
+        except (AttributeError, OSError, ValueError) as error:
+            raise PackExtractError(f"{filename}: uploaded archive is unreadable") from error
+    if wire_size > MAX_PACK_ZIP_UPLOAD_BYTES:
+        raise PackExtractError(
+            f"{filename}: archive exceeds the {MAX_PACK_ZIP_UPLOAD_BYTES} byte upload cap"
+        )
     try:
-        archive = zipfile.ZipFile(io.BytesIO(content))
+        archive = zipfile.ZipFile(archive_source)
     except zipfile.BadZipFile as error:
         raise PackExtractError(
             f"{filename}: not a readable zip archive: {error}"
@@ -334,7 +356,9 @@ def safe_extract_pack_zip(
                     dst.write(chunk)
     except Exception:
         shutil.rmtree(tmp_root, ignore_errors=True)
+        archive.close()
         raise
+    archive.close()
     return tmp_root
 
 

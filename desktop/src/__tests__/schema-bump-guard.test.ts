@@ -56,6 +56,7 @@ const DDL_SHA_BY_VERSION: Record<number, string> = {
   // v5 (#281): chunks_fts comment documents the normalizeForSearch mirror;
   // seed 4 -> 5 with both ladders extended in the same commit (#100).
   5: '82537e78dd3256e59a394d1c625b6c7bfc009744bbdccd1873951cd423eaa46d',
+  6: '13b0250567811fab942b8f2c50b6e4308b8ea20639b58dcc0a00b3216ad44f47',
 };
 
 function schemaText(): string {

@@ -105,7 +105,9 @@ document and the baked-key trust anchor would carry over.
    version. Named mechanism: **prior-installer retention + manual reinstall runbook** — the
    operator keeps (or re-downloads, sha256-verified) the previous installer and reinstalls;
    `deleteAppDataOnUninstall: false` (already the case) keeps profiles, packs, and settings
-   across a reinstall. Documented step-by-step in `docs/updates.md`.
+   across a reinstall. When a local signed feed is selected, its opt-in is stored separately so
+   older binaries keep network updates disabled after a rollback. Documented step-by-step in
+   `docs/updates.md`.
 7. **Pre-release semantics:** the checker applies strict semver ordering identical to pack
    versioning (`pack-manager.ts`): a pre-release sorts below the release of the same triple but
    above any lower triple, so a `2.0.0-rc.1` feed entry IS offered to a `1.0.0` install. Feed
@@ -124,12 +126,13 @@ document and the baked-key trust anchor would carry over.
   the artifact sha256 (the issue's scheme), so feed metadata around it — `download_url`,
   `size_bytes` — is NOT signed. A feed tamperer without the key can repoint a download or
   inflate the declared size. Mitigations: https-only per-hop transport, the sha256 gate as the
-  final arbiter (a repointed download fails it), pack downloads clamped to
-  `MAX_PACK_ARTIFACT_BYTES` (50 MiB — the install route's real cap) plus the schema `maximum` on
+  final arbiter (a repointed download fails it), pack downloads clamped to the platform limit
+  (50 MiB for browsers and 512 MiB for Desktop) plus the schema `maximum` on
   pack `size_bytes`, and the diff's strictly-greater rule (a feed can never offer a version at
   or below the installed/highest one, so replaying an old signed entry cannot downgrade anyone).
   Accepted residual: an old-but-still-newer signed entry remains offerable until the feed is
-  refreshed. Signing the whole canonical entry (C8's manifest pattern) is the named stronger
+  refreshed. The same unsigned-metadata boundary applies to a manually selected local feed file.
+  Signing the whole canonical entry (C8's manifest pattern) is the named stronger
 
 - Sidecar forward-migration residual (explicit, review F-023): `updates.json` is
   duck-typed {optIn, feedUrl?} with no internal version discriminator - the same pattern as

@@ -10,7 +10,7 @@ import type { Citation } from './types';
 import type { CitationRef } from '../../types/chat';
 
 /**
- * Map the contract's Citation[] (source/page/pack fields; no chunk text) into
+ * Map the contract's Citation[] (source/page/excerpt/pack fields) into
  * renderable CitationRefs. docId/chunkIndex are synthesized from the array
  * position: the server citation array is the pill [i+1] order (the same
  * context-order contract the browser-RAG chunks path pins). Pack fields are
@@ -22,6 +22,7 @@ export function citationsToRefs(citations: Citation[]): CitationRef[] {
     chunkIndex: index,
     source: cite.source || undefined,
     page: cite.page ?? undefined,
+    text: cite.excerpt ?? undefined,
     packId: cite.pack_id ?? undefined,
     packVersion: cite.pack_version ?? undefined,
     packPublishedAt: cite.pack_published_at ?? undefined,

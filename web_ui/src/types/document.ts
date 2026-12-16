@@ -7,6 +7,16 @@
  */
 export interface DocumentEntry {
   id: string;
+  /** Stable desktop store identity; `id` remains the display/source path. */
+  serverDocId?: string;
+  /** False when a knowledge pack owns this row. Undefined preserves old-server behavior. */
+  canDelete?: boolean;
+  /** True only for entries returned by the desktop document listing. */
+  serverListed?: boolean;
+  /** True while this renderer's upload has not matched one server-listed row. */
+  pendingUpload?: boolean;
+  /** Native file path used to match a completed upload to its server listing. */
+  uploadSourcePath?: string;
   fileName: string;
   fileSize: number;
   fileType: string;
@@ -15,6 +25,11 @@ export interface DocumentEntry {
   chunkCount?: number;
   uploadedAt: number;
   errorMessage?: string;
+}
+
+/** Stable row identity for desktop revisions; browser/legacy rows keep `id`. */
+export function documentEntryIdentity(entry: Pick<DocumentEntry, 'id' | 'serverDocId'>): string {
+  return entry.serverDocId ?? entry.id;
 }
 
 /**

@@ -432,9 +432,10 @@ entry and ratio limits are the shared defaults):
 | requireSignature | `VITE_TRAININGAPP_PACKS_REQUIRE_SIGNATURE` |
 | trustedKeys | `VITE_TRAININGAPP_PACKS_TRUSTED_KEYS` |
 | embeddingModelId | `VITE_TRAININGAPP_PACKS_EMBEDDING_MODEL_ID` |
-| update-feed trust anchor | `VITE_TRAININGAPP_UPDATE_TRUSTED_KEYS` (default: the desktop feed key) | The route-level upload cap
-(`PACK_ZIP_MAX_UPLOAD_BYTES`, 50 MiB compressed) is unchanged and sits in
-front of these decompression-side limits.
+| update-feed trust anchor | `VITE_TRAININGAPP_UPDATE_TRUSTED_KEYS` (default: the desktop feed key) |
+
+The desktop and FastAPI upload routes accept pack archives up to 512 MiB
+compressed. Extraction separately enforces expanded-byte and compression-ratio limits.
 
 ## Known limits (explicit, not silent)
 

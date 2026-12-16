@@ -6,7 +6,7 @@ import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
 import { DropZone } from '../components/DropZone';
 import { DocumentList } from '../components/DocumentList';
 import { useToast } from '../components/ToastProvider';
-import type { DocumentEntry } from '../types/document';
+import { documentEntryIdentity, type DocumentEntry } from '../types/document';
 import { extractDocument, SUPPORTED_EXTENSIONS } from '../lib/processing/extractor-factory';
 import { TextChunker } from '../lib/processing/text-chunker';
 import { loadDocuments, saveDocuments, upsertDocument, deleteDocument as deleteDocumentFromStore, onDocumentsRemoteChange } from '../lib/storage/document-store';
@@ -278,6 +278,9 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
   const fileType = (fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.') + 1) : '').toLowerCase();
   return {
     id: doc.id,
+    ...(typeof doc.doc_id === 'string' && doc.doc_id.trim() !== '' ? { serverDocId: doc.doc_id } : {}),
+    ...(doc.can_delete !== undefined ? { canDelete: doc.can_delete } : {}),
+    serverListed: true,
     fileName,
     fileSize: 0,
     fileType,
@@ -286,6 +289,82 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
     chunkCount: doc.chunk_count,
     uploadedAt: Date.now(),
   };
+}
+
+function canonicalDocumentPath(path: string): string {
+  const value = path.replace(/\\/g, '/');
+  if (!value) return '';
+
+  const drive = /^([a-z]:)(?:\/|$)/i.exec(value);
+  const unc = !drive && value.startsWith('//');
+  const absolute = !!drive || unc || value.startsWith('/');
+  const prefix = drive ? `${drive[1]}/` : unc ? '//' : value.startsWith('/') ? '/' : '';
+  const rest = drive ? value.slice(drive[0].length) : unc ? value.slice(2) : value.replace(/^\/+/, '');
+  const parts: string[] = [];
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!absolute) parts.push(part);
+      continue;
+    }
+    parts.push(part);
+  }
+
+  const canonical = `${prefix}${parts.join('/')}`;
+  return canonical;
+}
+
+function serverDocsToEntries(docs: DocumentInfo[]): DocumentEntry[] {
+  const entries = docs.map(serverDocToEntry);
+  const pathCounts = new Map<string, number>();
+  const seenServerIds = new Set<string>();
+  for (const entry of entries) {
+    const key = canonicalDocumentPath(entry.id);
+    if (key) pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1);
+  }
+
+  const seenLegacyPaths = new Set<string>();
+  return entries.flatMap((entry) => {
+    if (entry.serverDocId) {
+      if (seenServerIds.has(entry.serverDocId)) return [];
+      seenServerIds.add(entry.serverDocId);
+      return [entry];
+    }
+    const key = canonicalDocumentPath(entry.id);
+    if (key && seenLegacyPaths.has(key)) return [];
+    if (key) seenLegacyPaths.add(key);
+    if (!entry.serverDocId && key && (pathCounts.get(key) ?? 0) > 1) {
+      return [{ ...entry, canDelete: false }];
+    }
+    return [entry];
+  });
+}
+
+function uploadSourcePath(file: File): string | undefined {
+  const path = (file as File & { path?: unknown }).path;
+  return typeof path === 'string' && path.trim() !== '' ? path : undefined;
+}
+
+function hasUniqueServerMatch(upload: DocumentEntry, serverEntries: DocumentEntry[]): boolean {
+  if (upload.uploadSourcePath) {
+    const pathKey = canonicalDocumentPath(upload.uploadSourcePath);
+    const pathMatches = serverEntries.filter((entry) => canonicalDocumentPath(entry.id) === pathKey);
+    if (pathMatches.length > 0) return pathMatches.length === 1;
+  }
+
+  // Older upload APIs list the exact source name as the row id. A basename
+  // from some other directory is not enough to attach a server identity.
+  const sameName = serverEntries.filter((entry) => entry.fileName.toLowerCase() === upload.fileName.toLowerCase());
+  return sameName.length === 1 && sameName[0].id === upload.fileName;
+}
+
+function mergeServerDocumentListing(docs: DocumentInfo[], current: DocumentEntry[]): DocumentEntry[] {
+  const serverEntries = serverDocsToEntries(docs);
+  const unresolvedUploads = current.filter(
+    (entry) => entry.pendingUpload && (entry.status !== 'ready' || !hasUniqueServerMatch(entry, serverEntries))
+  );
+  return [...serverEntries, ...unresolvedUploads];
 }
 
 /**
@@ -367,11 +446,10 @@ function releaseUploadDoc(
 export function DocumentsPage() {
   // U3b: surface user-facing failures (and delete success) as toasts.
   const { showToast } = useToast();
-  // B9 (issue #67): inside Electron the desktop backend store is authoritative.
-  // Uploads go through apiClient (/ingest/file), listing through GET /documents,
-  // and deletion is the contract's clear-all (no per-document delete exists in
-  // the frozen contract) behind an explicit confirm. Browser-local behavior is
-  // byte-identical when the preload bridge is absent.
+  // Electron uses the desktop backend as the authoritative document store:
+  // uploads and listing use its API, and #412 adds per-document delete by
+  // stable store id with a server ownership guard. Browser-local behavior is
+  // unchanged when the preload bridge is absent.
   const { session: desktopSession } = useDesktopSession();
   const electronMode = isElectron() && desktopSession !== null;
   const [clearAllConfirming, setClearAllConfirming] = useState(false);
@@ -470,6 +548,30 @@ export function DocumentsPage() {
   // at fire-time (not the schedule-time snapshot) and the unmount flush can
   // capture the newest state.
   const latestDocumentsRef = useRef<DocumentEntry[]>([]);
+  const desktopListingQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const desktopListingEpochRef = useRef(0);
+  const refreshDesktopDocumentListing = useCallback(async (isCurrent: () => boolean = () => true) => {
+    if (!desktopSession) return;
+    const request = desktopListingQueueRef.current.then(async () => {
+      if (!isCurrent()) return;
+      const epoch = desktopListingEpochRef.current;
+      const { documents: listedDocuments } = await desktopSession.apiClient.listDocuments();
+      if (!isCurrent() || epoch !== desktopListingEpochRef.current) return;
+      setDocuments((current) => mergeServerDocumentListing(listedDocuments, current));
+    });
+    desktopListingQueueRef.current = request.catch(() => undefined);
+    await request;
+  }, [desktopSession]);
+  const refreshAfterDesktopUpload = useCallback(async (generation: number) => {
+    try {
+      await refreshDesktopDocumentListing(() => canApplyUploadResult(generation));
+    } catch (error) {
+      console.error('Failed to confirm an uploaded document in the desktop library:', error);
+      if (canApplyUploadResult(generation)) {
+        showToast('The desktop document list could not be refreshed. Reopen Documents to confirm uploaded files.', 'error');
+      }
+    }
+  }, [canApplyUploadResult, refreshDesktopDocumentListing, showToast]);
   // F3: in-flight processFile promises keyed by docId, so handleDelete can wait
   // for processing to settle before removing chunks (avoids orphan chunks).
   // #402: the promise settles with whether the document became searchable, so
@@ -628,9 +730,7 @@ export function DocumentsPage() {
       // B9: server-backed listing in Electron mode (no IndexedDB, no migration).
       if (electronMode && desktopSession) {
         try {
-          const listing = await desktopSession.apiClient.listDocuments();
-          if (cancelled) return;
-          setDocuments(listing.documents.map(serverDocToEntry));
+          await refreshDesktopDocumentListing(() => !cancelled);
         } catch (error) {
           console.error('Failed to load documents from the desktop backend:', error);
           showToast('Failed to load documents from the desktop backend.', 'error');
@@ -666,7 +766,7 @@ export function DocumentsPage() {
     return () => {
       cancelled = true;
     };
-  }, [electronMode, desktopSession, showToast]);
+  }, [electronMode, desktopSession, refreshDesktopDocumentListing, showToast]);
 
   // #270 (PC-3 production subscriber): when another tab commits a document
   // change, reload this tab's list so it never serves — and later re-saves —
@@ -1300,6 +1400,9 @@ export function DocumentsPage() {
             file,
             entry: {
               id: generateId(),
+              canDelete: false,
+              pendingUpload: true,
+              ...(uploadSourcePath(file) ? { uploadSourcePath: uploadSourcePath(file) } : {}),
               fileName: file.name,
               fileSize: file.size,
               fileType: file.name.slice(file.name.lastIndexOf('.')).toLowerCase(),
@@ -1469,6 +1572,7 @@ export function DocumentsPage() {
                 showToast(`Failed to upload "${file.name}": ${message}`, 'error');
               } finally {
                 finishTrackedUploadRequest(tracked);
+                await refreshAfterDesktopUpload(generation);
               }
             } else {
               const tracked = items.map(({ file, entry }) => ({
@@ -1487,6 +1591,7 @@ export function DocumentsPage() {
                 else markUnknown(items, error);
               } finally {
                 finishTrackedUploadRequest(tracked);
+                await refreshAfterDesktopUpload(generation);
               }
             }
           }
@@ -1764,6 +1869,7 @@ export function DocumentsPage() {
       removeUncertainUploadNames,
       beginTrackedUploadRequest,
       finishTrackedUploadRequest,
+      refreshAfterDesktopUpload,
     ]
   );
 
@@ -1830,7 +1936,14 @@ export function DocumentsPage() {
     const priorOutcomes = new Map<string, 'committed' | 'unknown'>();
     for (const { id, retry } of eligible) {
       queuedUploadRowsRef.current.set(id, retry);
-      setDocuments((prev) => prev.map((doc) => doc.id === id ? { ...doc, status: 'uploading', errorMessage: undefined } : doc));
+      setDocuments((prev) => prev.map((doc) => doc.id === id ? {
+        ...doc,
+        status: 'uploading',
+        canDelete: false,
+        pendingUpload: true,
+        uploadSourcePath: uploadSourcePath(retry.file) ?? doc.uploadSourcePath,
+        errorMessage: undefined,
+      } : doc));
     }
     const batches: typeof eligible[] = [];
     let batch: typeof eligible = [];
@@ -1918,6 +2031,7 @@ export function DocumentsPage() {
             }
           } finally {
             finishTrackedUploadRequest(tracked);
+            await refreshAfterDesktopUpload(generation);
           }
           continue;
         }
@@ -1979,6 +2093,7 @@ export function DocumentsPage() {
           }
         } finally {
           finishTrackedUploadRequest(tracked);
+          await refreshAfterDesktopUpload(generation);
         }
       }
     } finally {
@@ -1995,6 +2110,7 @@ export function DocumentsPage() {
     desktopSession,
     documents,
     finishTrackedUploadRequest,
+    refreshAfterDesktopUpload,
     removeUncertainUploadNames,
     retryInFlight,
     selectedRetryIds,
@@ -2081,10 +2197,47 @@ export function DocumentsPage() {
   // the deleted document; the state update below re-arms the debounce with the
   // post-delete list (read from the ref at fire time).
   const handleDelete = useCallback(async (docId: string) => {
-    // B9 (issue #67): Electron mode hides the per-document delete (the frozen
-    // contract only exposes clear-all) — the button is not rendered at all,
-    // so reaching here means a stale caller; keep it a safe no-op.
-    if (electronMode) return;
+    if (electronMode) {
+      if (!desktopSession) return;
+      const matchingEntries = latestDocumentsRef.current.filter(
+        (doc) => doc.serverListed && documentEntryIdentity(doc) === docId
+      );
+      if (matchingEntries.length !== 1) return;
+      const entry = matchingEntries[0];
+      if (entry.canDelete === false) return;
+      if (!entry.serverDocId) {
+        const pathKey = canonicalDocumentPath(entry.id);
+        const sameServerPath = latestDocumentsRef.current.filter(
+          (doc) => doc.serverListed && !doc.serverDocId && canonicalDocumentPath(doc.id) === pathKey
+        );
+        if (!pathKey || sameServerPath.length !== 1) return;
+      }
+      setDeletingId(docId);
+      try {
+        // Keep the source path as the visible row id. Prefer the server's
+        // stable document identity for deletion; older responses fall back to
+        // the exact path id (never a basename guess).
+        await desktopSession.apiClient.deleteDocument(entry.serverDocId ?? entry.id);
+        desktopListingEpochRef.current += 1;
+        setDocuments((previous) => previous.filter(
+          (doc) => !(doc.serverListed && documentEntryIdentity(doc) === docId)
+        ));
+        window.dispatchEvent(new CustomEvent('documents-changed'));
+        try {
+          await refreshDesktopDocumentListing();
+          showToast('Document deleted', 'success');
+        } catch (refreshError) {
+          const message = refreshError instanceof Error ? refreshError.message : String(refreshError);
+          showToast(`Document deleted, but the desktop library could not refresh: ${message}`, 'error');
+        }
+      } catch (error) {
+        console.error('Failed to delete desktop document:', error);
+        showToast('Failed to delete document. Please try again.', 'error');
+      } finally {
+        setDeletingId(null);
+      }
+      return;
+    }
     setDeletingId(docId);
 
     try {
@@ -2143,7 +2296,7 @@ export function DocumentsPage() {
     } finally {
       setDeletingId(null);
     }
-  }, [electronMode]);
+  }, [desktopSession, electronMode, refreshDesktopDocumentListing, showToast]);
 
   // B9 (issue #67): Electron-mode clear-all (the contract's DELETE /documents).
   // Two-step confirm because it removes EVERY document on the backend.
@@ -2192,6 +2345,7 @@ export function DocumentsPage() {
       // even if the follow-up listing request later fails.
       failedClearGenerationRef.current = null;
       confirmedClearGenerationRef.current = uploadGenerationRef.current;
+      desktopListingEpochRef.current += 1;
       queuedUploadRowsRef.current.clear();
       activeUploadRowsRef.current.clear();
       setRetryableUploads(new Map());
@@ -2200,8 +2354,7 @@ export function DocumentsPage() {
       setDocuments([]);
       window.dispatchEvent(new CustomEvent('documents-changed'));
       try {
-        const listing = await desktopSession.apiClient.listDocuments();
-        setDocuments(listing.documents.map(serverDocToEntry));
+        await refreshDesktopDocumentListing();
         showToast('All documents cleared from the desktop library', 'success');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2216,6 +2369,7 @@ export function DocumentsPage() {
     clearUncertainUploadNames,
     desktopSession,
     electronMode,
+    refreshDesktopDocumentListing,
     showToast,
   ]);
 
@@ -2305,7 +2459,7 @@ export function DocumentsPage() {
         )}
         <DocumentList
           documents={documents}
-          onDelete={electronMode ? undefined : handleDelete}
+          onDelete={handleDelete}
           deletingId={deletingId}
           onCancelIndexing={electronMode ? undefined : handleCancelIndexing}
         />

@@ -331,6 +331,14 @@ describe('DocumentList', () => {
         expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Delete b.pdf' }));
       });
 
+      it('skips a pack-owned row when moving focus after deletion', () => {
+        const [first, managed, last] = threeDocs();
+        render(<DocumentList documents={[first, { ...managed, canDelete: false }, last]} onDelete={vi.fn()} deletingId={null} />);
+        arm('a.pdf');
+        fireEvent.click(screen.getByRole('button', { name: 'Confirm delete a.pdf' }));
+        expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Delete c.pdf' }));
+      });
+
       it('confirming the last row moves focus to the previous row\'s delete button', () => {
         render(<DocumentList documents={threeDocs()} onDelete={vi.fn()} deletingId={null} />);
         arm('c.pdf');

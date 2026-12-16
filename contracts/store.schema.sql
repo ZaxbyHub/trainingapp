@@ -1,5 +1,5 @@
 -- =============================================================================
--- contracts/store.schema.sql — AUTHORITATIVE per-profile store schema (v5)
+-- contracts/store.schema.sql — AUTHORITATIVE per-profile store schema (v6)
 -- =============================================================================
 -- This file is the single source of truth for the SQLite store shared by the
 -- desktop Node backend (better-sqlite3) and the Python sidecar (sqlite3 +
@@ -78,6 +78,7 @@ CREATE TABLE chunks (
     chunk_index  INTEGER NOT NULL,
     text         TEXT NOT NULL,
     content_hash TEXT NOT NULL,              -- sha256 of the chunk text (normalized), for recompute checks
+    page_number  INTEGER,                    -- 1-based PDF page; NULL when unknown
     UNIQUE(doc_id, chunk_index)
 );
 CREATE INDEX chunks_doc_id_idx ON chunks(doc_id);
@@ -161,6 +162,6 @@ CREATE TABLE meta (
     value TEXT NOT NULL
 );
 INSERT INTO meta (key, value) VALUES
-    ('schema_version', '5'),
+    ('schema_version', '6'),
     ('embedding_model_id', ''),
     ('embedding_dims', '__EMBEDDING_DIMS__');

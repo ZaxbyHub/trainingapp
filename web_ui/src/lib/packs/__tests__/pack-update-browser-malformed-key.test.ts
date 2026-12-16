@@ -60,6 +60,34 @@ describe('browser update feed signature key failures', () => {
 });
 
 describe('browser update feed signature value bounds', () => {
+  it('offers the latest browser-sized signed update when the newest version is oversized', async () => {
+    const { signature, trustedKeys } = signedFeedEntry();
+    const entry = {
+      published_at: '2026-12-14T12:00:00Z',
+      sha256: '0'.repeat(64),
+      download_url: 'https://example.invalid/pack.zip',
+      signature,
+    };
+    const outcome = await runUpdateCheck(
+      { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
+      [{ packId: 'example-pack', version: '1.0.0' }],
+      { fetchFeed: async () => JSON.stringify({
+        schema_version: 1,
+        packs: [{ pack_id: 'example-pack', versions: [
+          { ...entry, version: '3.0.0', size_bytes: 51 * 1024 * 1024 },
+          { ...entry, version: '2.0.0', size_bytes: 50 * 1024 * 1024 },
+        ] }],
+      }) },
+      trustedKeys,
+    );
+
+    expect(outcome).toMatchObject({
+      skipped: false,
+      candidates: [{ availableVersion: '2.0.0', packId: 'example-pack' }],
+      refused: [],
+    });
+  });
+
   it('accepts a valid signature at the 88-character boundary', async () => {
     const { entry, signature, trustedKeys } = signedFeedEntry();
     expect(signature.value).toHaveLength(88);

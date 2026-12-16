@@ -25,7 +25,8 @@ const ALLOWLIST: Record<string, [number, string]> = {
   'backend/server.ts': [1, 'sidecar-mode proxy to the loopback sidecar (127.0.0.1)'],
   'backend/sidecar-manager.ts': [1, 'loopback sidecar health probe'],
   'index.ts': [1, 'loopback desktop backend GET /packs for the first-run wizard'],
-  'update-checker.ts': [2, 'opt-in signed update feed (ADR-0010) + loopback POST /packs/install'],
+  'update-checker.ts': [4, 'signed HTTPS feed/artifact plus byte/file loopback POST /packs/install (ADR-0010)'],
+  'electron-artifact-transport.ts': [1, 'signed pack artifact download with HTTPS redirects and credentials omitted'],
 };
 
 const NODE_HTTP = new Set(['node:http', 'node:https', 'http', 'https']);

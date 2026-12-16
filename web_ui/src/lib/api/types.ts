@@ -27,6 +27,10 @@ export interface AuthStatusResponse {
 export interface DocumentInfo {
   id: string;
   chunk_count: number;
+  /** Stable store identity for exact per-document deletion. Older servers omit it. */
+  doc_id?: string;
+  /** False when a knowledge pack still owns this document. Older servers omit it. */
+  can_delete?: boolean;
 }
 
 export interface ListDocumentsResponse {
@@ -89,6 +93,8 @@ export interface LearnResult {
 export interface Citation {
   source: string;
   page: number | null;
+  /** Bounded verbatim excerpt for the citation popover. Older servers omit it. */
+  excerpt?: string | null;
   pack_id: string | null;
   pack_version: string | null;
   pack_published_at: string | null;

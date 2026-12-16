@@ -86,8 +86,10 @@ export interface VerificationResult {
 export const DEFAULT_UPDATE_FEED_URL =
   'https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json';
 
-/** Desktop MAX_PACK_ARTIFACT_BYTES: the feed schema's size_bytes ceiling (50 MiB). */
-export const MAX_PACK_ARTIFACT_BYTES = 52_428_800;
+/** Browser downloads are buffered and use a separate memory limit. */
+export const MAX_PACK_ARTIFACT_BYTES = 50 * 1024 * 1024;
+/** Mirror pack-feed.schema.json, which also serves file-backed Desktop updates. */
+const MAX_FEED_PACK_ARTIFACT_BYTES = 512 * 1024 * 1024;
 const FEED_MAX_BYTES = 5 * 1024 * 1024;
 const FEED_TIMEOUT_MS = 15_000;
 const ARTIFACT_TIMEOUT_MS = 120_000;
@@ -162,12 +164,17 @@ function mergeFeedPacks(feed: PackFeedDocument): FeedPackEntry[] {
   return [...byId.values()];
 }
 
-function bestVersionEntry(versions: ReadonlyArray<FeedVersionEntry>, currentVersion: string): FeedVersionEntry | null {
+function bestVersionEntry(
+  versions: ReadonlyArray<FeedVersionEntry>,
+  currentVersion: string,
+  sizeLimit = Number.POSITIVE_INFINITY,
+): FeedVersionEntry | null {
   const currentKey = parseVersionKey(currentVersion);
   if (currentKey === null) return null;
   let best: FeedVersionEntry | null = null;
   let bestKey: FeedVersionKey | null = null;
   for (const entry of versions) {
+    if (entry.size_bytes > sizeLimit) continue;
     const entryKey = parseVersionKey(entry.version);
     if (entryKey === null) continue;
     if (compareFeedVersionKeys(entryKey, currentKey) <= 0) continue;
@@ -240,7 +247,7 @@ export function validateFeedDocument(parsed: unknown): { ok: boolean; detail?: s
   for (const pack of parsed.packs) {
     if (!isObject(pack) || !hasAll(pack, ['pack_id', 'versions']) || !hasOnly(pack, ['pack_id', 'versions'])) return bad;
     if (!isString(pack.pack_id) || !PACK_ID_RE.test(pack.pack_id)) return bad;
-    if (!Array.isArray(pack.versions) || !pack.versions.every((e) => validVersionEntry(e, MAX_PACK_ARTIFACT_BYTES, ['supersedes']))) return bad;
+    if (!Array.isArray(pack.versions) || !pack.versions.every((e) => validVersionEntry(e, MAX_FEED_PACK_ARTIFACT_BYTES, ['supersedes']))) return bad;
   }
   if ('app' in parsed) {
     const app = parsed.app;
@@ -369,11 +376,16 @@ export async function runUpdateCheck(
   for (const feedPack of mergeFeedPacks(feed)) {
     const currentVersion = currentInstalledVersion(installed, feedPack.pack_id);
     if (currentVersion === null) continue;
-    const best = bestVersionEntry(feedPack.versions, currentVersion);
+    const best = bestVersionEntry(feedPack.versions, currentVersion, MAX_PACK_ARTIFACT_BYTES)
+      ?? bestVersionEntry(feedPack.versions, currentVersion);
     if (best === null) continue;
     const verdict = await verifyFeedEntrySignature(best, trustedKeys);
     if (!verdict.ok) {
       refused.push({ packId: feedPack.pack_id, version: best.version, reason: verdict.detail ?? 'signature verification failed' });
+      continue;
+    }
+    if (best.size_bytes > MAX_PACK_ARTIFACT_BYTES) {
+      refused.push({ packId: feedPack.pack_id, version: best.version, reason: 'pack exceeds the 50 MiB browser download limit' });
       continue;
     }
     candidates.push({

@@ -6,6 +6,8 @@
 // promises: the download-verify-install composition (refusal paths included)
 // and that the build-time-baked feed key parses as an ed25519 SPKI key.
 import { describe, expect, it, vi } from 'vitest';
+import { rm, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import {
   applyPackUpdate,
@@ -16,6 +18,7 @@ import {
   type PackFeedDocument,
   type PackUpdateCandidate,
   type TrustedKey,
+  type ApplyUpdateDeps,
 } from '../../main/update-checker.js';
 
 const sha256Hex = (bytes: Uint8Array): string =>
@@ -51,35 +54,62 @@ describe('e5 apply composition + baked key guardrail (issue #88)', () => {
     expect(UPDATE_FEED_PUBLIC_KEY.key_id.length).toBeGreaterThan(0);
   });
 
-  it('applies a verified update: download -> verify -> install', async () => {
-    const { keys, privateKey } = makeTrusted();
-    const artifact = new Uint8Array(Buffer.from('apply-test artifact bytes', 'utf8'));
-    const digest = sha256Hex(artifact);
-    const entry: FeedVersionEntry = {
-      version: '2.0.0',
-      published_at: '2026-09-27T00:00:00Z',
-      sha256: digest,
-      size_bytes: artifact.byteLength,
-      download_url: CANDIDATE.downloadUrl,
-      signature: {
-        algorithm: 'ed25519',
-        key_id: 'apply-test',
-        value: sign(null, Buffer.from(digest, 'utf8'), privateKey).toString('base64'),
-      },
-    };
-    const candidate: PackUpdateCandidate = { ...CANDIDATE, sizeBytes: artifact.byteLength };
-    const downloadArtifact = vi.fn(async () => artifact);
-    const installPack = vi.fn(async () => ({ packId: 'bundled-min', version: '2.0.0' }));
-    const result = await applyPackUpdate(candidate, entry, { downloadArtifact, installPack }, keys);
-    expect(result.applied).toBe(true);
-    expect(result.version).toBe('2.0.0');
-    expect(downloadArtifact).toHaveBeenCalledWith(candidate.downloadUrl, artifact.byteLength);
-    expect(installPack).toHaveBeenCalledTimes(1);
-    // #278: the installer returns the installed identity; matching identities
-    // keep the applied result (no reason).
-    expect(installPack).toHaveBeenCalledWith(artifact, 'bundled-min-2.0.0.zip');
-    expect(result.reason).toBeUndefined();
-  });
+  it.each(['buffered', 'staged with a cleanup error'] as const)(
+    'preserves the verified install result: %s',
+    async (mode) => {
+      const { keys, privateKey } = makeTrusted();
+      const artifact = new Uint8Array(Buffer.from('apply-test artifact bytes', 'utf8'));
+      const digest = sha256Hex(artifact);
+      const entry: FeedVersionEntry = {
+        version: '2.0.0',
+        published_at: '2026-09-27T00:00:00Z',
+        sha256: digest,
+        size_bytes: artifact.byteLength,
+        download_url: CANDIDATE.downloadUrl,
+        signature: {
+          algorithm: 'ed25519',
+          key_id: 'apply-test',
+          value: sign(null, Buffer.from(digest, 'utf8'), privateKey).toString('base64'),
+        },
+      };
+      const candidate: PackUpdateCandidate = { ...CANDIDATE, sizeBytes: artifact.byteLength };
+      if (mode === 'buffered') {
+        const downloadArtifact = vi.fn(async () => artifact);
+        const installPack = vi.fn(async () => ({ packId: 'bundled-min', version: '2.0.0' }));
+        const result = await applyPackUpdate(candidate, entry, { downloadArtifact, installPack }, keys);
+        expect(result).toEqual({ applied: true, version: '2.0.0' });
+        expect(downloadArtifact).toHaveBeenCalledWith(candidate.downloadUrl, artifact.byteLength);
+        expect(installPack).toHaveBeenCalledTimes(1);
+        expect(installPack).toHaveBeenCalledWith(artifact, 'bundled-min-2.0.0.zip');
+        return;
+      }
+
+      let stagedDirectory: string | undefined;
+      const downloadArtifactFile: NonNullable<ApplyUpdateDeps['downloadArtifactFile']> =
+        async (_url, _size, destination) => {
+          stagedDirectory = dirname(destination);
+          await writeFile(destination, artifact);
+        };
+      const installZipFile: NonNullable<ApplyUpdateDeps['installZipFile']> =
+        async (_path, _name, handle) => {
+          if (!handle) throw new Error('Missing verified artifact handle');
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            throw new Error('post-install cleanup failure');
+          };
+          return { packId: 'bundled-min', version: '2.0.0' };
+        };
+      try {
+        const result = await applyPackUpdate(candidate, entry, { downloadArtifactFile, installZipFile }, keys);
+        expect(result).toEqual({ applied: true, version: '2.0.0' });
+      } finally {
+        if (stagedDirectory !== undefined) {
+          await rm(stagedDirectory, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 
   it('refuses a mutated artifact and never reaches the installer', async () => {
     const { keys, privateKey } = makeTrusted();
