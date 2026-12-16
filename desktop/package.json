@@ -49,6 +49,7 @@
   },
   "overrides": {
     "node-gyp": "13.2.0",
-    "cmake-js": "9.0.0"
+    "cmake-js": "9.0.0",
+    "vite": "7.3.8"
   }
 }
