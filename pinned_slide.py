@@ -226,10 +226,8 @@ def _resolve_pinned_slide_locked(
         try:
             declared_index_path = _declared_link_index_path(row)
         except _LegacyManifestLimitExceeded:
-            if pack_id is None:
-                raise
-            # The explicit training pack proves the slide, but this legacy
-            # pack prevents a complete ranking of the linked SOP evidence.
+            # The training registry already proves the slide. This legacy
+            # document pack prevents a complete ranking of linked SOP evidence.
             return slide_chunks
         index_path = declared_index_path or Path(row["install_path"]) / "index.sqlite"
         if index_path.is_symlink():

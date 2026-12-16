@@ -158,8 +158,8 @@ new installs, so pinned-slide link lookup does not need to parse the manifest
 on each request. Older registry rows use a bounded compatibility reader: it
 streams at most 64 MiB of raw `pack.json` and keeps at most 1 MiB after
 removing JSON whitespace outside strings. If an older installed pack exceeds
-either limit, a pin with an explicit training pack still returns the selected
-slide and omits linked SOP evidence. Reinstall the older pack to refresh its
+either limit, a pin that identifies one active slide still returns the slide
+and omits linked SOP evidence. Reinstall the older pack to refresh its
 registry metadata. These request-time bounds do not limit the pack format or
 installation.
 
