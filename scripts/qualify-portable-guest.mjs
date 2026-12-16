@@ -286,6 +286,7 @@ const MOCK_MARKERS = ['TRAININGAPP_DESKTOP_EMBEDDER=hash', 'fixture-model', 'moc
 const OFFLINE_PROXY = 'http://127.0.0.1:9';
 const READ_TIMEOUT_MS = 10 * 60 * 1000;
 const launchedPids = []; // module-scope so the failure-path cleanup can reach it
+const shutdownUncertain = []; // FBR2-1: shutdown observations that could not be verified — MUST block publication
 const findDiagnosticsLog = (userDataDir) => {
   const base = path.join(userDataDir, 'logs');
   const found = fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('main')).sort().at(-1) : null;
@@ -635,14 +636,12 @@ async function runGuest() {
     } finally {
       // RP-2/RP-4/FBR-3: the WRAPPER is tracked before any wait, and the
       // finally block NEVER throws — a throw here would replace the
-      // original step error. Cleanup uncertainty is recorded as fail
-      // steps; the terminal guarantees live in verifyNoSurvivors() and
-      // cleanup(), which both run after the loop regardless.
+      // original step error. Cleanup uncertainty is recorded in
+      // shutdownUncertain (which BLOCKS receipt publication — FBR2-1) and
+      // as a fail step; the terminal guarantees live in verifyNoSurvivors()
+      // and cleanup(), which both run after the loop regardless.
       const wrapperPid = job.child?.pid;
       if (wrapperPid) launchedPids.push(wrapperPid);
-      const pid = job.getPid();
-      if (!pid) steps.push({ name: stepName, status: 'fail', answer: '', detail: 'the job wrapper never reported the app pid' });
-      else launchedPids.push(pid);
       // R18: orderly shutdown — the DRIVER kills the APP root (alive, so the
       // /T tree kill is valid) and then AWAITS the wrapper's own completion
       // protocol (JOB-APP-EXIT -> job release -> JOB-DONE). The wrapper is
@@ -651,17 +650,35 @@ async function runGuest() {
       // its job handle and KILL_ON_JOB_CLOSE takes the whole tree down.
       // (Forced termination does NOT run the wrapper's PowerShell finally —
       // the kernel does the containment work.)
-      if (pid) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
-      else if (wrapperPid) spawnSync('taskkill', ['/PID', String(wrapperPid), '/T', '/F'], { windowsHide: true });
       try {
+        const pid = job.getPid();
+        if (!pid) {
+          const detail = 'the job wrapper never reported the app pid';
+          steps.push({ name: stepName, status: 'fail', answer: '', detail });
+          shutdownUncertain.push(`${stepName}: ${detail}`);
+        } else {
+          launchedPids.push(pid);
+          spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+        }
+        if (!pid && wrapperPid) spawnSync('taskkill', ['/PID', String(wrapperPid), '/T', '/F'], { windowsHide: true });
         const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 60000);
         const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 60000);
         const done = await job.waitFor(/^JOB-DONE$/, 60000);
-        if (closeErr) steps.push({ name: stepName, status: 'fail', answer: '', detail: `the job handle release failed (${closeErr}); tree termination unverified` });
-        if (!done) steps.push({ name: stepName, status: 'fail', answer: '', detail: `the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}` });
+        if (closeErr) {
+          const detail = `the job handle release failed (${closeErr}); tree termination unverified`;
+          steps.push({ name: stepName, status: 'fail', answer: '', detail });
+          shutdownUncertain.push(`${stepName}: ${detail}`);
+        }
+        if (!done) {
+          const detail = `the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}`;
+          steps.push({ name: stepName, status: 'fail', answer: '', detail });
+          shutdownUncertain.push(`${stepName}: ${detail}`);
+        }
         void appExit;
       } catch (shutdownObservationError) {
-        steps.push({ name: stepName, status: 'fail', answer: '', detail: `shutdown observation error: ${String(shutdownObservationError)}` });
+        const detail = `shutdown observation error: ${String(shutdownObservationError)}`;
+        steps.push({ name: stepName, status: 'fail', answer: '', detail });
+        shutdownUncertain.push(`${stepName}: ${detail}`);
       }
     }
   };
@@ -776,6 +793,13 @@ async function runGuest() {
     cleanup: { verified: true, mode: 'process-tree + stage removal', detail: 'stage removed after validation' },
     attemptedAt: new Date().toISOString(),
   };
+  // FBR2-1: shutdown uncertainty makes a successful receipt IMPOSSIBLE —
+  // it must not merely coexist with a passing step (the validator's
+  // step-required check accepts any matching passing step). This gate runs
+  // BEFORE the first validate/write, and again after cleanup below.
+  if (shutdownUncertain.length) {
+    fail(`qualification shutdown could not be verified; no receipt published (${shutdownUncertain.slice(0, 6).join('; ')})`);
+  }
   validatePortableAttempt(record, { expectedDigest: digest, expectedHead: head });
   const cleanupObserved = cleanup();
   if (!cleanupObserved.verified) {
