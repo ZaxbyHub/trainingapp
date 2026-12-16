@@ -134,10 +134,20 @@ const probePythonImport = () => {
   const result = command('python', ['-c', 'import normalize_search'])
   return result.status === 0
 }
-const probeWasm = () => [
-  'web_ui/public/ort/ort-wasm-simd-threaded.wasm',
-  'web_ui/public/ort/ort-wasm-simd-threaded.jsep.wasm',
-].some(rel => fs.existsSync(path.join(root, rel))) || fs.existsSync(path.join(root, 'web_ui/node_modules/onnxruntime-web'))
+// R7: the probe must exercise the WASM capability, not just file presence —
+// a real WebAssembly.instantiate smoke in a child process; a failure to
+// instantiate reports the prerequisite as missing before gates run.
+const probeWasm = () => {
+  const present = [
+    'web_ui/public/ort/ort-wasm-simd-threaded.wasm',
+    'web_ui/public/ort/ort-wasm-simd-threaded.jsep.wasm',
+  ].some(rel => fs.existsSync(path.join(root, rel))) || fs.existsSync(path.join(root, 'web_ui/node_modules/onnxruntime-web'))
+  if (!present) return false
+  const probe = spawnSync(process.execPath, ['--input-type=module', '--eval',
+    'const mod = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])); const ins = new WebAssembly.Instance(mod); process.exit(ins ? 0 : 1)'],
+    { cwd: root, encoding: 'utf8', timeout: 30000, windowsHide: true })
+  return probe.status === 0
+}
 const probeStagedModel = () => {
   const candidates = ['desktop/installer-resources/models', 'models'].map(rel => path.join(root, rel))
   const pending = candidates.filter(dir => fs.existsSync(dir))

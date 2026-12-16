@@ -209,7 +209,12 @@ const packageEntry = (moduleName, pkg, packageDir) => {
     if (Object.keys(exportsValue).some((key) => key.startsWith('.'))) exportsValue = exportsValue['.'];
   }
   const exported = exportTarget(exportsValue);
-  if (exported && resolveFile(`${packageDir}/${exported}`)) return { entry: exported };
+  if (exported) {
+    // A DECLARED runtime export target must resolve — no main/index
+    // fallback (a package that names an unresolvable export is broken).
+    if (resolveFile(`${packageDir}/${exported}`)) return { entry: exported };
+    return { failure: `package ${moduleName}: unresolved exports entry ${exported}` };
+  }
   if (typeof pkg.main === 'string' && pkg.main.trim()) {
     const main = pkg.main.trim();
     if (resolveFile(`${packageDir}/${main}`)) return { entry: main };

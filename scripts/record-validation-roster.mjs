@@ -74,6 +74,27 @@ function validateRoster(roster, expectedHead) {
       const actual = expectedHead ?? currentHead();
       if (!actual || actual !== roster.freshnessProof.head) fail('full-windows roster freshness does not match validation-time HEAD');
     }
+    // R3: every positive suite binding must be RECONSTRUCTED from one
+    // retained complete passing attempt — a modified roster cannot supply
+    // unrelated positive suite evidence while keeping a matching-identity
+    // retained attempt.
+    const attemptIds = [...new Set(roster.suites.map(entry => entry.attemptId))];
+    // An attempt id may be shared by a failed run and its passing retry; the
+    // binding source is ANY retained attempt with that id whose gates
+    // reproduce every positive suite binding.
+    const candidates = (roster.attempts ?? []).filter(attempt => {
+      const id = attempt.attempt?.id ?? attempt.id;
+      return attemptIds.includes(id);
+    });
+    if (!candidates.length) fail('the suites' + String.fromCharCode(39) + ' attemptId does not resolve to a retained attempt');
+    const reproduces = (attempt) => {
+      const gates = attempt.gates ?? [];
+      return roster.suites.every(entry => {
+        const gate = gates.find(g => g.name === entry.suite);
+        return Boolean(gate) && gate.exitCode === entry.nativeExit && gate.status === entry.verdict;
+      });
+    };
+    if (!candidates.some(reproduces)) fail('no retained attempt reproduces the positive suite bindings');
   }
   return true;
 }

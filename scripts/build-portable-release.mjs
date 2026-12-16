@@ -129,6 +129,20 @@ if (emitDistribution) {
   if (fs.existsSync(promoted)) failPromotion(`distribution archive already exists: ${archiveName}`);
   if (await digestStream(candidatePath) !== sidecarMatch[1].toLowerCase()) failPromotion('candidate changed before promotion');
   fs.renameSync(candidatePath, promoted);
+  // R5: promote the verified support assets with the archive — the
+  // documented split-parts workflow needs the parts, both checksum files
+  // and the README to deliver a complete qualified release.
+  const stageDir = path.dirname(candidatePath);
+  const partPrefix = archiveName + '.part-';
+  for (const entry of fs.readdirSync(stageDir)) {
+    if (entry.startsWith(partPrefix)
+        || entry === archiveName + '.sha256'
+        || entry === 'SHA256SUMS-parts.txt') {
+      fs.renameSync(path.join(stageDir, entry), path.join(DISTRIBUTION, entry));
+    }
+  }
+  const readme = path.join(stageDir, 'README-portable.txt');
+  if (fs.existsSync(readme)) fs.renameSync(readme, path.join(DISTRIBUTION, 'README-portable.txt'));
   console.log(`build-portable-release: promoted qualified archive ${promoted}`);
   process.exit(0);
 }

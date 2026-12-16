@@ -449,7 +449,6 @@ async function runGuest() {
       } catch { /* unreadable manifest: skip */ }
     }
   }
-  const brokenExe = exe.split(String.fromCharCode(47)).join(String.fromCharCode(92));
   // Packaging residual (disclosed): the audit's witnessed crash mode
   // (Cannot find module fast-deep-equal under AJV) came from an older
   // build whose main process was NOT bundled. Current builds bundle the
@@ -467,6 +466,8 @@ async function runGuest() {
     brokenDir = path.join(stage, 'broken-copy');
     fs.mkdirSync(brokenDir, { recursive: true });
     fs.cpSync(candidateDir, brokenDir, { recursive: true });
+    // R1: the .cmd must launch the BROKEN copy's exe, not the candidate's.
+    const brokenExe = path.join(brokenDir, 'TrainingApp.exe');
     const brokenAsar = path.join(brokenDir, 'resources', 'app.asar');
     fs.writeFileSync(brokenAsar, writeAsarWithoutModule(asarPath, `node_modules/${candidateDep}`));
     const candidateDigest = await hashFile(brokenAsar);
@@ -737,9 +738,10 @@ if (validateFile) {
     // not depend on re-parsing argv (an invalid option must not skip cleanup).
     try {
       for (const pid of launchedPids) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
-      // Sweep the image name too: a dialog-hung member may sit outside a
-      // recorded tree (contained-testing hosts only; documented residual).
-      spawnSync('taskkill', ['/IM', 'TrainingApp.exe', '/T', '/F'], { windowsHide: true });
+      // (R4) no image-name sweep: only the run's OWN recorded trees are
+      // terminated. If a dialog-hung member survived outside a recorded
+      // tree, stage removal fails with EPERM and the failure is reported
+      // — unrelated TrainingApp instances are never touched.
       const stage = path.join(os.tmpdir(), `trainingapp-portable-${process.pid}`);
       if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
       if (fs.existsSync(stage)) console.error('qualify-portable-guest: stage removal could not be verified on the failure path');
