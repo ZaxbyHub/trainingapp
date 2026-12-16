@@ -89,9 +89,20 @@ function validateRoster(roster, expectedHead) {
     if (!candidates.length) fail('the suites' + String.fromCharCode(39) + ' attemptId does not resolve to a retained attempt');
     const reproduces = (attempt) => {
       const gates = attempt.gates ?? [];
+      const attemptId = attempt.attempt?.id ?? attempt.id;
+      // R3: EVERY derived binding must match the retained attempt — gate
+      // results, head, and the attempt-derived identity/evidence fields.
       return roster.suites.every(entry => {
         const gate = gates.find(g => g.name === entry.suite);
-        return Boolean(gate) && gate.exitCode === entry.nativeExit && gate.status === entry.verdict;
+        if (!gate) return false;
+        return gate.exitCode === entry.nativeExit
+          && gate.status === entry.verdict
+          && entry.attemptId === attemptId
+          && entry.head === attempt.environment?.commit
+          && entry.guestImage === attempt.attempt?.guestImage
+          && JSON.stringify(entry.dependencies ?? {}) === JSON.stringify(attempt.environment?.toolchain ?? {})
+          && JSON.stringify(entry.selectedCases ?? []) === JSON.stringify(attempt.selectedCases ?? [])
+          && JSON.stringify(entry.cleanup ?? {}) === JSON.stringify(attempt.cleanup ?? {});
       });
     };
     if (!candidates.some(reproduces)) fail('no retained attempt reproduces the positive suite bindings');

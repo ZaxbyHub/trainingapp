@@ -128,21 +128,41 @@ if (emitDistribution) {
   const promoted = path.join(DISTRIBUTION, archiveName);
   if (fs.existsSync(promoted)) failPromotion(`distribution archive already exists: ${archiveName}`);
   if (await digestStream(candidatePath) !== sidecarMatch[1].toLowerCase()) failPromotion('candidate changed before promotion');
-  fs.renameSync(candidatePath, promoted);
-  // R5: promote the verified support assets with the archive — the
-  // documented split-parts workflow needs the parts, both checksum files
-  // and the README to deliver a complete qualified release.
+  // R5: failure-safe promotion — compute the FULL move plan (archive +
+  // support assets), verify no destination collides, then move everything
+  // in one pass. Any failure rolls the archive back to staging so a retry
+  // is possible; the distribution directory never shows a partial set.
   const stageDir = path.dirname(candidatePath);
   const partPrefix = archiveName + '.part-';
+  const moves = [];
   for (const entry of fs.readdirSync(stageDir)) {
     if (entry.startsWith(partPrefix)
         || entry === archiveName + '.sha256'
-        || entry === 'SHA256SUMS-parts.txt') {
-      fs.renameSync(path.join(stageDir, entry), path.join(DISTRIBUTION, entry));
+        || entry === 'SHA256SUMS-parts.txt'
+        || entry === 'README-portable.txt') {
+      moves.push([path.join(stageDir, entry), path.join(DISTRIBUTION, entry)]);
     }
   }
-  const readme = path.join(stageDir, 'README-portable.txt');
-  if (fs.existsSync(readme)) fs.renameSync(readme, path.join(DISTRIBUTION, 'README-portable.txt'));
+  for (const [, dest] of moves) {
+    if (fs.existsSync(dest)) failPromotion(`distribution destination already exists: ${dest}`);
+  }
+  const moved = [];
+  try {
+    fs.renameSync(candidatePath, promoted);
+    moved.push([promoted, candidatePath]);
+    for (const [src, dest] of moves) {
+      fs.renameSync(src, dest);
+      moved.push([dest, src]);
+    }
+  } catch (error) {
+    // Roll back everything this run moved, then re-raise — the staging
+    // tree stays intact so a retry is possible; the distribution
+    // directory never shows a partial promoted set.
+    for (const [dest, src] of moved.reverse()) {
+      try { fs.renameSync(dest, src); } catch { /* best-effort rollback */ }
+    }
+    throw error;
+  }
   console.log(`build-portable-release: promoted qualified archive ${promoted}`);
   process.exit(0);
 }
