@@ -5,11 +5,6 @@ import { BrowserUpdatesController, type BrowserUpdatesDeps } from '../pack-updat
 import { signatureUrlForFeed, type PackFeedDocument, type TrustedKey } from '../pack-update-browser';
 import { PACK_UPDATES_STATE_KEY } from '../../storage/persisted-keys';
 
-// The injected manager drives install/list here. Startup audit and IndexedDB
-// are outside this Node controller test and covered by their own suites.
-vi.mock('../../db/audit', () => ({ recordAuditEvent: vi.fn() }));
-vi.mock('../browser-pack-manager', () => ({ getBrowserPackManager: vi.fn() }));
-
 const FEED_DOMAIN = Buffer.from('TrainingApp pack feed v1\n', 'ascii');
 
 function signedFeed() {

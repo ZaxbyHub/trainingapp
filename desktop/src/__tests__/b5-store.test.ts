@@ -99,7 +99,7 @@ describe('b5 store schema application', () => {
     const store = openStore({ dbPath: makeTempDbPath(), dims: 8, repoRoot: REPO_ROOT });
     try {
       const before = store.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-      expect(migrate(store.db)).toBe(6);
+      expect(migrate(store.db)).toBe(store.schemaVersion);
       const after = store.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
       expect(after).toEqual(before);
     } finally {
