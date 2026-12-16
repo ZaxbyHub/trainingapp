@@ -37,8 +37,30 @@ turn the check off.
 ## Canonical build recipe
 
 ```bash
-node scripts/build-portable-release.mjs --out .release-portable
+node scripts/build-portable-release.mjs
 ```
+
+The output directory is FIXED at `desktop/desktop-release/staging/` —
+`--out` may only repeat that path. The staged candidate is then qualified
+and promoted:
+
+```bash
+node scripts/qualify-portable-guest.mjs --run \
+     --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z \
+     --head <commit-sha> \
+     --document <path-to-course-or-doc-file> \
+     --out desktop/desktop-release/staging/portable-attempt.json
+# Runs the disposable-guest qualification (run it from the repository root,
+# inside the Windows guest); writes staging/portable-attempt.json. The
+# document import exercises the persisted-identity offline-return path and
+# is required — without it the returning steps cannot satisfy the receipt.
+node scripts/build-portable-release.mjs --emit-distribution \
+     --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z
+```
+
+Promotion validates the guest attempt record against the archive digest and
+the current head, then moves the archive, its parts, both checksum files and
+`README-portable.txt` into `distribution/`.
 
 The script is the single recipe: it checks the real model/pack sources,
 runs `prepare-models` → renderer `build:desktop` → desktop `compile` →
