@@ -59,7 +59,17 @@ IDENTITY_KEY_RE = re.compile(
     re.I,
 )
 # Keys that are NOT identity even though they may sit next to identity fields.
-NEVER_MUTATE = {"name", "suite", "gate", "cmd", "command", "status", "verdict", "note", "tail"}
+NEVER_MUTATE = {
+    "name",
+    "suite",
+    "gate",
+    "cmd",
+    "command",
+    "status",
+    "verdict",
+    "note",
+    "tail",
+}
 
 SUITE_BINDINGS = {
     "head": r"head|commit|sha",
@@ -162,7 +172,9 @@ def _mutate_identity(
     return node
 
 
-def _gates_for(names: list[str], template: dict[str, Any], status: str, exit_code: int) -> list[dict[str, Any]]:
+def _gates_for(
+    names: list[str], template: dict[str, Any], status: str, exit_code: int
+) -> list[dict[str, Any]]:
     gates = []
     for name in names:
         gate = copy.deepcopy(template)
@@ -176,7 +188,9 @@ def _gates_for(names: list[str], template: dict[str, Any], status: str, exit_cod
     return gates
 
 
-def _failed_full_attempt(base: dict[str, Any], markers: dict[str, str] | None = None) -> dict[str, Any]:
+def _failed_full_attempt(
+    base: dict[str, Any], markers: dict[str, str] | None = None
+) -> dict[str, Any]:
     attempt = copy.deepcopy(base)
     template = attempt["gates"][0]
     attempt["gates"] = _gates_for(ROSTER_NAMES, template, "failed", 1)
@@ -256,7 +270,10 @@ def _candidate_suite_lists(roster: Any) -> list[list[dict[str, Any]]]:
         if not all(isinstance(item, dict) for item in node):
             continue
         if all(
-            any(isinstance(value, str) and value in ROSTER_NAMES for value in item.values())
+            any(
+                isinstance(value, str) and value in ROSTER_NAMES
+                for value in item.values()
+            )
             for item in node
         ):
             candidates.append(node)
@@ -274,7 +291,10 @@ def _suite_entries(roster: Any) -> list[dict[str, Any]]:
         bound = sum(
             1
             for item in candidate
-            if all(any(re.search(pattern, key, re.I) for key in item) for pattern in SUITE_BINDINGS.values())
+            if all(
+                any(re.search(pattern, key, re.I) for key in item)
+                for pattern in SUITE_BINDINGS.values()
+            )
         )
         scored.append((bound, len(candidate), candidate))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -290,7 +310,9 @@ def _verdict_values(roster: Any) -> list[str]:
             for key, value in node.items():
                 if re.search(r"attempt|receipt|history|evidence|retention", key, re.I):
                     continue
-                if isinstance(value, str) and re.search(r"verdict|status|result", key, re.I):
+                if isinstance(value, str) and re.search(
+                    r"verdict|status|result", key, re.I
+                ):
                     values.append(value.strip().lower())
                 else:
                     walk(value)
@@ -343,7 +365,9 @@ def test_a_failed_full_run_and_a_differently_configured_subset_retry_are_not_poo
     )
     if roster_path.is_file():
         roster = json.loads(roster_path.read_text(encoding="utf-8"))
-        positives = [value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS]
+        positives = [
+            value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS
+        ]
         _require(
             not positives,
             f"a refused pooling must not record a passed verdict, found {positives}",
@@ -373,7 +397,9 @@ def test_a_complete_run_in_a_different_environment_does_not_pass_the_environment
     )
     if roster_path.is_file():
         roster = json.loads(roster_path.read_text(encoding="utf-8"))
-        positives = [value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS]
+        positives = [
+            value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS
+        ]
         _require(
             not positives,
             f"a refused pooling must not record a passed verdict, found {positives}",
@@ -395,7 +421,9 @@ def test_a_complete_run_with_matching_identity_marks_the_environment_passed(
         f"the roster producer wrote no windows-roster.json:\n{output}",
     )
     roster = json.loads(roster_path.read_text(encoding="utf-8"))
-    positives = [value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS]
+    positives = [
+        value for value in _verdict_values(roster) if value in POSITIVE_VERDICTS
+    ]
     _require(
         bool(positives),
         f"the roster does not mark the environment passed: {json.dumps(roster)}",
@@ -407,13 +435,22 @@ def test_the_roster_binds_every_suite_to_its_evidence(
 ) -> None:
     roster_path = tmp_path / "windows-roster.json"
     proc = _produce_roster([attempts["failed"], attempts["complete"]], roster_path)
-    _require(proc.returncode == 0, f"the roster producer refused the complete run:\n{proc.stderr}")
+    _require(
+        proc.returncode == 0,
+        f"the roster producer refused the complete run:\n{proc.stderr}",
+    )
     roster = json.loads(roster_path.read_text(encoding="utf-8"))
     entries = _suite_entries(roster)
-    _require(bool(entries), f"the roster records no suite entries: {json.dumps(roster)}")
+    _require(
+        bool(entries), f"the roster records no suite entries: {json.dumps(roster)}"
+    )
     bound = set()
     for entry in entries:
-        names = [value for value in entry.values() if isinstance(value, str) and value in ROSTER_NAMES]
+        names = [
+            value
+            for value in entry.values()
+            if isinstance(value, str) and value in ROSTER_NAMES
+        ]
         suite = names[0]
         bound.add(suite)
         for binding, pattern in SUITE_BINDINGS.items():
@@ -449,7 +486,10 @@ def test_a_partial_roster_promoted_to_full_is_rejected(
 ) -> None:
     roster_path = tmp_path / "windows-roster.json"
     proc = _produce_roster([attempts["failed"], attempts["complete"]], roster_path)
-    _require(proc.returncode == 0, f"the roster producer refused the complete run:\n{proc.stderr}")
+    _require(
+        proc.returncode == 0,
+        f"the roster producer refused the complete run:\n{proc.stderr}",
+    )
     roster = json.loads(roster_path.read_text(encoding="utf-8"))
 
     # Positive control: the complete roster validates.
@@ -481,4 +521,48 @@ def test_a_partial_roster_promoted_to_full_is_rejected(
     _require(
         proc.returncode != 0,
         f"a partial roster presented as full must be rejected (exit {proc.returncode}):\n{proc.stdout}",
+    )
+
+
+def test_a_tampered_retained_attempt_binding_is_rejected(
+    attempts: dict[str, Any], tmp_path: Path
+) -> None:
+    """R20-F1: the full-binding recompute must reject a roster whose suite
+    entries no longer match ANY retained attempt — the earlier guards
+    (pooling, identity, roster length) do not cover these fields, so only a
+    direct tamper discriminates the recompute."""
+    roster_path = tmp_path / "windows-roster.json"
+    proc = _produce_roster([attempts["failed"], attempts["complete"]], roster_path)
+    _require(
+        proc.returncode == 0,
+        f"the roster producer refused the complete run:\n{proc.stderr}",
+    )
+    roster = json.loads(roster_path.read_text(encoding="utf-8"))
+
+    # Positive control: the untouched roster validates.
+    accepted = _run([str(ROSTER_PRODUCER), "--validate", str(roster_path)])
+    _require(
+        accepted.returncode == 0,
+        f"a complete roster must validate (exit {accepted.returncode}):\n{accepted.stdout}{accepted.stderr}",
+    )
+
+    # Tamper ONE attempt-derived binding (selectedCases) on every suite
+    # entry, leaving roster length, completeness markers, attemptId, head,
+    # verdicts and exit codes untouched — the tamper must be invisible to
+    # every guard upstream of the full-binding recompute.
+    mutated = copy.deepcopy(roster)
+    entries = _suite_entries(mutated)
+    _require(
+        bool(entries),
+        f"could not find the suite list in the roster: {json.dumps(roster)}",
+    )
+    for entry in entries:
+        for key in list(entry):
+            if key == "selectedCases":
+                entry[key] = ["TAMPERED-CASE"]
+    tampered_path = _write(tmp_path / "tampered-roster.json", mutated)
+    proc = _run([str(ROSTER_PRODUCER), "--validate", str(tampered_path)])
+    _require(
+        proc.returncode != 0,
+        f"a roster whose selectedCases no longer match any retained attempt must be rejected (exit {proc.returncode}):\n{proc.stdout}{proc.stderr}",
     )

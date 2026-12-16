@@ -87,48 +87,37 @@ function validateRoster(roster, expectedHead) {
       return attemptIds.includes(id);
     });
     if (!candidates.length) fail('the suites' + String.fromCharCode(39) + ' attemptId does not resolve to a retained attempt');
-    const reproduces = (attempt) => {
+    // R3: EVERY derived binding must match the retained attempt — gate
+    // results, head, and the attempt-derived identity/evidence fields.
+    // bindingMismatches is the single comparison source: reproduces() asks
+    // it for emptiness and the refusal path reports its rows verbatim, so
+    // the diagnostics can never diverge from the acceptance predicate.
+    const bindingMismatches = (attempt) => {
       const gates = attempt.gates ?? [];
       const attemptId = attempt.attempt?.id ?? attempt.id;
-      // R3: EVERY derived binding must match the retained attempt — gate
-      // results, head, and the attempt-derived identity/evidence fields.
       // headEvidence derives per attempt the same way the build derives it
       // (identityHeadMarker over the attempt's own identity).
       const attemptHead = identityHeadMarker(identityOf(attempt)) ?? attempt.environment?.commit ?? attempt.attempt?.head;
-      return roster.suites.every(entry => {
+      const evidence = attempt.attempt ?? attempt;
+      const bad = [];
+      for (const entry of roster.suites) {
         const gate = gates.find(g => g.name === entry.suite);
-        if (!gate) return false;
-        const evidence = attempt.attempt ?? attempt;
-        return gate.exitCode === entry.nativeExit
-          && gate.status === entry.verdict
-          && entry.attemptId === attemptId
-          && entry.head === attemptHead
-          && entry.guestImage === evidence.guestImage
-          && JSON.stringify(entry.dependencies ?? {}) === JSON.stringify(attempt.environment?.toolchain ?? {})
-          && JSON.stringify(entry.selectedCases ?? []) === JSON.stringify(evidence.selectedCases ?? [])
-          && JSON.stringify(entry.cleanup ?? {}) === JSON.stringify(evidence.cleanup ?? {});
-      });
+        if (!gate) { bad.push(entry.suite + ':no-gate'); continue; }
+        if (gate.exitCode !== entry.nativeExit) bad.push(entry.suite + '.ec');
+        if (gate.status !== entry.verdict) bad.push(entry.suite + '.st');
+        if (entry.attemptId !== attemptId) bad.push(entry.suite + '.aid');
+        if (entry.head !== attemptHead) bad.push(entry.suite + '.head');
+        if (entry.guestImage !== evidence.guestImage) bad.push(entry.suite + '.gi');
+        if (JSON.stringify(entry.dependencies ?? {}) !== JSON.stringify(attempt.environment?.toolchain ?? {})) bad.push(entry.suite + '.dep');
+        if (JSON.stringify(entry.selectedCases ?? []) !== JSON.stringify(evidence.selectedCases ?? [])) bad.push(entry.suite + '.sc');
+        if (JSON.stringify(entry.cleanup ?? {}) !== JSON.stringify(evidence.cleanup ?? {})) bad.push(entry.suite + '.cl');
+      }
+      return bad;
     };
+    const reproduces = (attempt) => bindingMismatches(attempt).length === 0;
     const anyRep = candidates.some(reproduces);
     if (!anyRep) {
-      const observations = candidates.map(attempt => {
-        const gates = attempt.gates ?? [];
-        const evidence = attempt.attempt ?? attempt;
-        const bad = [];
-        for (const entry of roster.suites) {
-          const gate = gates.find(g => g.name === entry.suite);
-          if (!gate) { bad.push(entry.suite + ':no-gate'); continue; }
-          if (gate.exitCode !== entry.nativeExit) bad.push(entry.suite + '.ec:' + gate.exitCode + '!=' + entry.nativeExit);
-          if (gate.status !== entry.verdict) bad.push(entry.suite + '.st:' + gate.status + '!=' + entry.verdict);
-          if (entry.attemptId !== (attempt.attempt?.id ?? attempt.id)) bad.push(entry.suite + '.aid');
-          if (entry.head !== (identityHeadMarker(identityOf(attempt)) ?? attempt.environment?.commit)) bad.push(entry.suite + '.head');
-          if (entry.guestImage !== evidence.guestImage) bad.push(entry.suite + '.gi');
-          if (JSON.stringify(entry.dependencies ?? null) !== JSON.stringify(attempt.environment?.toolchain ?? null)) bad.push(entry.suite + '.dep');
-          if (JSON.stringify(entry.selectedCases ?? null) !== JSON.stringify(evidence.selectedCases ?? null)) bad.push(entry.suite + '.sc');
-          if (JSON.stringify(entry.cleanup ?? null) !== JSON.stringify(evidence.cleanup ?? null)) bad.push(entry.suite + '.cl');
-        }
-        return bad;
-      });
+      const observations = candidates.map(attempt => bindingMismatches(attempt));
       fail('no retained attempt reproduces the positive suite bindings; observations: ' + JSON.stringify(observations).slice(0, 1200));
     }
   }
