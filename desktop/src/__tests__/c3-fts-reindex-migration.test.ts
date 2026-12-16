@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../../main/backend/store/sqlite-store.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
+import { dropV7DocumentGenerations } from './fixtures/drop-v7-document-generations.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -91,6 +92,7 @@ describe('c3 E-AC7: the v5 re-index migration (issue #281)', () => {
     for (const row of identityRows) {
       rdb.prepare('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(row.id, row.text);
     }
+    dropV7DocumentGenerations(rdb);
     rdb.exec('ALTER TABLE chunks DROP COLUMN page_number');
     rdb.prepare("UPDATE meta SET value = '4' WHERE key = 'schema_version'").run();
     // Snap the identity tables pre-migration.
@@ -177,6 +179,7 @@ describe('c3 E-AC7: the v5 re-index migration (issue #281)', () => {
     for (const row of identityRows) {
       rdb.prepare('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(row.id, row.text);
     }
+    dropV7DocumentGenerations(rdb);
     rdb.exec('ALTER TABLE chunks DROP COLUMN page_number');
     rdb.prepare("UPDATE meta SET value = '4' WHERE key = 'schema_version'").run();
     const preChunks = rdb.prepare('SELECT id, text, content_hash FROM chunks ORDER BY rowid').all();

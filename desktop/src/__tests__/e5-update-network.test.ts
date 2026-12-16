@@ -117,14 +117,13 @@ describe('e5 network hardening (review F-011/F-012/F-013)', () => {
   it('fetchSignedFeed derives the sibling from the configured URL before redirects', async () => {
     installFetchMock();
     const configured = 'https://example.invalid/releases/pack-feed.json?channel=stable#preview';
-    const feedUrl = 'https://example.invalid/releases/pack-feed.json?channel=stable';
     const signatureUrl = 'https://example.invalid/releases/pack-feed.json.sig?channel=stable';
     const redirectedFeedUrl = 'https://cdn.example.invalid/asset/opaque-feed';
     const feedBytes = Buffer.from('{"schema_version":1,"packs":[]}', 'utf8');
     const signatureBytes = Buffer.from('{"algorithm":"ed25519","key_id":"test","value":""}', 'utf8');
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
-      if (url === feedUrl) {
+      if (url === configured) {
         return new Response(null, { status: 302, headers: { location: redirectedFeedUrl } });
       }
       if (url === redirectedFeedUrl) return new Response(feedBytes);
@@ -138,7 +137,7 @@ describe('e5 network hardening (review F-011/F-012/F-013)', () => {
     expect(Buffer.from(result.signatureBytes)).toEqual(signatureBytes);
     expect(fetchMock).toHaveBeenCalledTimes(3);
     const requested = fetchMock.mock.calls.map(([input]) => String(input));
-    expect(requested).toEqual(expect.arrayContaining([feedUrl, redirectedFeedUrl, signatureUrl]));
+    expect(requested).toEqual(expect.arrayContaining([configured, redirectedFeedUrl, signatureUrl]));
   });
 
   it('fetchFeedText caps the body at 5 MiB (content-length pre-rejection)', async () => {

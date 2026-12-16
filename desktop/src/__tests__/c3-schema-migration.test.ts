@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { EmbeddingSurface } from '../../main/backend/ingest/embedder.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
+import { dropV7DocumentGenerations } from './fixtures/drop-v7-document-generations.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -346,6 +347,7 @@ async function seedV3Store(
       insertFts.run(chunk.id, chunk.text);
       insertEmbedding.run(chunk.id, JSON.stringify(chunk.vector));
     }
+    dropV7DocumentGenerations(db);
     db.exec('DROP TABLE doc_claims');
     db.prepare("DELETE FROM meta WHERE key = 'doc_claims_reconciled'").run();
     db.exec('ALTER TABLE chunks DROP COLUMN page_number');
@@ -551,6 +553,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
+      dropV7DocumentGenerations(db);
       // Direct v4 construction: the schema DDL already created doc_claims
       // (contracts/store.schema.sql), so only the backfill rows + the pending
       // stamp + the version dial-back are needed (mirrors migrateV3ToV4's

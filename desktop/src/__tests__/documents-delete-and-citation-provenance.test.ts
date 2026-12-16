@@ -11,6 +11,7 @@ import { IngestPipeline } from '../../main/backend/ingest/pipeline.js';
 import { DEFAULT_INGEST_CONFIG } from '../../main/backend/ingest/config.js';
 import { createRetrievalSurface } from '../../main/backend/retrieval/hybrid.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
+import { dropV7DocumentGenerations } from './fixtures/drop-v7-document-generations.js';
 
 const itReal = nativeDepsIt('documents-delete-and-citation-provenance');
 const token = 'document-provenance-test';
@@ -53,7 +54,7 @@ describe('document provenance and deletion', () => {
     let server: ReturnType<typeof createBackendServer> | undefined;
     try {
       expect(store.schemaVersion).toBe(7);
-      expect((await pipeline.ingestFile({ name: 'two-pages.pdf', data: pdf() })).success).toBe(true);
+      expect(await pipeline.ingestFile({ name: 'two-pages.pdf', data: pdf() })).toMatchObject({ success: true });
       expect((await pipeline.ingestFile({ name: 'other.txt', data: Buffer.from('Unrelated surviving notes about badgers.') })).success).toBe(true);
       const db = store.db;
       const doc = db.prepare("SELECT id FROM docs WHERE path = 'two-pages.pdf'").get() as { id: string };
@@ -130,6 +131,7 @@ describe('document provenance and deletion', () => {
       chunkIds = store.db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(docId) as Array<{ id: string }>;
       expect(chunkIds.length).toBeGreaterThan(0);
       // Reconstruct the v5 shape from the current schema, retaining real data.
+      dropV7DocumentGenerations(store.db);
       const columns = store.db.prepare('PRAGMA table_info(chunks)').all() as Array<{ name: string }>;
       if (columns.some((column) => column.name === 'page_number')) store.db.exec('ALTER TABLE chunks DROP COLUMN page_number');
       store.db.prepare("UPDATE meta SET value = '5' WHERE key = 'schema_version'").run();
