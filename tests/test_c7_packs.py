@@ -134,7 +134,7 @@ def test_packs_install_refuses_non_zip_and_guard_violations(client, tmp_path):
         "/packs/install",
         files={"file": ("pack.txt", b"not a zip", "application/octet-stream")},
     )
-    assert response.status_code == 409
+    assert response.status_code == 400
 
     # Zip without a root manifest.
     buffer = io.BytesIO()

@@ -274,6 +274,32 @@ def test_missing_optional_link_index_does_not_block_slide_pin(tmp_path):
     assert evidence[0].source == "training-a/slides/slide-1-step.json"
 
 
+def test_oversized_unrelated_legacy_manifest_keeps_explicit_slide(tmp_path, monkeypatch):
+    monkeypatch.setattr("pinned_slide._MAX_LEGACY_PACK_MANIFEST_BYTES", 256)
+    slide = _chunk(
+        doc_id="shared-slide-doc",
+        source="training-a/slides/slide-1-step.json",
+        pack_id="training-a",
+        version="1.0.0",
+    )
+    install_path = tmp_path / "legacy-sop"
+    _write_manifest(install_path, pack_id="legacy-sop")
+    manifest = install_path / "pack.json"
+    manifest.write_bytes(manifest.read_bytes() + b" " * 256)
+    row = _pack_row("legacy-sop", "1.0.0", "user", {}, install_path=install_path)
+    manager = _PackManager(
+        [_slide_row(), row],
+        _Store(by_doc_id={"shared-slide-doc": [slide]}),
+    )
+
+    evidence = resolve_pinned_slide(manager, "step", "training-a")
+    assert [chunk.source for chunk in evidence] == [
+        "training-a/slides/slide-1-step.json"
+    ]
+    with pytest.raises(PinnedSlideUnavailable, match="legacy pack manifest exceeds"):
+        resolve_pinned_slide(manager, "step")
+
+
 def test_unclaimed_link_target_is_not_relabelled_as_sop_evidence(tmp_path):
     slide = _chunk(
         doc_id="shared-slide-doc",

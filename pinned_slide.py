@@ -20,12 +20,12 @@ _MAX_LEGACY_PACK_MANIFEST_BYTES = 64 * 1024 * 1024
 _LEGACY_MANIFEST_READ_CHUNK_BYTES = 64 * 1024
 
 
-class _LegacyManifestLimitExceeded(ValueError):
-    """The bounded reader refused an oversized pre-registry manifest."""
-
-
 class PinnedSlideUnavailable(Exception):
     """The requested pin could not be proven against active pack evidence."""
+
+
+class _LegacyManifestLimitExceeded(PinnedSlideUnavailable):
+    """The bounded reader refused an oversized pre-registry manifest."""
 
 
 def _copy_with_pack_claim(
@@ -127,7 +127,7 @@ def _declared_link_index_path(row: Dict[str, Any]) -> Optional[Path]:
                 )
             declared_index_path = index["path"]
     except _LegacyManifestLimitExceeded as error:
-        raise PinnedSlideUnavailable(
+        raise _LegacyManifestLimitExceeded(
             "legacy pack manifest exceeds link lookup limits; reinstall the pack "
             "to refresh its registry metadata"
         ) from error
@@ -223,7 +223,14 @@ def _resolve_pinned_slide_locked(
 
     link_rows: List[Tuple[float, int, str, Dict[str, Any]]] = []
     for row in active_doc_rows:
-        declared_index_path = _declared_link_index_path(row)
+        try:
+            declared_index_path = _declared_link_index_path(row)
+        except _LegacyManifestLimitExceeded:
+            if pack_id is None:
+                raise
+            # The explicit training pack proves the slide, but this legacy
+            # pack prevents a complete ranking of the linked SOP evidence.
+            return slide_chunks
         index_path = declared_index_path or Path(row["install_path"]) / "index.sqlite"
         if index_path.is_symlink():
             raise PinnedSlideUnavailable("active document link metadata is unavailable")

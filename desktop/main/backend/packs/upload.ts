@@ -88,15 +88,20 @@ export async function stagePackUpload(
 
     parser.on('file', (fieldName, file, info) => {
       partCount += 1;
-      if (partCount !== 1 || fieldName !== 'file' || info.filename.length === 0) {
-        fail(new PackUploadError('multipart pack upload must contain exactly one named `file` part'));
+      const discard = (error: PackUploadError): void => {
+        fail(error);
+        // Busboy can fail an active part when the enclosing request stops.
+        file.on('error', () => undefined);
         file.resume();
+      };
+      const suppliedName = info.filename;
+      if (partCount !== 1 || fieldName !== 'file' || typeof suppliedName !== 'string' || suppliedName.length === 0) {
+        discard(new PackUploadError('multipart pack upload must contain exactly one named `file` part'));
         return;
       }
-      const safeName = path.basename(info.filename.replaceAll('\\', '/'));
+      const safeName = path.basename(suppliedName.replaceAll('\\', '/'));
       if (!safeName.toLowerCase().endsWith('.zip')) {
-        fail(new PackUploadError('pack install accepts .zip archives only', 400));
-        file.resume();
+        discard(new PackUploadError('pack install accepts .zip archives only', 400));
         return;
       }
       filename = safeName;
@@ -132,6 +137,8 @@ export async function stagePackUpload(
 
     const parseDone = new Promise<void>((resolve, reject) => {
       const stop = (error: PackUploadError): void => {
+        if (stopParsing === null) return;
+        stopParsing = null;
         request.unpipe(totalLimit);
         totalLimit.unpipe(parser);
         request.pause();
@@ -140,7 +147,7 @@ export async function stagePackUpload(
       };
       stopParsing = stop;
       parser.once('close', resolve);
-      parser.once('error', () => stop(new PackUploadError('malformed multipart pack upload')));
+      parser.on('error', () => stop(new PackUploadError('malformed multipart pack upload')));
       totalLimit.once('error', (error: unknown) => {
         stop(error instanceof PackUploadError ? error : new PackUploadError('multipart request exceeds its size cap', 413));
       });
