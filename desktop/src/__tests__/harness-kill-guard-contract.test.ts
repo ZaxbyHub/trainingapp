@@ -118,17 +118,19 @@ describe('harness kill-guard contract (issue #216 AC1)', () => {
     });
   }
 
-  it('harness-kill-guard: raw taskkill sites are confined to the wrapper and packaged-smoke across the tracked harness trees', () => {
+  it('harness-kill-guard: raw taskkill sites are confined to the wrapper, packaged-smoke and the guest qualifier across the tracked harness trees', () => {
     // Census scope (plan-critic R1 finding 3; tightened at PR #220 review
-    // PRR-008): git-tracked files under bench/, desktop/, web_ui/ AND scripts/
-    // — never trace docs, never .worktrees/ stale copies. The wrapper itself
-    // (scripts/kill-guard.mjs) and the packaged-smoke batch's shipped site are
-    // the two ALLOWED raw sites; any other hit is an offender.
+    // PRR-008; PR #457 added the guest qualifier's reviewed sites): git-tracked
+    // files under bench/, desktop/, web_ui/ AND scripts/ — never trace docs,
+    // never .worktrees/ stale copies. The wrapper itself (scripts/kill-guard.mjs),
+    // the packaged-smoke batch's shipped site, and the guest qualifier's
+    // process-tree termination sites (its job-object driver kills the trees it
+    // launched) are the ALLOWED raw sites; any other hit is an offender.
     const listed = execFileSync('git', ['ls-files', 'bench', 'desktop', 'web_ui', 'scripts'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
     });
-    const allowed = ['desktop/scripts/packaged-smoke.mjs', 'scripts/kill-guard.mjs'];
+    const allowed = ['desktop/scripts/packaged-smoke.mjs', 'scripts/kill-guard.mjs', 'scripts/qualify-portable-guest.mjs'];
     const offenders: string[] = [];
     for (const rel of listed.split(/\r?\n/)) {
       if (rel === '') continue;
