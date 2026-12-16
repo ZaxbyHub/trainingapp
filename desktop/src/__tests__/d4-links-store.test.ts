@@ -286,7 +286,7 @@ describe('d4 links runtime maintenance (issue #80)', () => {
 describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
   itReal('upgrades a v1 store: reserved links shape gains pack_id/rank/computed_at', async () => {
     const { openStore, migrate, CURRENT_SCHEMA_VERSION } = await loadModules();
-    expect(CURRENT_SCHEMA_VERSION).toBe(6);
+    expect(CURRENT_SCHEMA_VERSION).toBe(7);
     const dbPath = makeTempDbPath();
     const store = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
@@ -305,9 +305,9 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
     // Re-open runs the ladder via openStore's migrate call.
     const upgraded = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
-      expect(upgraded.schemaVersion).toBe(6);
+      expect(upgraded.schemaVersion).toBe(7);
       const version = upgraded.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as Row;
-      expect(version.value).toBe('6');
+      expect(version.value).toBe('7');
       const columns = upgraded.db.prepare('PRAGMA table_info(links)').all() as Array<Row>;
       const names = columns.map((c) => c.name).sort();
       expect(names).toEqual(['chunk_id', 'computed_at', 'pack_id', 'rank', 'score', 'slide_id']);

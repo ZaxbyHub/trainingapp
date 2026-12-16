@@ -203,13 +203,24 @@ function signedFeedDocument(
 describe('e5 runUpdateCheck refusal branch + verified app diff (issue #88)', () => {
   it('routes an untrusted winning entry to refused, never to candidates', async () => {
     const untrusted = makeTrusted();
+    const trustedFeedKey = makeTrusted();
     const feed = signedFeedDocument(untrusted.privateKey, untrusted.keys[0]?.key_id ?? 'untrusted');
-    const fetchFeed = vi.fn(async () => JSON.stringify(feed));
+    const feedBytes = Buffer.from(JSON.stringify(feed), 'utf8');
+    const signatureBytes = Buffer.from(JSON.stringify({
+      algorithm: 'ed25519',
+      key_id: trustedFeedKey.keys[0]!.key_id,
+      value: sign(
+        null,
+        Buffer.concat([Buffer.from('TrainingApp pack feed v1\n', 'ascii'), feedBytes]),
+        trustedFeedKey.privateKey,
+      ).toString('base64'),
+    }), 'utf8');
+    const fetchFeed = vi.fn(async () => ({ feedBytes, signatureBytes }));
     const outcome = await runUpdateCheck(
       { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
       [{ packId: 'bundled-min', version: '1.0.0' }],
       { fetchFeed },
-      makeTrusted().keys, // a DIFFERENT keypair: the signature must not verify
+      trustedFeedKey.keys,
     );
     expect(outcome.skipped).toBe(false);
     if (outcome.skipped) throw new Error('expected a live check');

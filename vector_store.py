@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
@@ -60,6 +61,21 @@ logger = logging.getLogger(__name__)
 
 # Module-level lock for ChromaDB operations to prevent concurrent read-write race conditions
 _chroma_lock = threading.RLock()
+
+
+def _is_canonical_uuid4(value: Any) -> bool:
+    """Return whether value is a canonical lowercase RFC 4122 UUID v4."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        return False
+    return (
+        str(parsed) == value
+        and parsed.version == 4
+        and parsed.variant == uuid.RFC_4122
+    )
 
 
 class PendingDocumentDeleteError(ValueError):
@@ -545,6 +561,9 @@ class VectorStore:
 
         self._load_metadata()
         self._lock = threading.RLock()
+        if self._metadata_needs_save:
+            self._save_metadata()
+            self._metadata_needs_save = False
         self._bm25_needs_rebuild = self.metadata.get("chunk_count", 0) > 0
 
         self.metadata["chunk_count"] = self._safe_collection_count()
@@ -674,25 +693,42 @@ class VectorStore:
                 self._bm25_needs_rebuild = False
 
     def _load_metadata(self):
-        """Load store metadata from disk."""
+        """Load and durably backfill generation metadata for stored rows."""
         metadata_path = self.db_path / self.METADATA_FILE
         if metadata_path.exists():
-            with open(metadata_path, "r") as f:
+            with open(metadata_path, "r", encoding="utf-8") as f:
                 self.metadata = json.load(f)
         else:
             self.metadata = {"document_count": 0, "chunk_count": 0, "documents": {}}
 
-        # Migrate legacy entries that lack new-style fields
-        for key, entry in list(self.metadata.get("documents", {}).items()):
-            if isinstance(entry, dict) and "source_display" not in entry:
-                # Old-style entry — the key IS the source/basename
-                self.metadata["documents"][key] = {
+        self._metadata_needs_save = False
+        documents = self.metadata.get("documents", {})
+        if not isinstance(documents, dict):
+            return
+
+        for key, entry in list(documents.items()):
+            if not isinstance(entry, dict):
+                # Unknown legacy values cannot safely be mapped to a document
+                # incarnation. They remain unavailable for token-bound deletion.
+                continue
+            if "source_display" not in entry:
+                # Old-style entry — the key IS the source/basename. Preserve an
+                # already stored generation if a partial migration left one.
+                migrated = {
                     "doc_id": key,
                     "source_display": key,
                     "source_path": key,
                     "chunks": entry.get("chunks", 0),
                     "added_at": entry.get("added_at", ""),
                 }
+                if "generation" in entry:
+                    migrated["generation"] = entry["generation"]
+                documents[key] = migrated
+                entry = migrated
+                self._metadata_needs_save = True
+            if not _is_canonical_uuid4(entry.get("generation")):
+                entry["generation"] = str(uuid.uuid4())
+                self._metadata_needs_save = True
 
     def _save_metadata(self):
         """Atomically replace the on-disk store metadata document."""
@@ -815,6 +851,8 @@ class VectorStore:
         # Phase 3: Write to ChromaDB + BM25 INSIDE _chroma_lock (atomic)
         added = 0
         added_chunks: List[DocumentChunk] = []
+        added_chunk_ids: List[str] = []
+        bm25_error: Optional[Exception] = None
         embedding_idx = 0
 
         with _chroma_lock:
@@ -854,6 +892,21 @@ class VectorStore:
                         "Cannot ingest pack chunks while an exact user deletion "
                         f"is pending: {sorted(blocked_pack_keys)}"
                     )
+                documents_metadata = self.metadata["documents"]
+                previous_document_entries = {
+                    key: (
+                        key in documents_metadata,
+                        dict(documents_metadata[key])
+                        if isinstance(documents_metadata.get(key), dict)
+                        else documents_metadata.get(key),
+                    )
+                    for key in doc_keys
+                }
+                previous_metadata_counts = {
+                    key: (key in self.metadata, self.metadata.get(key))
+                    for key in ("document_count", "chunk_count")
+                }
+                pre_rotated_generations = {}
                 if chunks and all(
                     isinstance(meta_key, str) and meta_key in blocked_doc_keys
                     for meta_key in (
@@ -893,18 +946,53 @@ class VectorStore:
                     ]
 
                     if new_indices:
+                        batch_chunks = chunks[
+                            batch_idx * chunk_batch_size : batch_idx * chunk_batch_size
+                            + len(texts)
+                        ]
+                        keys_to_rotate = {
+                            key
+                            for key in (
+                                self._ingest_doc_key(metadatas[j])
+                                for j in new_indices
+                            )
+                            if isinstance(key, str)
+                        }
+                        rotation_snapshots = {}
+                        for key in keys_to_rotate:
+                            entry = documents_metadata.get(key)
+                            if (
+                                key not in pre_rotated_generations
+                                and isinstance(entry, dict)
+                                and _is_canonical_uuid4(entry.get("generation"))
+                            ):
+                                rotation_snapshots[key] = dict(entry)
+                                generation = str(uuid.uuid4())
+                                entry["generation"] = generation
+                                pre_rotated_generations[key] = generation
+                        if rotation_snapshots:
+                            try:
+                                # Invalidate the selected generation before any
+                                # new chunk for that existing row can be committed.
+                                self._save_metadata()
+                            except Exception as error:
+                                for key, previous_entry in rotation_snapshots.items():
+                                    documents_metadata[key] = previous_entry
+                                    pre_rotated_generations.pop(key, None)
+                                logger.warning(
+                                    "add_chunks: could not persist pre-write generations: %s",
+                                    error,
+                                )
+                                raise
                         self.collection.add(
                             embeddings=[batch_embeddings[j] for j in new_indices],
                             documents=[texts[j] for j in new_indices],
                             ids=[ids[j] for j in new_indices],
                             metadatas=[metadatas[j] for j in new_indices],
                         )
+                        added_chunk_ids.extend(ids[j] for j in new_indices)
                         added += len(new_indices)
                         # Map back to original DocumentChunk objects
-                        batch_chunks = chunks[
-                            batch_idx * chunk_batch_size : batch_idx * chunk_batch_size
-                            + len(texts)
-                        ]
                         added_chunks.extend([batch_chunks[j] for j in new_indices])
 
                     logger.info(
@@ -913,21 +1001,44 @@ class VectorStore:
                         len(chunks),
                     )
 
-                # Update BM25 index with newly added chunks
-                if added > 0:
-                    if not self.bm25_index:
-                        self.bm25_index = BM25Index()
-                    self.bm25_index.add_documents(
-                        added_chunks, rebuild_index=rebuild_index
+                added_doc_keys = {
+                    key
+                    for key in (
+                        getattr(chunk, "doc_id", None) or chunk.source
+                        for chunk in added_chunks
                     )
+                    if isinstance(key, str)
+                }
+
+                # Chroma is the content source of truth. Preserve a committed
+                # generation even if the in-memory keyword index needs rebuild.
+                if added > 0:
+                    try:
+                        if not self.bm25_index:
+                            self.bm25_index = BM25Index()
+                        self.bm25_index.add_documents(
+                            added_chunks, rebuild_index=rebuild_index
+                        )
+                    except Exception as error:
+                        self._bm25_needs_rebuild = True
+                        bm25_error = error
+                        logger.warning(
+                            "BM25 update after chunk addition failed; flagging rebuild: %s",
+                            error,
+                        )
+
+                # A row with any newly committed chunks is a new selected
+                # incarnation. A content-dedupe no-op keeps its generation.
+                generation_updated_keys = set()
 
                 # Update metadata with doc_id-aware entries
                 for chunk in chunks:
                     meta_key = getattr(chunk, "doc_id", None) or chunk.source
                     if isinstance(meta_key, str) and meta_key in blocked_doc_keys:
                         continue
-                    if meta_key not in self.metadata["documents"]:
-                        self.metadata["documents"][meta_key] = {
+                    entry = self.metadata["documents"].get(meta_key)
+                    if not isinstance(entry, dict):
+                        entry = {
                             "doc_id": getattr(chunk, "doc_id", None) or chunk.source,
                             "source_display": chunk.source,
                             "source_path": getattr(chunk, "source_path", None)
@@ -938,17 +1049,86 @@ class VectorStore:
                                 if Path(chunk.source).exists()
                                 else ""
                             ),
+                            "generation": str(uuid.uuid4()),
                         }
-                    self.metadata["documents"][meta_key]["chunks"] = max(
-                        self.metadata["documents"][meta_key]["chunks"],
-                        chunk.chunk_index + 1,
+                        self.metadata["documents"][meta_key] = entry
+                        generation_updated_keys.add(meta_key)
+                    elif not _is_canonical_uuid4(entry.get("generation")):
+                        # Repair an unprovable legacy value at the point this
+                        # stored row is first admitted to the document surface.
+                        entry["generation"] = str(uuid.uuid4())
+                        generation_updated_keys.add(meta_key)
+                    elif (
+                        meta_key in added_doc_keys
+                        and meta_key not in pre_rotated_generations
+                        and meta_key not in generation_updated_keys
+                    ):
+                        entry["generation"] = str(uuid.uuid4())
+                        generation_updated_keys.add(meta_key)
+                    entry["chunks"] = max(
+                        entry.get("chunks", 0), chunk.chunk_index + 1
                     )
 
                 self.metadata["document_count"] = len(self.metadata["documents"])
                 self.metadata["chunk_count"] = self.collection.count()
+                try:
+                    # Publish the new incarnation only after its generation is
+                    # durable, while both writer locks still exclude readers.
+                    self._save_metadata()
+                except Exception as error:
+                    for key, (was_present, old_entry) in previous_document_entries.items():
+                        if was_present:
+                            documents_metadata[key] = old_entry
+                        else:
+                            documents_metadata.pop(key, None)
+                    for key, generation in pre_rotated_generations.items():
+                        entry = documents_metadata.get(key)
+                        if isinstance(entry, dict):
+                            # Keep the already durable token; restoring the old
+                            # token would make changed content deletable by stale UI.
+                            entry["generation"] = generation
+                    for key, (was_present, old_value) in previous_metadata_counts.items():
+                        if was_present:
+                            self.metadata[key] = old_value
+                        else:
+                            self.metadata.pop(key, None)
+                    try:
+                        if added_chunk_ids:
+                            self.collection.delete(ids=added_chunk_ids)
+                            remaining_ids = (
+                                self.collection.get(ids=added_chunk_ids).get("ids") or []
+                            )
+                            if remaining_ids:
+                                raise RuntimeError(
+                                    "new chunks remained after exact rollback"
+                                )
+                            self._bm25_needs_rebuild = True
+                    except Exception as rollback_error:
+                        self._bm25_needs_rebuild = True
+                        for key in added_doc_keys:
+                            entry = documents_metadata.get(key)
+                            if isinstance(entry, dict):
+                                entry.pop("generation", None)
+                        try:
+                            self._save_metadata()
+                        except Exception as unavailable_error:
+                            logger.error(
+                                "add_chunks: could not persist fail-closed generation state: %s",
+                                unavailable_error,
+                            )
+                        logger.error(
+                            "add_chunks: exact Chroma rollback failed after metadata save failure: %s",
+                            rollback_error,
+                        )
+                    logger.warning(
+                        "add_chunks: could not persist document generations: %s",
+                        error,
+                    )
+                    raise
 
-        self._save_metadata()
 
+        if bm25_error is not None:
+            raise bm25_error
         return added
 
     def add_chunks_with_embeddings(
@@ -2228,11 +2408,7 @@ class VectorStore:
     def get_all_documents(
         self, pack_claimed_doc_ids: Optional[Set[str]] = None
     ) -> List[Dict[str, Any]]:
-        """Return metadata for all ingested documents.
-
-        Returns list of dicts with: id, source_display, source_path, chunks, added_at.
-        Handles both new-style entries (keyed by doc_id) and old-style (keyed by source).
-        """
+        """Return document metadata and any durably stored generation token."""
         claimed = pack_claimed_doc_ids or set()
         with _chroma_lock:
             with self._lock:
@@ -2240,6 +2416,8 @@ class VectorStore:
                 for key, entry in self.metadata.get("documents", {}).items():
                     if isinstance(entry, dict):
                         doc_id = entry.get("doc_id")
+                        generation = entry.get("generation")
+                        valid_generation = _is_canonical_uuid4(generation)
                         result.append(
                             {
                                 "id": doc_id or key,
@@ -2248,15 +2426,17 @@ class VectorStore:
                                 "source_path": entry.get("source_path", key),
                                 "chunks": entry.get("chunks", 0),
                                 "added_at": entry.get("added_at", ""),
+                                **({"generation": generation} if valid_generation else {}),
                                 "can_delete": bool(
-                                    doc_id not in claimed
+                                    valid_generation
+                                    and doc_id not in claimed
                                     and not entry.get("pack_id")
                                     and not entry.get("pack_version")
                                 ),
                             }
                         )
                     else:
-                        # Legacy scalar value — shouldn't happen, but be defensive
+                        # An unknown legacy value has no safely recoverable generation.
                         result.append(
                             {
                                 "id": key,
@@ -2265,10 +2445,100 @@ class VectorStore:
                                 "chunks": 0,
                                 "added_at": "",
                                 "doc_id": None,
-                                "can_delete": key not in claimed,
+                                "can_delete": False,
                             }
                         )
                 return result
+
+    def _legacy_pending_marker_status_locked(
+        self, key: str, entry: Any, doc_id: str, marker: Dict[str, Any]
+    ) -> str:
+        """Prove an old marker still describes the current row before adoption."""
+        if not isinstance(entry, dict) or entry.get("doc_id") not in (None, doc_id):
+            return "ambiguous"
+        if (
+            marker.get("key") != key
+            or marker.get("doc_id") != doc_id
+            or marker.get("identity") not in ("doc_id", "legacy_source")
+        ):
+            return "ambiguous"
+        expected_display = entry.get("source_display", key)
+        expected_path = entry.get("source_path", expected_display)
+        if (
+            not isinstance(expected_display, str)
+            or marker.get("source_display") != expected_display
+            or marker.get("source_path") != expected_path
+        ):
+            return "ambiguous"
+        chunk_ids = marker.get("chunk_ids")
+        if (
+            not isinstance(chunk_ids, list)
+            or not chunk_ids
+            or any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids)
+            or len(set(chunk_ids)) != len(chunk_ids)
+        ):
+            return "ambiguous"
+        try:
+            fetched = self.collection.get(ids=chunk_ids, include=["metadatas"])
+        except Exception as error:
+            logger.warning(
+                "delete_user_document: legacy marker lookup failed: %s", error
+            )
+            return "failed"
+        existing_ids = list(fetched.get("ids") or [])
+        metadatas = list(fetched.get("metadatas") or [])
+        chunk_id_set = set(chunk_ids)
+        if (
+            not existing_ids
+            or len(existing_ids) != len(metadatas)
+            or any(chunk_id not in chunk_id_set for chunk_id in existing_ids)
+        ):
+            return "ambiguous"
+        where = (
+            {"doc_id": doc_id}
+            if marker["identity"] == "doc_id"
+            else {"source": expected_display}
+        )
+        try:
+            current = self.collection.get(where=where, include=["metadatas"])
+        except Exception as error:
+            logger.warning(
+                "delete_user_document: current legacy row lookup failed: %s", error
+            )
+            return "failed"
+        current_ids = set(current.get("ids") or [])
+        current_metas = list(current.get("metadatas") or [])
+        if (
+            not current_ids
+            or len(current_ids) != len(current_metas)
+            or not current_ids.issubset(chunk_id_set)
+        ):
+            return "ambiguous"
+        for metadata in current_metas:
+            if not isinstance(metadata, dict):
+                return "ambiguous"
+            if marker["identity"] == "doc_id":
+                if metadata.get("doc_id") != doc_id:
+                    return "ambiguous"
+            elif metadata.get("doc_id"):
+                return "ambiguous"
+        for metadata in metadatas:
+            if not isinstance(metadata, dict):
+                return "ambiguous"
+            if (
+                metadata.get("pack_id")
+                or metadata.get("pack_version")
+                or metadata.get("pack_published_at")
+                or metadata.get("source") != expected_display
+                or metadata.get("source_path") not in (None, expected_path)
+            ):
+                return "ambiguous"
+            if marker["identity"] == "doc_id":
+                if metadata.get("doc_id") != doc_id:
+                    return "ambiguous"
+            elif metadata.get("doc_id"):
+                return "ambiguous"
+        return "matched"
 
     def _resume_pending_user_delete_locked(
         self, key: str, doc_id: str, marker: Dict[str, Any]
@@ -2278,7 +2548,12 @@ class VectorStore:
         if not isinstance(documents, dict) or key not in documents:
             return "ambiguous"
         entry = documents[key]
-        if isinstance(entry, dict) and entry.get("doc_id") not in (None, doc_id):
+        if (
+            not isinstance(entry, dict)
+            or entry.get("doc_id") not in (None, doc_id)
+            or not _is_canonical_uuid4(marker.get("generation"))
+            or entry.get("generation") != marker.get("generation")
+        ):
             return "ambiguous"
 
         if (
@@ -2396,15 +2671,25 @@ class VectorStore:
         return "deleted"
 
     def _delete_user_document_entry_locked(
-        self, key: str, entry: Any, doc_id: str
+        self, key: str, entry: Any, doc_id: str, generation: str
     ) -> str:
         """Delete a selected user entry by exact identity with durable recovery.
 
         The caller holds ``_chroma_lock`` and ``self._lock``. Lifecycle callers
         retain ``delete_document`` and its legacy basename/source fallback.
         """
-        if not isinstance(doc_id, str) or not doc_id:
+        if (
+            not isinstance(doc_id, str)
+            or not doc_id
+            or not isinstance(entry, dict)
+            or not _is_canonical_uuid4(generation)
+        ):
             return "ambiguous"
+        current_generation = entry.get("generation")
+        if not _is_canonical_uuid4(current_generation):
+            return "ambiguous"
+        if generation != current_generation:
+            return "stale"
 
         pending_deletes = self.metadata.get("pending_user_deletes", {})
         if not isinstance(pending_deletes, dict):
@@ -2414,6 +2699,33 @@ class VectorStore:
             if not isinstance(marker, dict):
                 return "ambiguous"
             if marker.get("key") != key or marker.get("doc_id") != doc_id:
+                return "ambiguous"
+            marker_generation = marker.get("generation")
+            if marker_generation is None:
+                status = self._legacy_pending_marker_status_locked(
+                    key, entry, doc_id, marker
+                )
+                if status != "matched":
+                    return status
+                adopted_marker = dict(marker)
+                adopted_marker["generation"] = current_generation
+                pending_deletes[key] = adopted_marker
+                self.metadata["pending_user_deletes"] = pending_deletes
+                try:
+                    self._save_metadata()
+                except Exception as error:
+                    pending_deletes[key] = marker
+                    logger.warning(
+                        "delete_user_document: legacy marker adoption failed for %r: %s",
+                        doc_id,
+                        error,
+                    )
+                    return "failed"
+                marker = adopted_marker
+            elif (
+                not _is_canonical_uuid4(marker_generation)
+                or marker_generation != current_generation
+            ):
                 return "ambiguous"
             return self._resume_pending_user_delete_locked(key, doc_id, marker)
 
@@ -2524,6 +2836,7 @@ class VectorStore:
         marker = {
             "key": key,
             "doc_id": doc_id,
+            "generation": current_generation,
             "identity": identity,
             "source_display": source_display,
             "source_path": source_path,
@@ -2550,11 +2863,11 @@ class VectorStore:
         return self._resume_pending_user_delete_locked(key, doc_id, marker)
 
     def delete_user_document(
-        self, reference: str, pack_claimed_doc_ids: Set[str]
+        self, reference: str, generation: str, pack_claimed_doc_ids: Set[str]
     ) -> str:
         """Delete one exact user document reference under the store write lock.
 
-        Returns ``deleted``, ``missing``, ``ambiguous``, ``protected``, or
+        Returns ``deleted``, ``missing``, ``stale``, ``ambiguous``, ``protected``, or
         ``failed``. Unlike the lifecycle delete_document method, this boundary
         never falls back to basename matching or pack-keyed chunk deletion.
         """
@@ -2595,7 +2908,9 @@ class VectorStore:
                     return "protected"
                 # Resolve and remove the same row without the lifecycle API's
                 # source/basename expansion semantics.
-                return self._delete_user_document_entry_locked(key, entry, doc_id)
+                return self._delete_user_document_entry_locked(
+                    key, entry, doc_id, generation
+                )
 
 
 if __name__ == "__main__":

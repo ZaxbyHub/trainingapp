@@ -275,6 +275,20 @@ describe('DocumentList', () => {
       expect(mockOnDelete).toHaveBeenCalledWith('doc-123');
     });
 
+    it('confirms the generation selected before the listing refreshed', () => {
+      const selectedGeneration = '96eb1849-afbf-47fe-9895-4a57a225454b';
+      const replacementGeneration = '6e43fa62-f883-44ab-874d-ad40856acefe';
+      const onDelete = vi.fn();
+      const entry = createDocument({ fileName: 'notes.pdf', serverDocId: 'stable-id', serverGeneration: selectedGeneration });
+      const { rerender } = render(<DocumentList documents={[entry]} onDelete={onDelete} deletingId={null} />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete notes.pdf' }));
+      rerender(<DocumentList documents={[{ ...entry, serverGeneration: replacementGeneration }]} onDelete={onDelete} deletingId={null} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm delete notes.pdf' }));
+
+      expect(onDelete).toHaveBeenCalledExactlyOnceWith('stable-id', selectedGeneration);
+    });
+
     it('does NOT call onDelete when Cancel is clicked in the confirm step (issue #36)', () => {
       const mockOnDelete = vi.fn();
       const documents = [

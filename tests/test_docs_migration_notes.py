@@ -16,6 +16,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UPDATES = REPO_ROOT / "docs" / "updates.md"
 NOTES = REPO_ROOT / "docs" / "migration-notes.md"
+MIGRATIONS = REPO_ROOT / "desktop" / "main" / "backend" / "store" / "migrate.ts"
 
 # Facts the notes must state (verified by the AC's 'state the v4->v5
 # forward-only fact and the downgrade recipe' clause).
@@ -41,15 +42,13 @@ def test_updates_md_points_at_migration_notes():
 
 def test_notes_state_forward_only_fact():
     text = NOTES.read_text(encoding="utf-8")
-    # The current schema version named as forward-only.
-    assert (
-        re.search(r"schema (?:version is )?\**5\**", text)
-        or "schema version is **5**" in text
-    ), "migration notes must name the current schema version"
+    source = MIGRATIONS.read_text(encoding="utf-8")
+    match = re.search(r"^export const CURRENT_SCHEMA_VERSION = (\d+);$", source, re.MULTILINE)
+    assert match, "the Desktop migration ladder must name the current version"
+    version = match.group(1)
+    assert f"Current live schema: v{version}" in text
     assert "forward-only" in text, "migration notes must state the forward-only fact"
-    assert (
-        "cannot open a v5 store" in text or "cannot read a v5 store" in text
-    ), "migration notes must state that a prior release cannot open a v5 store"
+    assert f"cannot open a v{version} store" in text, "older builds need the pre-upgrade store"
 
 
 def test_notes_state_downgrade_recipe():

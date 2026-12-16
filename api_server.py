@@ -287,6 +287,7 @@ class DocumentInfo(BaseModel):
     chunk_count: int = Field(..., description="Number of chunks for this document")
     doc_id: Optional[str] = None
     can_delete: Optional[bool] = None
+    generation: Optional[str] = None
 
 
 class DocumentsResponse(BaseModel):
@@ -1340,6 +1341,7 @@ async def list_documents(auth: dict = Security(require_auth())):
             chunk_count=doc.get("chunk_count", doc.get("chunks", 0)),
             **({"doc_id": doc["doc_id"]} if doc.get("doc_id") is not None else {}),
             can_delete=(bool(doc.get("can_delete")) if can_check_ownership else False),
+            **({"generation": doc["generation"]} if doc.get("generation") else {}),
         )
         for doc in docs
     ]
@@ -1373,6 +1375,27 @@ def _document_reference_from_request(request: Request, route_id: str) -> str:
     return reference
 
 
+def _document_generation_from_request(request: Request) -> str:
+    """Require exactly one canonical lowercase UUID v4 query token."""
+    values = request.query_params.getlist("generation")
+    if not values:
+        raise HTTPException(status_code=428, detail="Document generation is required")
+    if len(values) != 1:
+        raise HTTPException(status_code=422, detail="Invalid document generation")
+    value = values[0]
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="Invalid document generation") from None
+    if (
+        str(parsed) != value
+        or parsed.version != 4
+        or parsed.variant != uuid.RFC_4122
+    ):
+        raise HTTPException(status_code=422, detail="Invalid document generation")
+    return value
+
+
 @app.delete("/documents/{doc_id:path}")
 async def delete_document(
     doc_id: str, request: Request, auth: dict = Security(require_auth())
@@ -1384,11 +1407,22 @@ async def delete_document(
     manager = pack_manager or getattr(engine, "_shared_pack_manager", None)
     if manager is None:
         raise HTTPException(status_code=503, detail="Document ownership is unavailable")
-    result = await asyncio.to_thread(manager.delete_user_document, reference)
+    generation = _document_generation_from_request(request)
+    result = await asyncio.to_thread(
+        manager.delete_user_document, reference, generation
+    )
     if result == "deleted":
         return {"status": "deleted"}
     if result == "missing":
         raise HTTPException(status_code=404, detail="Document not found")
+    if result == "stale":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": "stale_generation",
+                "detail": "The selected document generation no longer matches",
+            },
+        )
     if result in {"protected", "ambiguous"}:
         raise HTTPException(status_code=409, detail="Document cannot be deleted")
     logger.error("Document delete failed at the store boundary")

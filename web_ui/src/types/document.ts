@@ -9,6 +9,8 @@ export interface DocumentEntry {
   id: string;
   /** Stable desktop store identity; `id` remains the display/source path. */
   serverDocId?: string;
+  /** Opaque identity of the listed desktop document generation. */
+  serverGeneration?: string;
   /** False when a knowledge pack owns this row. Undefined preserves old-server behavior. */
   canDelete?: boolean;
   /** True only for entries returned by the desktop document listing. */

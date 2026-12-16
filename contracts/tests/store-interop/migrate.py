@@ -28,11 +28,12 @@ import json
 import re
 import sqlite3
 import tempfile
+import uuid
 from pathlib import Path
 
 from normalize_search import normalize_search
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 # Shape mirror of contracts/store.schema.sql's links definition (v2).
 _LINKS_V2_DDL = """
@@ -332,6 +333,81 @@ def _recover_chunks_fts(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
 
 
+# v6 is the shared bootstrap for live stores and pack indexes. Mirror the
+# Node live migration without introducing this table into pack artifacts.
+_V7_UUID4_SQL = """
+lower(hex(randomblob(4))) || '-' ||
+    lower(hex(randomblob(2))) || '-4' ||
+    substr(lower(hex(randomblob(2))), 2, 3) || '-' ||
+    substr('89ab', (random() & 3) + 1, 1) ||
+    substr(lower(hex(randomblob(2))), 2, 3) || '-' ||
+    lower(hex(randomblob(6)))
+"""
+_V7_DOCUMENT_GENERATIONS_DDL = """
+CREATE TABLE document_generations (
+    doc_id TEXT PRIMARY KEY NOT NULL,
+    generation TEXT NOT NULL UNIQUE DEFAULT (__UUID4__),
+    CHECK (
+        length(generation) = 36
+        AND substr(generation, 9, 1) = '-'
+        AND substr(generation, 14, 1) = '-'
+        AND substr(generation, 19, 1) = '-'
+        AND substr(generation, 24, 1) = '-'
+        AND substr(generation, 15, 1) = '4'
+        AND substr(generation, 20, 1) IN ('8', '9', 'a', 'b')
+        AND length(replace(generation, '-', '')) = 32
+        AND replace(generation, '-', '') NOT GLOB '*[^0-9a-f]*'
+    )
+);
+
+INSERT INTO document_generations (doc_id) SELECT id FROM docs;
+
+CREATE TRIGGER document_generations_add
+AFTER INSERT ON docs
+BEGIN
+    INSERT INTO document_generations (doc_id) VALUES (NEW.id);
+END;
+
+CREATE TRIGGER document_generations_remove
+AFTER DELETE ON docs
+BEGIN
+    DELETE FROM document_generations WHERE doc_id = OLD.id;
+END;
+
+CREATE TRIGGER document_generations_acquire_user
+AFTER INSERT ON doc_claims
+WHEN NEW.claimant = 'user'
+BEGIN
+    UPDATE document_generations SET generation = __UUID4__ WHERE doc_id = NEW.doc_id;
+END;
+
+CREATE TRIGGER document_generations_release_user
+AFTER DELETE ON doc_claims
+WHEN OLD.claimant = 'user'
+BEGIN
+    UPDATE document_generations SET generation = __UUID4__ WHERE doc_id = OLD.doc_id;
+END;
+"""
+
+
+def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        ddl = _V7_DOCUMENT_GENERATIONS_DDL.replace("__UUID4__", _V7_UUID4_SQL.strip())
+        statement = ""
+        # sqlite3.execute preserves this transaction, unlike executescript.
+        # Complete statements include their full trigger bodies.
+        for line in ddl.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+        if statement.strip():
+            raise RuntimeError("Incomplete live document-generation migration")
+        conn.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version'")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Bring the store to CURRENT_SCHEMA_VERSION. Returns the final version.
 
@@ -368,17 +444,15 @@ def migrate(conn: sqlite3.Connection) -> int:
                 conn.execute("BEGIN IMMEDIATE")
             conn.execute('ALTER TABLE chunks ADD COLUMN page_number INTEGER')
             conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+    if version < 7:
+        _migrate_v6_to_v7(conn)
     return _read_schema_version(conn)
 
 
 def _selftest() -> int:
-    """Build a v2-shaped store, migrate to v4, assert shape + row mapping."""
-    # SCHEMA-BUMP-CONTRACT parity (issue #100 items 3/4): this runtime's
-    # CURRENT_SCHEMA_VERSION must equal the meta.schema_version seed in the
-    # authoritative schema file — otherwise cross-runtime readers break. The
-    # path anchors on THIS file (cwd-independent), and the failure raises so
-    # it also fires under `python -O`. Both ladders must change in the same
-    # commit (#100): migrate.ts and migrate.py.
+    """Migrate a v2 store and verify row mapping and durable generations."""
+    # The shared schema still seeds v6. Live stores apply v7 in both
+    # ladders, while pack indexes use only the common bootstrap DDL.
     schema_path = Path(__file__).resolve().parents[2] / "store.schema.sql"
     seed_match = re.search(
         r"\('schema_version',\s*'(\d+)'\)", schema_path.read_text(encoding="utf-8")
@@ -386,14 +460,9 @@ def _selftest() -> int:
     if seed_match is None:
         raise RuntimeError(f"meta.schema_version seed not found in {schema_path}")
     seed = int(seed_match.group(1))
-    if seed != CURRENT_SCHEMA_VERSION:
+    if seed != 6:
         raise RuntimeError(
-            f"SCHEMA-BUMP-CONTRACT: contracts/store.schema.sql seed {seed} != "
-            f"migrate.py CURRENT_SCHEMA_VERSION {CURRENT_SCHEMA_VERSION}; "
-            # Deliberately does not name both ladder files on one line: the
-            # canonical four-token #100 acknowledgment is single-sourced in
-            # contracts/store.schema.sql (frozen check C4 reads raw lines).
-            "land both runtime ladders in the same commit (#100)"
+            f"SCHEMA-BUMP-CONTRACT: expected the shared v6 bootstrap, found {seed}"
         )
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "selftest.sqlite"
@@ -457,7 +526,7 @@ def _selftest() -> int:
             )
             conn.commit()
             final = migrate(conn)
-            assert final == 6, f"expected final version 6, got {final}"
+            assert final == 7, f"expected final version 7, got {final}"
             cols = [
                 row[1] for row in conn.execute("PRAGMA table_info(packs)").fetchall()
             ]
@@ -496,7 +565,21 @@ def _selftest() -> int:
                 "pack_id",
             ], f"unexpected docs columns: {doc_cols}"
             version = _read_schema_version(conn)
-            assert version == 6, version
+            assert version == 7, version
+            generations = conn.execute(
+                "SELECT doc_id, generation FROM document_generations ORDER BY doc_id"
+            ).fetchall()
+            assert [row[0] for row in generations] == [
+                row[0] for row in conn.execute("SELECT id FROM docs ORDER BY id")
+            ]
+            assert generations
+            for doc_id, token in generations:
+                parsed = uuid.UUID(token)
+                assert parsed.version == 4 and str(parsed) == token, doc_id
+            assert migrate(conn) == 7
+            assert conn.execute(
+                "SELECT doc_id, generation FROM document_generations ORDER BY doc_id"
+            ).fetchall() == generations
             # v4 claims backfill: every docs row carries exactly the claim its
             # recorded owner implies ('pack:<id>' / 'user'); doc_claims keys on
             # docs.id (PC-3), not the sha. The active packs have NULL
@@ -621,7 +704,7 @@ def _selftest_v4_pending() -> int:
                 encoding="utf-8",
             )
             final = migrate(conn)
-            assert final == 6, f"expected final version 6, got {final}"
+            assert final == 7, f"expected final version 7, got {final}"
             marker = conn.execute(
                 "SELECT value FROM meta WHERE key = 'doc_claims_reconciled'"
             ).fetchone()
@@ -701,7 +784,7 @@ def _selftest_v4_pending() -> int:
             # Sub-leg B: unreadable manifest -> fail-closed 'pending' through
             # the v5 step.
             final = migrate(conn)
-            assert final == 6, f"expected final version 6, got {final}"
+            assert final == 7, f"expected final version 7, got {final}"
             marker = conn.execute(
                 "SELECT value FROM meta WHERE key = 'doc_claims_reconciled'"
             ).fetchone()
@@ -785,7 +868,7 @@ def _selftest_corrupt_mirror() -> int:
             conn.execute("DELETE FROM chunks_fts_data")
             conn.commit()
             final = migrate(conn)
-            assert final == 6, f"expected final version 6, got {final}"
+            assert final == 7, f"expected final version 7, got {final}"
             chunks_after = conn.execute(
                 "SELECT id, text FROM chunks ORDER BY rowid"
             ).fetchall()

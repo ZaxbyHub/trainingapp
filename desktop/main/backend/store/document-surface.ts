@@ -28,19 +28,33 @@ import {
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import type { IngestConfig, IngestLimits } from '../ingest/config.js';
 
-export function deleteDocument(store: StoreHandle, identifier: string): 'deleted' | 'not_found' | 'conflict' {
+const DOCUMENT_GENERATION_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function isCanonicalDocumentGeneration(value: unknown): value is string {
+  return typeof value === 'string' && DOCUMENT_GENERATION_V4.test(value);
+}
+
+export function deleteDocument(
+  store: StoreHandle,
+  identifier: string,
+  expectedGeneration: string,
+): 'deleted' | 'not_found' | 'conflict' | 'stale_generation' {
   const db = store.db;
   db.exec('BEGIN IMMEDIATE');
   try {
     const marker = db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string } | undefined;
     if (marker?.value !== 'done') { db.exec('COMMIT'); return 'conflict'; }
-    const byId = db.prepare('SELECT id, pack_id FROM docs WHERE id = ?').get(identifier) as { id: string; pack_id: string | null } | undefined;
-    const matches = byId ? [byId] : db.prepare('SELECT id, pack_id FROM docs WHERE path = ?').all(identifier) as Array<{ id: string; pack_id: string | null }>;
+    const byId = db.prepare('SELECT d.id, d.pack_id, dg.generation FROM docs d LEFT JOIN document_generations dg ON dg.doc_id = d.id WHERE d.id = ?').get(identifier) as { id: string; pack_id: string | null; generation: string | null } | undefined;
+    const matches = byId ? [byId] : db.prepare('SELECT d.id, d.pack_id, dg.generation FROM docs d LEFT JOIN document_generations dg ON dg.doc_id = d.id WHERE d.path = ?').all(identifier) as Array<{ id: string; pack_id: string | null; generation: string | null }>;
     if (matches.length === 0) { db.exec('COMMIT'); return 'not_found'; }
     if (matches.length !== 1) { db.exec('COMMIT'); return 'conflict'; }
     const doc = matches[0]!;
     const claims = db.prepare('SELECT claimant FROM doc_claims WHERE doc_id = ?').all(doc.id) as Array<{ claimant: string }>;
     if (claims.some((claim) => claim.claimant !== 'user') || (claims.length === 0 && doc.pack_id !== null)) { db.exec('COMMIT'); return 'conflict'; }
+    if (!isCanonicalDocumentGeneration(doc.generation) || doc.generation !== expectedGeneration) {
+      db.exec('COMMIT');
+      return 'stale_generation';
+    }
     const chunks = db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(doc.id) as Array<{ id: string }>;
     // FTS5 does not index chunk_id. Scan the FTS table once per document.
     db.prepare('DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)').run(doc.id);
@@ -60,7 +74,7 @@ export function deleteDocument(store: StoreHandle, identifier: string): 'deleted
 }
 
 export interface DocumentSurface {
-  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean }>; total: number }>;
+  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean; generation?: string }>; total: number }>;
   clearDocuments(): Promise<void>;
   ingestDirectory(directory: string): Promise<IngestResult>;
   ingestFile(input?: IngestFileInput): Promise<IngestResult>;
@@ -160,7 +174,7 @@ export class StoreDocumentSurface implements DocumentSurface {
     return this.pipeline;
   }
 
-  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean }>; total: number }> {
+  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; doc_id?: string; can_delete?: boolean; generation?: string }>; total: number }> {
     const store = this.opts.getStore();
     if (store === null) {
       if (this.clearInFlight !== null || this.resetTarget !== null) throw new StoreUnavailableError();
@@ -168,14 +182,20 @@ export class StoreDocumentSurface implements DocumentSurface {
     }
     const rows = store.db
       .prepare(
-        "SELECT d.path AS path, d.id AS doc_id, COUNT(c.id) AS chunk_count, CASE WHEN (SELECT value FROM meta WHERE key = 'doc_claims_reconciled') = 'done' AND NOT EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id AND dc.claimant <> 'user') AND (d.pack_id IS NULL OR EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id)) THEN 1 ELSE 0 END AS can_delete FROM docs d LEFT JOIN chunks c ON c.doc_id = d.id " +
+        "SELECT d.path AS path, d.id AS doc_id, dg.generation AS generation, COUNT(c.id) AS chunk_count, CASE WHEN (SELECT value FROM meta WHERE key = 'doc_claims_reconciled') = 'done' AND NOT EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id AND dc.claimant <> 'user') AND (d.pack_id IS NULL OR EXISTS (SELECT 1 FROM doc_claims dc WHERE dc.doc_id = d.id)) THEN 1 ELSE 0 END AS can_delete FROM docs d LEFT JOIN document_generations dg ON dg.doc_id = d.id LEFT JOIN chunks c ON c.doc_id = d.id " +
           'GROUP BY d.id ORDER BY d.path',
       )
-      .all() as Array<{ path: string; doc_id: string; chunk_count: number; can_delete: number }>;
+      .all() as Array<{ path: string; doc_id: string; generation: string | null; chunk_count: number; can_delete: number }>;
     return {
       // The frozen contract documents DocumentInfo.id as the source path;
       // Expose the stable store id separately for unambiguous deletion.
-      documents: rows.map((row) => ({ id: row.path, doc_id: row.doc_id, can_delete: row.can_delete === 1, chunk_count: row.chunk_count })),
+      documents: rows.map((row) => ({
+        id: row.path,
+        doc_id: row.doc_id,
+        ...(isCanonicalDocumentGeneration(row.generation) ? { generation: row.generation } : {}),
+        can_delete: row.can_delete === 1 && isCanonicalDocumentGeneration(row.generation),
+        chunk_count: row.chunk_count,
+      })),
       total: rows.length,
     };
   }

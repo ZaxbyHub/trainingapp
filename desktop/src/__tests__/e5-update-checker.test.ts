@@ -36,6 +36,7 @@ import {
 import type {
   FeedVersionEntry,
   PackFeedDocument,
+  SignedFeedBytes,
   TrustedKey,
 } from '../../main/update-checker.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
@@ -137,6 +138,17 @@ function makeVersionEntry(args: {
 
 function feedDoc(packs: Array<{ pack_id: string; versions: FeedVersionEntry[] }>): PackFeedDocument {
   return { schema_version: 1, generated_at: '2026-09-27T00:00:00Z', packs };
+}
+
+function signFeedBytes(feed: PackFeedDocument, keyId: string, privateKey: KeyObject): SignedFeedBytes {
+  const feedBytes = Buffer.from(JSON.stringify(feed), 'utf8');
+  const message = Buffer.concat([Buffer.from('TrainingApp pack feed v1\n', 'ascii'), feedBytes]);
+  const signatureBytes = Buffer.from(JSON.stringify({
+    algorithm: 'ed25519',
+    key_id: keyId,
+    value: sign(null, message, privateKey).toString('base64'),
+  }), 'utf8');
+  return { feedBytes, signatureBytes };
 }
 
 /** Copy a fixture pack into a workspace dir (c3 convention). */
@@ -579,7 +591,7 @@ describe('e5 update channels (issue #88)', () => {
     expect(loadUpdatesState(profileDir)).toEqual({ optIn: false });
 
     // Opted out: the gate must not touch the network AT ALL.
-    const fetchFeed = vi.fn<(url: string) => Promise<string>>();
+    const fetchFeed = vi.fn<(url: string) => Promise<SignedFeedBytes>>();
     const gated = await runUpdateCheck({ optIn: false }, installed, { fetchFeed }, trustedKeys);
     expect(gated).toEqual({ skipped: true, reason: 'opt-in' });
     expect(fetchFeed).not.toHaveBeenCalled();
@@ -610,7 +622,7 @@ describe('e5 update channels (issue #88)', () => {
         ],
       },
     ]);
-    const fetch = vi.fn(async (_url: string) => JSON.stringify(feed));
+    const fetch = vi.fn(async (_url: string) => signFeedBytes(feed, trusted.keyId, trusted.privateKey));
     const outcome = await runUpdateCheck(loadUpdatesState(profileDir), installed, { fetchFeed: fetch }, trustedKeys);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(feedUrl);

@@ -103,11 +103,11 @@ describe('c3 E-AC7: the v5 re-index migration (issue #281)', () => {
     const store = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
       const sdb = store.db as unknown as SqlDbShape;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       const version = (
         sdb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
       ).value;
-      expect(version).toBe('6');
+      expect(version).toBe('7');
       // Mirror rows normalized.
       const ftsRows = sdb.prepare('SELECT chunk_id, text FROM chunks_fts ORDER BY rowid').all() as Array<{
         chunk_id: string;
@@ -203,7 +203,7 @@ describe('c3 E-AC7: the v5 re-index migration (issue #281)', () => {
     const store = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
       const sdb = store.db as unknown as SqlDbShape;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       // Identity tables byte-identical (the corruption must never touch them).
       expect(sdb.prepare('SELECT id, text, content_hash FROM chunks ORDER BY rowid').all()).toEqual(preChunks);
       expect(sdb.prepare('SELECT * FROM docs ORDER BY id').all()).toEqual(preDocs);

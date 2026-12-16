@@ -19,7 +19,7 @@ interface DocumentListProps {
   /**
    * Optional. When omitted, the per-document delete button is not rendered.
    */
-  onDelete?: (docId: string) => void;
+  onDelete?: (docId: string, generation?: string) => void;
   deletingId: string | null;
   /**
    * U2: optional per-document indexing-cancel handler. When provided, the
@@ -153,7 +153,7 @@ function keepInView(scroller: HTMLElement, active: HTMLElement): void {
 
 const DocumentItem = React.memo<{
   doc: DocumentEntry;
-  onDelete?: (docId: string) => void;
+  onDelete?: (docId: string, generation?: string) => void;
   isDeleting: boolean;
   onCancelIndexing?: (docId: string) => void;
   /** Fired right after Confirm calls onDelete, so the list can move focus off this
@@ -165,7 +165,7 @@ const DocumentItem = React.memo<{
   // inline confirm (reusing the SidebarConversationItem idiom); Confirm fires
   // onDelete, Cancel reverts. Keeps the virtualized 60px row height by showing
   // the confirm controls in place of the status badge + delete button.
-  const [isConfirming, setIsConfirming] = useState(false);
+  const [selection, setSelection] = useState<{ id: string; generation?: string; fileName: string } | null>(null);
   // Focus management for the swap between the trash button and the Confirm/Cancel
   // pair (review LOW-A/LOW-B). Each step removes the control that has focus, and a
   // removed element drops focus to <body> without a blur event, so the next control
@@ -198,25 +198,34 @@ const DocumentItem = React.memo<{
     rootRef.current
       ?.querySelector<HTMLElement>(`[data-doc-action="${target === 'cancel' ? 'cancel-delete' : 'delete'}"]`)
       ?.focus();
-  }, [isConfirming]);
+  }, [selection]);
 
   const handleDelete = useCallback(() => {
     if (!isDeleting) {
       pendingFocusRef.current = 'cancel';
-      setIsConfirming(true);
+      setSelection({
+        id: rowIdentity,
+        fileName: doc.fileName,
+        ...(doc.serverGeneration !== undefined ? { generation: doc.serverGeneration } : {}),
+      });
     }
-  }, [isDeleting]);
+  }, [doc.fileName, doc.serverGeneration, isDeleting, rowIdentity]);
 
   const handleConfirmDelete = useCallback(() => {
+    if (selection === null) return;
     pendingFocusRef.current = null;
-    setIsConfirming(false);
-    onDelete?.(rowIdentity);
-    onDeleteConfirmed?.(rowIdentity);
-  }, [rowIdentity, onDelete, onDeleteConfirmed]);
+    setSelection(null);
+    if (selection.generation === undefined) {
+      onDelete?.(selection.id);
+    } else {
+      onDelete?.(selection.id, selection.generation);
+    }
+    onDeleteConfirmed?.(selection.id);
+  }, [selection, onDelete, onDeleteConfirmed]);
 
   const handleCancelDelete = useCallback(() => {
     pendingFocusRef.current = 'trash';
-    setIsConfirming(false);
+    setSelection(null);
   }, []);
 
   const kind = documentKind(doc.fileName);
@@ -249,7 +258,7 @@ const DocumentItem = React.memo<{
       </span>
 
       {/* Status (collapsed during delete-confirmation to make room). */}
-      {!isConfirming && (
+      {selection === null && (
         <div aria-live="polite" className="app-doc__status">
           <span className="ui-visually-hidden">Status: </span>
           <StatusPill status={getStatusTone(doc.status)}>{getStatusLabel(doc.status)}</StatusPill>
@@ -295,16 +304,16 @@ const DocumentItem = React.memo<{
           Confirm/Cancel buttons replace the status badge + trash icon when armed.
           Disabled controls stay NATIVELY disabled (and also carry aria-disabled for
           the Lumen disabled look). */}
-      {isConfirming ? (
-        <div role="alert" aria-label={`Delete ${doc.fileName}?`} className="app-doc__confirm">
-          <span className="app-doc__confirm-text" title={`Delete ${doc.fileName}?`}>Delete {doc.fileName}?</span>
+      {selection !== null ? (
+        <div role="alert" aria-label={`Delete ${selection.fileName}?`} className="app-doc__confirm">
+          <span className="app-doc__confirm-text" title={`Delete ${selection.fileName}?`}>Delete {selection.fileName}?</span>
           <Button
             size="sm"
             variant="danger"
             onClick={handleConfirmDelete}
             disabled={isDeleting}
             aria-disabled={isDeleting || undefined}
-            aria-label={`Confirm delete ${doc.fileName}`}
+            aria-label={`Confirm delete ${selection.fileName}`}
           >
             Confirm
           </Button>
@@ -314,7 +323,7 @@ const DocumentItem = React.memo<{
             onClick={handleCancelDelete}
             disabled={isDeleting}
             aria-disabled={isDeleting || undefined}
-            aria-label={`Cancel delete ${doc.fileName}`}
+            aria-label={`Cancel delete ${selection.fileName}`}
             data-doc-action="cancel-delete"
           >
             Cancel

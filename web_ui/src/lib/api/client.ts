@@ -70,16 +70,21 @@ function isOnline(): boolean {
   return typeof navigator !== 'undefined' ? navigator.onLine : true;
 }
 
-/**
- * Parse error response body for detail message.
- */
-async function parseErrorResponse(response: Response): Promise<string> {
+async function readApiError(response: Response): Promise<ApiError> {
+  let detail = `HTTP error: ${response.status}`;
+  let code: string | undefined;
   try {
-    const errorBody: ApiErrorResponse = await response.json();
-    return errorBody.detail || `HTTP error: ${response.status}`;
+    const body: Partial<ApiErrorResponse> | null = await response.json();
+    if (typeof body?.detail === 'string' && body.detail) detail = body.detail;
+    if (typeof body?.code === 'string') code = body.code;
   } catch {
-    return `HTTP error: ${response.status}`;
+    // Some responses provide only the HTTP status.
   }
+  return new ApiError(response.status, detail, code);
+}
+
+async function parseErrorResponse(response: Response): Promise<string> {
+  return (await readApiError(response)).detail;
 }
 
 /**
@@ -283,19 +288,20 @@ export class ApiClient {
     return response.json();
   }
 
-  /** Delete one document by its stable store id (or an older server's exact path id). */
-  async deleteDocument(id: string): Promise<DeleteDocumentsResponse> {
+  /** Delete the generation selected from the document listing. */
+  async deleteDocument(id: string, generation: string): Promise<DeleteDocumentsResponse> {
     if (!isOnline()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
-    const response = await fetch(`${this.baseUrl}/documents/${encodeURIComponent(id)}`, {
+    const query = new URLSearchParams({ generation });
+    const response = await fetch(`${this.baseUrl}/documents/${encodeURIComponent(id)}?${query}`, {
       method: 'DELETE',
       headers: this.requestHeaders(),
     });
 
     if (!response.ok) {
-      throw new ApiError(response.status, await parseErrorResponse(response));
+      throw await readApiError(response);
     }
 
     return response.json();

@@ -121,7 +121,12 @@ export interface UpdatesState {
 }
 
 export interface UpdateCheckDeps {
-  fetchFeed: (url: string) => Promise<string>;
+  fetchFeed: (url: string) => Promise<SignedFeedBytes>;
+}
+
+export interface SignedFeedBytes {
+  feedBytes: Uint8Array;
+  signatureBytes: Uint8Array;
 }
 
 export type UpdateCheckOutcome =
@@ -351,6 +356,80 @@ export function verifyArtifactBytes(
   return verifyFeedEntrySignature(entry, trustedKeys);
 }
 
+/** Verify the detached signature over the raw feed payload before decoding it. */
+export function verifyPackFeedSignature(
+  feedBytes: Uint8Array,
+  signatureBytes: Uint8Array,
+  trustedKeys: ReadonlyArray<TrustedKey>,
+): VerificationResult {
+  if (!(feedBytes instanceof Uint8Array) || feedBytes.byteLength > FEED_MAX_BYTES) {
+    return { ok: false, detail: `feed exceeds the ${FEED_MAX_BYTES}-byte cap` };
+  }
+  if (!(signatureBytes instanceof Uint8Array) || signatureBytes.byteLength > FEED_SIGNATURE_MAX_BYTES) {
+    return { ok: false, detail: `signature exceeds the ${FEED_SIGNATURE_MAX_BYTES}-byte cap` };
+  }
+  let companionText: string;
+  try {
+    companionText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(signatureBytes);
+  } catch {
+    return { ok: false, detail: 'signature companion is not valid UTF-8' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(companionText);
+  } catch {
+    return { ok: false, detail: 'signature companion is not valid JSON' };
+  }
+  if (
+    typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) ||
+    Object.keys(parsed).length !== 3 ||
+    !Object.prototype.hasOwnProperty.call(parsed, 'algorithm') ||
+    !Object.prototype.hasOwnProperty.call(parsed, 'key_id') ||
+    !Object.prototype.hasOwnProperty.call(parsed, 'value')
+  ) {
+    return { ok: false, detail: 'signature companion must contain exactly algorithm, key_id, and value' };
+  }
+  const record = parsed as { algorithm: unknown; key_id: unknown; value: unknown };
+  if (record.algorithm !== 'ed25519') {
+    return { ok: false, detail: 'signature companion algorithm must be ed25519' };
+  }
+  if (typeof record.key_id !== 'string' || record.key_id.length < 1 || [...record.key_id].length > 200) {
+    return { ok: false, detail: 'signature companion key_id is invalid' };
+  }
+  if (typeof record.value !== 'string' || !/^(?:[A-Za-z0-9+/]{4}){21}[A-Za-z0-9+/][AEIMQUYcgkosw048]==$/.test(record.value)) {
+    return { ok: false, detail: 'signature companion value is not canonical 64-byte padded base64' };
+  }
+  const seenKeyIds = new Set<string>();
+  for (const key of trustedKeys) {
+    if (seenKeyIds.has(key.key_id)) {
+      return { ok: false, detail: `trusted key_id '${key.key_id}' is ambiguous` };
+    }
+    seenKeyIds.add(key.key_id);
+  }
+  const matchingKeys = trustedKeys.filter((key) => key.key_id === record.key_id);
+  if (matchingKeys.length !== 1) {
+    return { ok: false, detail: `signature key_id '${record.key_id}' is not uniquely present in the trusted set` };
+  }
+  const signature = Buffer.from(record.value, 'base64');
+  if (signature.byteLength !== 64 || signature.toString('base64') !== record.value) {
+    return { ok: false, detail: 'signature companion value is not canonical 64-byte padded base64' };
+  }
+  let key: ReturnType<typeof createPublicKey>;
+  try {
+    key = createPublicKey({ key: Buffer.from(matchingKeys[0]!.public_key, 'base64'), format: 'der', type: 'spki' });
+  } catch {
+    return { ok: false, detail: `trusted key '${record.key_id}' is not parseable as DER SPKI` };
+  }
+  if (key.asymmetricKeyType !== 'ed25519') {
+    return { ok: false, detail: `trusted key '${record.key_id}' is not an ed25519 key` };
+  }
+  const message = Buffer.concat([FEED_SIGNATURE_PREFIX, Buffer.from(feedBytes)]);
+  if (!cryptoVerify(null, message, key, signature)) {
+    return { ok: false, detail: `ed25519 signature verification failed for '${record.key_id}' over the complete pack feed` };
+  }
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------------------
 // Opt-in state sidecar (frozen check C5) — atomic tmp+rename, fail closed
 // ---------------------------------------------------------------------------
@@ -438,9 +517,9 @@ export async function runUpdateCheck(
     return { skipped: true, reason: 'opt-in' };
   }
   const url = state.feedUrl !== undefined && state.feedUrl !== '' ? state.feedUrl : DEFAULT_UPDATE_FEED_URL;
-  let feedText: string;
+  let signedFeed: SignedFeedBytes;
   try {
-    feedText = await deps.fetchFeed(url);
+    signedFeed = await deps.fetchFeed(url);
   } catch (err) {
     return {
       skipped: false,
@@ -449,8 +528,18 @@ export async function runUpdateCheck(
       error: `feed fetch failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+  const feedSignature = verifyPackFeedSignature(signedFeed.feedBytes, signedFeed.signatureBytes, trustedKeys);
+  if (!feedSignature.ok) {
+    return {
+      skipped: false,
+      candidates: [],
+      refused: [],
+      error: `feed signature verification failed: ${feedSignature.detail ?? 'signature is not trusted'}`,
+    };
+  }
   let feed: PackFeedDocument;
   try {
+    const feedText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(signedFeed.feedBytes);
     const parsed: unknown = JSON.parse(feedText);
     // Forward-compat gate (review F-010): a feed the app does not understand
     // must say WHY, so a stranded client knows to update the app.
@@ -711,50 +800,110 @@ async function fetchHttpsArtifactStream(url: string, signal: AbortSignal): Promi
 /** Hardened production fetchFeed (plan D8): https-only on every hop, credentials omitted,
  * explicit timeout, response capped at 5 MiB. No identifying payload: a bare GET for the feed. */
 export async function fetchFeedText(url: string): Promise<string> {
-  const response = await fetchHttpsOnly(url, { timeoutMs: FEED_TIMEOUT_MS, headers: { accept: 'application/json' } });
+  const bytes = await fetchFeedBytes(url, FEED_MAX_BYTES, { accept: 'application/json' });
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
+async function fetchFeedBytes(
+  url: string,
+  capBytes: number,
+  headers: Record<string, string>,
+): Promise<Uint8Array> {
+  const response = await fetchHttpsOnly(url, { timeoutMs: FEED_TIMEOUT_MS, headers });
   if (!response.ok) {
     throw new Error(`feed fetch answered HTTP ${response.status}`);
   }
-  const bytes = await readBodyCapped(response, FEED_MAX_BYTES);
-  return Buffer.from(bytes).toString('utf8');
+  return readBodyCapped(response, capBytes);
+}
+
+/** Derive the detached companion from the configured URL before redirects. */
+export function signatureUrlForFeed(url: string): string {
+  if (!isHttpsUrl(url)) throw new Error('update feed URL must be https');
+  const configured = new URL(url);
+  configured.pathname = `${configured.pathname}.sig`;
+  configured.hash = '';
+  return configured.toString();
+}
+
+/** Fetch the feed and detached companion under the same hardened HTTPS policy. */
+export async function fetchSignedFeed(url: string): Promise<SignedFeedBytes> {
+  const signatureUrl = signatureUrlForFeed(url);
+  const [feedBytes, signatureBytes] = await Promise.all([
+    fetchFeedBytes(url, FEED_MAX_BYTES, { accept: 'application/json' }),
+    fetchFeedBytes(signatureUrl, FEED_SIGNATURE_MAX_BYTES, { accept: 'application/json' }),
+  ]);
+  return { feedBytes, signatureBytes };
 }
 
 /** Read a native-picker-selected feed without exposing its path to renderers. */
 export function readPackFeedFile(filePath: string): string {
+  const absolute = path.resolve(filePath);
+  if (path.basename(absolute).toLowerCase() !== 'pack-feed.json') {
+    throw new Error('selected file must be named pack-feed.json');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(
+      readRegularFileCapped(absolute, FEED_MAX_BYTES, 'feed'),
+    );
+  } catch (error) {
+    if (error instanceof Error && /^(selected file|selected feed|feed document)/.test(error.message)) throw error;
+    throw new Error('could not read the selected pack-feed.json');
+  }
+}
+
+/** Read the selected feed and its sibling signature under identical file checks. */
+export function readPackFeedFiles(filePath: string): SignedFeedBytes {
+  const absoluteFeed = path.resolve(filePath);
+  if (path.basename(absoluteFeed).toLowerCase() !== 'pack-feed.json') {
+    throw new Error('selected file must be named pack-feed.json');
+  }
+  return {
+    feedBytes: readRegularFileCapped(absoluteFeed, FEED_MAX_BYTES, 'feed'),
+    signatureBytes: readRegularFileCapped(`${absoluteFeed}.sig`, FEED_SIGNATURE_MAX_BYTES, 'signature'),
+  };
+}
+
+function readRegularFileCapped(filePath: string, capBytes: number, label: 'feed' | 'signature'): Uint8Array {
   let fd: number | null = null;
   try {
-    const absolute = path.resolve(filePath);
-    if (path.basename(absolute).toLowerCase() !== 'pack-feed.json') {
-      throw new Error('selected file must be named pack-feed.json');
+    const info = lstatSync(filePath);
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw new Error(label === 'feed' ? 'selected feed must be a regular file' : 'selected signature must be a regular file');
     }
-    const info = lstatSync(absolute);
-    if (!info.isFile() || info.isSymbolicLink()) throw new Error('selected feed must be a regular file');
-    fd = openSync(absolute, 'r');
+    fd = openSync(filePath, 'r');
     const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.size > FEED_MAX_BYTES) {
-      throw new Error(`feed document exceeds the ${FEED_MAX_BYTES} byte cap or is not a regular file`);
+    if (!opened.isFile() || opened.size > capBytes) {
+      throw new Error(label === 'feed'
+        ? `feed document exceeds the ${capBytes} byte cap or is not a regular file`
+        : `selected signature exceeds the ${capBytes}-byte cap or is not a regular file`);
     }
     const bytes = Buffer.alloc(opened.size);
     let offset = 0;
     while (offset < bytes.length) {
       const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (count === 0) throw new Error('selected feed changed while it was being read');
+      if (count === 0) throw new Error(`selected ${label} changed while it was being read`);
       offset += count;
     }
     const extra = Buffer.alloc(1);
     if (readSync(fd, extra, 0, 1, opened.size) !== 0) {
-      throw new Error(`feed document exceeds the ${FEED_MAX_BYTES} byte cap`);
+      throw new Error(label === 'feed'
+        ? `feed document exceeds the ${capBytes} byte cap`
+        : `selected signature exceeds the ${capBytes}-byte cap`);
     }
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return bytes;
   } catch (error) {
-    if (error instanceof Error && /^(selected file|selected feed|feed document)/.test(error.message)) throw error;
-    throw new Error('could not read the selected pack-feed.json');
+    if (error instanceof Error && /^(selected feed|selected signature|feed document)/.test(error.message)) throw error;
+    throw new Error(label === 'feed'
+      ? 'could not read the selected pack-feed.json'
+      : 'could not read the selected pack-feed.json signature');
   } finally {
     if (fd !== null) closeSync(fd);
   }
 }
 
 const FEED_SCHEMA_RELATIVE_PATH = 'contracts/pack-feed.schema.json';
+export const FEED_SIGNATURE_MAX_BYTES = 4096;
+const FEED_SIGNATURE_PREFIX = Buffer.from('TrainingApp pack feed v1\n', 'ascii');
 
 function repoRootFrom(moduleDir: string): string {
   // Marker = contracts/store.schema.sql (review F-002): one of the contract

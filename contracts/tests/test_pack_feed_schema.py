@@ -60,3 +60,15 @@ def test_http_download_url_is_refused(validator) -> None:
         "download_url"
     ] = "http://example.invalid/pack.zip"
     assert list(validator.iter_errors(document)) != []
+
+
+def test_detached_signature_companion_requires_canonical_base64(validator) -> None:
+    from base64 import b64encode
+
+    companion = validator.evolve(schema=validator.schema["$defs"]["detachedFeedSignature"])
+    value = b64encode(bytes(64)).decode("ascii")
+    valid = {"algorithm": "ed25519", "key_id": "test-publisher", "value": value}
+    assert companion.is_valid(valid)
+    assert not companion.is_valid({**valid, "value": value.rstrip("=")})
+    assert not companion.is_valid({**valid, "value": value + "\n"})
+    assert not companion.is_valid({**valid, "extra": True})

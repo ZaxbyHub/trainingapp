@@ -4,15 +4,14 @@ Notes for downgrading the desktop app after a store schema migration. Companion 
 app-binary rollback runbook in [updates.md](updates.md) (the pointer target referenced as
 "`docs/` migration notes").
 
-## Current schema: v5 (forward-only)
+## Current live schema: v7 (forward-only)
 
-The desktop store's current schema version is **5** (seeded by
-`contracts/store.schema.sql` and applied by `desktop/main/backend/store/migrate.ts`). A build
-that predates schema v5 **cannot open a v5 store**: the ladder is forward-only by design, and
-the schema-bump contract pins both runtime ladders (Node + python twins) to land in the same
-commit. (No released build has shipped a store yet — schema versions live in the Unreleased
-changelog section — so "prior schema" here means the schema your installed build's ladder
-last wrote, not a released version label.)
+Desktop profile stores migrate to v7 on open. The migration adds and backfills durable
+document generation tokens used for individual deletion. It preserves document and citation
+IDs and their content. Older builds require a pre-upgrade store backup to open the profile.
+Both the Node and Python migration ladders apply the live version. New live stores use the
+shared v6 bootstrap in `contracts/store.schema.sql` before migrating. Shipped knowledge-pack
+indexes continue to use their v3 artifact schema.
 
 What v5 changed (PR #323, issue #281 Workstream E): the derived lexical mirror `chunks_fts`
 is rebuilt from `chunks.text` through the shared `normalizeForSearch` contract, and a pending
@@ -41,11 +40,7 @@ reconciliation marker change.
    the app — a leftover live log must never be allowed to replay over the restored database
    (the app's own restore path does exactly this; `desktop/main/backend/store/backup.ts`).
    Checkpointed correctly, the restored store opens unchanged in the prior build.
-4. No reverse migration is needed: everything v5 changed is DERIVED (the lexical mirror is
-   rebuilt from `chunks.text` on the next open, and the reconciliation marker re-attempts on
-   every open), so the pre-upgrade store carries the full authoritative corpus AS OF THE
-   BACKUP.
+4. The restored store contains the corpus as of the backup and opens in the prior build.
 
-If no pre-upgrade backup exists, do not downgrade: reinstalling the prior app binary over a
-v5 store leaves the app unable to open its data (fail-closed — the store is left intact for
-the newer build; nothing is deleted, but you cannot read it with the older app).
+If no pre-upgrade backup exists, keep the newer application installed. A build
+that predates v7 cannot open a v7 store.

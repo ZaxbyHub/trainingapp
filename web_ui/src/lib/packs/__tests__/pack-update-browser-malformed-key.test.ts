@@ -1,7 +1,19 @@
 // @vitest-environment node
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { runUpdateCheck, verifyFeedEntrySignature } from '../pack-update-browser';
+import { runUpdateCheck, verifyFeedEntrySignature, type PackFeedDocument } from '../pack-update-browser';
+
+const FEED_DOMAIN = Buffer.from('TrainingApp pack feed v1\n', 'ascii');
+
+function signedFeedBytes(feed: unknown, privateKey: KeyObject, keyId: string) {
+  const feedBytes = Buffer.from(JSON.stringify(feed), 'utf8');
+  const signatureBytes = Buffer.from(JSON.stringify({
+    algorithm: 'ed25519',
+    key_id: keyId,
+    value: sign(null, Buffer.concat([FEED_DOMAIN, feedBytes]), privateKey).toString('base64'),
+  }), 'utf8');
+  return { feedBytes, signatureBytes };
+}
 
 function signedFeedEntry() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -18,7 +30,7 @@ function signedFeedEntry() {
       public_key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
     },
   ] as Parameters<typeof verifyFeedEntrySignature>[1];
-  return { entry, signature, trustedKeys };
+  return { entry, signature, trustedKeys, privateKey };
 }
 
 describe('browser update feed signature key failures', () => {
@@ -37,14 +49,19 @@ describe('browser update feed signature key failures', () => {
         }],
       })),
     };
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const trustedKeys = [
+      { key_id: 'feed-signing-key', public_key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') },
+      { key_id: 'broken-key', public_key: '!!!!' },
+    ];
     const outcome = await runUpdateCheck(
       { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
       [
         { packId: 'first-pack', version: '1.0.0' },
         { packId: 'second-pack', version: '1.0.0' },
       ],
-      { fetchFeed: async () => JSON.stringify(feed) },
-      [{ key_id: 'broken-key', public_key: '!!!!' }],
+      { fetchFeed: async () => signedFeedBytes(feed, privateKey, 'feed-signing-key') },
+      trustedKeys,
     );
 
     expect(outcome.skipped).toBe(false);
@@ -61,23 +78,24 @@ describe('browser update feed signature key failures', () => {
 
 describe('browser update feed signature value bounds', () => {
   it('offers the latest browser-sized signed update when the newest version is oversized', async () => {
-    const { signature, trustedKeys } = signedFeedEntry();
+    const { signature, trustedKeys, privateKey } = signedFeedEntry();
     const entry = {
       published_at: '2026-12-14T12:00:00Z',
       sha256: '0'.repeat(64),
       download_url: 'https://example.invalid/pack.zip',
       signature,
     };
+    const feed: PackFeedDocument = {
+      schema_version: 1,
+      packs: [{ pack_id: 'example-pack', versions: [
+        { ...entry, version: '3.0.0', size_bytes: 51 * 1024 * 1024 },
+        { ...entry, version: '2.0.0', size_bytes: 50 * 1024 * 1024 },
+      ] }],
+    };
     const outcome = await runUpdateCheck(
       { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
       [{ packId: 'example-pack', version: '1.0.0' }],
-      { fetchFeed: async () => JSON.stringify({
-        schema_version: 1,
-        packs: [{ pack_id: 'example-pack', versions: [
-          { ...entry, version: '3.0.0', size_bytes: 51 * 1024 * 1024 },
-          { ...entry, version: '2.0.0', size_bytes: 50 * 1024 * 1024 },
-        ] }],
-      }) },
+      { fetchFeed: async () => signedFeedBytes(feed, privateKey, signature.key_id) },
       trustedKeys,
     );
 

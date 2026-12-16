@@ -391,7 +391,7 @@ export class StubEngine implements EngineSurface {
   /** #133: no-op — the stub has nothing to warm up. */
   async warmup(): Promise<void> {}
 
-  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }> {
+  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; generation?: string }>; total: number }> {
     if (this.documentSurface !== null) return this.documentSurface.listDocuments();
     return { documents: [], total: 0 };
   }

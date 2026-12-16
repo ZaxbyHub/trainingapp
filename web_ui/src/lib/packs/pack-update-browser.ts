@@ -23,7 +23,7 @@
 // builds (VITE_AIRGAP=1) compile the network path out entirely.
 import { IS_AIRGAP } from '../llm/airgap';
 import { isDateTime, sha256Hex } from './pack-manifest';
-import { decodeBase64Strict, verifyEd25519, type TrustedPackKey } from './pack-verify';
+import { decodeBase64Strict, duplicateTrustedKeyId, verifyEd25519, type TrustedPackKey } from './pack-verify';
 
 export type TrustedKey = TrustedPackKey;
 
@@ -64,7 +64,12 @@ export interface UpdatesState {
 }
 
 export interface UpdateCheckDeps {
-  fetchFeed: (url: string) => Promise<string>;
+  fetchFeed: (url: string) => Promise<SignedFeedBytes>;
+}
+
+export interface SignedFeedBytes {
+  feedBytes: Uint8Array;
+  signatureBytes: Uint8Array;
 }
 
 export type UpdateCheckOutcome =
@@ -91,6 +96,8 @@ export const MAX_PACK_ARTIFACT_BYTES = 50 * 1024 * 1024;
 /** Mirror pack-feed.schema.json, which also serves file-backed Desktop updates. */
 const MAX_FEED_PACK_ARTIFACT_BYTES = 512 * 1024 * 1024;
 const FEED_MAX_BYTES = 5 * 1024 * 1024;
+export const FEED_SIGNATURE_MAX_BYTES = 4096;
+const FEED_SIGNATURE_PREFIX = new TextEncoder().encode('TrainingApp pack feed v1\n');
 const FEED_TIMEOUT_MS = 15_000;
 const ARTIFACT_TIMEOUT_MS = 120_000;
 
@@ -315,6 +322,81 @@ export async function verifyArtifactBytes(
   return verifyFeedEntrySignature(entry, trustedKeys);
 }
 
+/** Verify the detached signature over raw feed bytes before decoding or parsing. */
+export async function verifyPackFeedSignature(
+  feedBytes: Uint8Array,
+  signatureBytes: Uint8Array,
+  trustedKeys: ReadonlyArray<TrustedKey>,
+): Promise<VerificationResult> {
+  if (!(feedBytes instanceof Uint8Array) || feedBytes.byteLength > FEED_MAX_BYTES) {
+    return { ok: false, detail: `feed exceeds the ${FEED_MAX_BYTES}-byte cap` };
+  }
+  if (!(signatureBytes instanceof Uint8Array) || signatureBytes.byteLength > FEED_SIGNATURE_MAX_BYTES) {
+    return { ok: false, detail: `signature exceeds the ${FEED_SIGNATURE_MAX_BYTES}-byte cap` };
+  }
+  let companionText: string;
+  try {
+    companionText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(signatureBytes);
+  } catch {
+    return { ok: false, detail: 'signature companion is not valid UTF-8' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(companionText);
+  } catch {
+    return { ok: false, detail: 'signature companion is not valid JSON' };
+  }
+  if (
+    !isObject(parsed) ||
+    Object.keys(parsed).length !== 3 ||
+    !hasAll(parsed, ['algorithm', 'key_id', 'value']) ||
+    !hasOnly(parsed, ['algorithm', 'key_id', 'value'])
+  ) {
+    return { ok: false, detail: 'signature companion must contain exactly algorithm, key_id, and value' };
+  }
+  if (parsed.algorithm !== 'ed25519') {
+    return { ok: false, detail: 'signature companion algorithm must be ed25519' };
+  }
+  if (!isString(parsed.key_id) || codePoints(parsed.key_id) < 1 || codePoints(parsed.key_id) > 200) {
+    return { ok: false, detail: 'signature companion key_id is invalid' };
+  }
+  if (!isString(parsed.value) || parsed.value.length !== 88) {
+    return { ok: false, detail: 'signature companion value is not canonical 64-byte padded base64' };
+  }
+  let signature: Uint8Array;
+  try {
+    signature = decodeBase64Strict(parsed.value);
+  } catch {
+    return { ok: false, detail: 'signature companion value is not canonical 64-byte padded base64' };
+  }
+  const canonical = btoa(String.fromCharCode(...signature));
+  if (signature.byteLength !== 64 || canonical !== parsed.value) {
+    return { ok: false, detail: 'signature companion value is not canonical 64-byte padded base64' };
+  }
+  const duplicateKeyId = duplicateTrustedKeyId(trustedKeys);
+  if (duplicateKeyId !== null) {
+    return { ok: false, detail: `trusted key_id '${duplicateKeyId}' is ambiguous` };
+  }
+  const trusted = trustedKeys.find((key) => key.key_id === parsed.key_id);
+  if (trusted === undefined) {
+    return { ok: false, detail: `signature key_id '${parsed.key_id}' is not in the trusted set` };
+  }
+  const message = new Uint8Array(FEED_SIGNATURE_PREFIX.byteLength + feedBytes.byteLength);
+  message.set(FEED_SIGNATURE_PREFIX);
+  message.set(feedBytes, FEED_SIGNATURE_PREFIX.byteLength);
+  const verified = await verifyEd25519(message, signature, trusted.public_key);
+  if (verified.keyType === null) {
+    return { ok: false, detail: `trusted key '${trusted.key_id}' is not parseable as DER SPKI` };
+  }
+  if (verified.keyType !== 'ed25519') {
+    return { ok: false, detail: `trusted key '${trusted.key_id}' is not an ed25519 key` };
+  }
+  if (!verified.ok) {
+    return { ok: false, detail: `ed25519 signature verification failed for '${trusted.key_id}' over the complete pack feed` };
+  }
+  return { ok: true };
+}
+
 // --------------------------------------------------------------------- //
 // the gated entry point (same outcome shape and semantics as desktop)
 // --------------------------------------------------------------------- //
@@ -336,14 +418,24 @@ export async function runUpdateCheck(
   if (!isHttpsUrl(url)) {
     return { skipped: false, candidates: [], refused: [], error: 'update feed URL must be https; no request was made' };
   }
-  let feedText: string;
+  let signedFeed: SignedFeedBytes;
   try {
-    feedText = await deps.fetchFeed(url);
+    signedFeed = await deps.fetchFeed(url);
   } catch (err) {
     return { skipped: false, candidates: [], refused: [], error: `feed fetch failed: ${err instanceof Error ? err.message : String(err)}` };
   }
+  const feedSignature = await verifyPackFeedSignature(signedFeed.feedBytes, signedFeed.signatureBytes, trustedKeys);
+  if (!feedSignature.ok) {
+    return {
+      skipped: false,
+      candidates: [],
+      refused: [],
+      error: `feed signature verification failed: ${feedSignature.detail ?? 'signature is not trusted'}`,
+    };
+  }
   let feed: PackFeedDocument;
   try {
+    const feedText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(signedFeed.feedBytes);
     const parsed: unknown = JSON.parse(feedText);
     if (
       typeof parsed === 'object' &&
@@ -414,6 +506,15 @@ export function isHttpsUrl(url: string): boolean {
   }
 }
 
+/** Derive the detached companion from the configured URL before redirects. */
+export function signatureUrlForFeed(url: string): string {
+  if (!isHttpsUrl(url)) throw new Error('update feed URL must be https');
+  const configured = new URL(url);
+  configured.pathname = `${configured.pathname}.sig`;
+  configured.hash = '';
+  return configured.toString();
+}
+
 /**
  * Bounded https GET: refuses a non-https request URL and a non-https FINAL
  * URL, omits credentials and the referrer, never caches, enforces a timeout,
@@ -475,7 +576,22 @@ async function fetchHttpsCapped(url: string, capBytes: number, timeoutMs: number
 /** Production fetchFeed: https-only, 5 MiB cap, 15 s timeout, no credentials. */
 export async function fetchFeedText(url: string): Promise<string> {
   try {
-    return new TextDecoder().decode(await fetchHttpsCapped(url, FEED_MAX_BYTES, FEED_TIMEOUT_MS, 'application/json'));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+      .decode(await fetchHttpsCapped(url, FEED_MAX_BYTES, FEED_TIMEOUT_MS, 'application/json'));
+  } catch (err) {
+    throw new Error(corsAwareMessage(err));
+  }
+}
+
+/** Fetch the feed and detached companion through the existing CORS/redirect boundary. */
+export async function fetchSignedFeed(url: string): Promise<SignedFeedBytes> {
+  const signatureUrl = signatureUrlForFeed(url);
+  try {
+    const [feedBytes, signatureBytes] = await Promise.all([
+      fetchHttpsCapped(url, FEED_MAX_BYTES, FEED_TIMEOUT_MS, 'application/json'),
+      fetchHttpsCapped(signatureUrl, FEED_SIGNATURE_MAX_BYTES, FEED_TIMEOUT_MS, 'application/json'),
+    ]);
+    return { feedBytes, signatureBytes };
   } catch (err) {
     throw new Error(corsAwareMessage(err));
   }

@@ -140,10 +140,10 @@ the E5 signed feed (default-OFF, opt-in per install). Follow
 compute the artifact sha256, sign the digest with the release signing key,
 assemble `pack-feed.json` per
 [`contracts/pack-feed.schema.json`](../contracts/pack-feed.schema.json)
-(unsigned entries are rejected by the format itself), validate it, and
-attach it to the GitHub Release. Opted-in installs fetch the feed,
-verify the Ed25519 signature against the build-time-baked public key, and
-install through the same hardened loopback route as a drag-drop zip
+validate it, and create its detached `pack-feed.json.sig` companion.
+Attach both feed assets to the same GitHub Release. Opted-in installs
+verify the feed and selected artifact using their trusted publisher keys,
+then install through the same hardened loopback route as a drag-drop zip
 (every C8 guard applies; pack archives are capped at 512 MiB compressed).
 
 - **Pre-publish feed check.** Keep every entry at or below 50 MiB on feeds

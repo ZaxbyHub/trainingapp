@@ -52,11 +52,12 @@ describe('document provenance and deletion', () => {
     const pipeline = new IngestPipeline({ store, embedder, config: DEFAULT_INGEST_CONFIG });
     let server: ReturnType<typeof createBackendServer> | undefined;
     try {
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect((await pipeline.ingestFile({ name: 'two-pages.pdf', data: pdf() })).success).toBe(true);
       expect((await pipeline.ingestFile({ name: 'other.txt', data: Buffer.from('Unrelated surviving notes about badgers.') })).success).toBe(true);
       const db = store.db;
       const doc = db.prepare("SELECT id FROM docs WHERE path = 'two-pages.pdf'").get() as { id: string };
+      const generation = (db.prepare('SELECT generation FROM document_generations WHERE doc_id = ?').get(doc.id) as { generation: string }).generation;
       const other = db.prepare("SELECT id FROM docs WHERE path = 'other.txt'").get() as { id: string };
       const otherChunks = db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(other.id);
       const chunks = db.prepare('SELECT id, text, page_number FROM chunks WHERE doc_id = ? ORDER BY chunk_index').all(doc.id) as Array<{ id: string; text: string; page_number: number }>;
@@ -81,12 +82,13 @@ describe('document provenance and deletion', () => {
       // A separate pack claim protects the whole document and all its rows.
       db.prepare("INSERT INTO packs (id, name, version, published_at, source_class, active) VALUES ('protected', 'Protected', '1', '2026-01-01', 'bundled', 1)").run();
       db.prepare("INSERT INTO doc_claims (doc_id, claimant) VALUES (?, 'pack:protected')").run(doc.id);
-      expect((await request(`/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' })).status).toBe(409);
+      const deleteRoute = `/documents/${encodeURIComponent(doc.id)}?generation=${encodeURIComponent(generation)}`;
+      expect((await request(deleteRoute, { method: 'DELETE' })).status).toBe(409);
       expect(db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(doc.id)).toHaveLength(chunks.length);
       db.prepare("DELETE FROM doc_claims WHERE doc_id = ? AND claimant = 'pack:protected'").run(doc.id);
       // A failure after child-row deletion must roll the entire operation back.
       db.exec("CREATE TRIGGER refuse_document_delete BEFORE DELETE ON docs BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
-      const failed = await request(`/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' });
+      const failed = await request(deleteRoute, { method: 'DELETE' });
       expect(failed.status).toBeGreaterThanOrEqual(500);
       expect(db.prepare('SELECT id FROM docs WHERE id = ?').get(doc.id)).toBeDefined();
       for (const chunk of chunks) {
@@ -95,7 +97,7 @@ describe('document provenance and deletion', () => {
         expect(db.prepare('SELECT chunk_id FROM chunks_fts WHERE chunk_id = ?').get(chunk.id)).toBeDefined();
       }
       db.exec('DROP TRIGGER refuse_document_delete');
-      const deleted = await request(`/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' });
+      const deleted = await request(deleteRoute, { method: 'DELETE' });
       expect([200, 204]).toContain(deleted.status);
       expect(db.prepare('SELECT id FROM docs WHERE id = ?').get(doc.id)).toBeUndefined();
       for (const chunk of chunks) {
@@ -134,7 +136,7 @@ describe('document provenance and deletion', () => {
     } finally { store.close(); }
     store = openStore({ dbPath, dims: 8 });
     try {
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(store.db.prepare('SELECT id FROM docs WHERE id = ?').get(docId!)).toBeDefined();
       expect(store.db.prepare('SELECT id FROM chunks WHERE doc_id = ?').all(docId!)).toEqual(chunkIds!);
       for (const chunk of chunkIds!) {

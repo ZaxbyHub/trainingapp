@@ -9,13 +9,14 @@
  * so any accidental call fails the test loudly (asserted explicitly below).
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { DocumentsPage } from './DocumentsPage';
 import { ITEM_HEIGHT } from '../components/documentRowLayout';
 import { ToastProvider } from '../components/ToastProvider';
 import { DesktopSessionProvider, type DesktopSession } from '../lib/desktop-session';
 import type { DesktopApiBridge, FirstRunStatus } from '../types/desktop';
 import type { ApiClient } from '../lib/api';
+import { ApiError } from '../lib/api/types';
 
 vi.mock('../lib/storage/document-store', () => ({
   loadDocuments: vi.fn(async () => []),
@@ -75,6 +76,8 @@ function stubFirstRunStatus(): FirstRunStatus {
 
 
 const mockStore = { loadDocuments, saveDocuments, deleteDocument };
+const documentGeneration = '96eb1849-afbf-47fe-9895-4a57a225454b';
+const replacementGeneration = '6e43fa62-f883-44ab-874d-ad40856acefe';
 
 function makeSession(overrides: {
   listDocuments?: ReturnType<typeof vi.fn>;
@@ -231,8 +234,8 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
   });
 
   it('PR 456: requires an authoritative exact identity before deleting an uploaded row', async () => {
-    let finishListing!: (listing: { documents: Array<{ id: string; chunk_count: number }>; total: number }) => void;
-    const uploadedListing = new Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }>(
+    let finishListing!: (listing: { documents: Array<{ id: string; chunk_count: number; generation: string }>; total: number }) => void;
+    const uploadedListing = new Promise<{ documents: Array<{ id: string; chunk_count: number; generation: string }>; total: number }>(
       (resolve) => { finishListing = resolve; }
     );
     const listDocuments = vi.fn()
@@ -258,13 +261,12 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     expect(screen.queryByLabelText('Delete notes.txt')).toBeNull();
     expect(deleteDocument).not.toHaveBeenCalled();
 
-    // Older desktop listings may omit doc_id. Their exact listed source path
-    // remains a safe delete target once the optimistic row is reconciled.
-    finishListing({ documents: [{ id: sourcePath, chunk_count: 4 }], total: 1 });
+    // A listing with only the exact source path still binds deletion to its generation.
+    finishListing({ documents: [{ id: sourcePath, chunk_count: 4, generation: documentGeneration }], total: 1 });
     await waitFor(() => expect(screen.getByLabelText('Delete notes.txt')).toBeTruthy());
     fireEvent.click(screen.getByLabelText('Delete notes.txt'));
     fireEvent.click(screen.getByLabelText('Confirm delete notes.txt'));
-    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith(sourcePath));
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith(sourcePath, documentGeneration));
     await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(3));
 
     cleanup();
@@ -302,7 +304,7 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
 
   it('PR 456: preserves concurrent optimistic uploads after a confirmed delete', async () => {
     let serverRows = [
-      { id: 'C:/docs/target.pdf', doc_id: 'target-id', can_delete: true, chunk_count: 1 },
+      { id: 'C:/docs/target.pdf', doc_id: 'target-id', can_delete: true, chunk_count: 1, generation: documentGeneration },
     ];
     const listDocuments = vi.fn(async () => ({ documents: serverRows, total: serverRows.length }));
     let finishUpload!: (result: {
@@ -341,7 +343,7 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
 
     fireEvent.click(screen.getByLabelText('Delete target.pdf'));
     fireEvent.click(screen.getByLabelText('Confirm delete target.pdf'));
-    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('target-id'));
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('target-id', documentGeneration));
     await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByText('target.pdf')).toBeNull());
     expect(screen.getByText('one.txt')).toBeTruthy();
@@ -350,8 +352,8 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     // The first row has only a same-name listing from another directory. Keep
     // it pending and non-deletable; reconcile the exact second path normally.
     serverRows = [
-      { id: 'C:/archive/one.txt', doc_id: 'other-one', can_delete: true, chunk_count: 1 },
-      { id: 'C:/docs/two.txt', doc_id: 'server-two', can_delete: true, chunk_count: 1 },
+      { id: 'C:/archive/one.txt', doc_id: 'other-one', can_delete: true, chunk_count: 1, generation: documentGeneration },
+      { id: 'C:/docs/two.txt', doc_id: 'server-two', can_delete: true, chunk_count: 1, generation: replacementGeneration },
     ];
     finishUpload({
       total_files: 2,
@@ -825,7 +827,7 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     const sharedPath = 'C:/docs/manual.pdf';
     let rows = [
       { id: sharedPath, doc_id: 'doc-pack-412', can_delete: false, chunk_count: 4 },
-      { id: sharedPath, doc_id: 'doc-user-412', can_delete: true, chunk_count: 12 },
+      { id: sharedPath, doc_id: 'doc-user-412', can_delete: true, chunk_count: 12, generation: documentGeneration },
     ];
     const listDocuments = vi.fn(async () => ({ documents: rows, total: rows.length }));
     const deleteDocument = vi.fn(async (id: string) => {
@@ -840,10 +842,77 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     fireEvent.click(screen.getByLabelText('Delete manual.pdf'));
     fireEvent.click(screen.getByLabelText('Confirm delete manual.pdf'));
 
-    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('doc-user-412'));
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('doc-user-412', documentGeneration));
     await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2));
     expect(screen.getAllByText('manual.pdf')).toHaveLength(1);
     expect(screen.queryByLabelText('Delete manual.pdf')).toBeNull();
+  });
+
+  it('does not send a delete request when the server omits the selected row generation', async () => {
+    const deleteDocument = vi.fn();
+    renderWithSession(makeSession({ deleteDocument }));
+    fireEvent.click(await screen.findByLabelText('Delete manual.pdf'));
+    fireEvent.click(screen.getByLabelText('Confirm delete manual.pdf'));
+
+    expect(await screen.findByText('Update the desktop backend before deleting this document.')).toBeTruthy();
+    expect(deleteDocument).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { code: 'stale_generation', expectedCalls: 2, toast: 'This document changed. Select it again before deleting.' },
+    { code: undefined, expectedCalls: 1, toast: 'Failed to delete document. Please try again.' },
+  ])('refreshes a conflicting selection only for the stale-generation code ($code)', async ({ code, expectedCalls, toast }) => {
+    const listDocuments = vi.fn(async () => ({
+      documents: [{ id: 'C:/docs/manual.pdf', doc_id: 'manual', generation: documentGeneration, chunk_count: 12 }],
+      total: 1,
+    }));
+    const deleteDocument = vi.fn(async () => { throw new ApiError(409, 'Conflict', code); });
+    renderWithSession(makeSession({ listDocuments, deleteDocument }));
+    fireEvent.click(await screen.findByLabelText('Delete manual.pdf'));
+    fireEvent.click(screen.getByLabelText('Confirm delete manual.pdf'));
+
+    expect(await screen.findByText(toast)).toBeTruthy();
+    expect(deleteDocument).toHaveBeenCalledExactlyOnceWith('manual', documentGeneration);
+    expect(listDocuments).toHaveBeenCalledTimes(expectedCalls);
+    expect(screen.getByText('manual.pdf')).toBeTruthy();
+  });
+
+  it('keeps a replacement that the listing received while the selected generation was deleting', async () => {
+    const id = 'C:/docs/manual.pdf';
+    const doc_id = 'manual';
+    const listDocuments = vi.fn()
+      .mockResolvedValueOnce({ documents: [{ id, doc_id, generation: documentGeneration, chunk_count: 1 }], total: 1 })
+      .mockResolvedValueOnce({ documents: [{ id, doc_id, generation: replacementGeneration, chunk_count: 2 }], total: 1 });
+    let finishDelete!: () => void;
+    const deleteDocument = vi.fn(() => new Promise<{ status: string }>((resolve) => {
+      finishDelete = () => resolve({ status: 'deleted' });
+    }));
+    // Keep the delete-triggered refresh pending while observing the local state.
+    let finishRefresh!: () => void;
+    listDocuments.mockImplementationOnce(() => new Promise<{ documents: unknown[]; total: number }>((resolve) => {
+      finishRefresh = () => resolve({
+        documents: [{ id, doc_id, generation: replacementGeneration, chunk_count: 2 }],
+        total: 1,
+      });
+    }));
+    const uploadFile = vi.fn(async () => ({ success: true, documents: 1, chunks_added: 1 }));
+    renderWithSession(makeSession({ listDocuments, deleteDocument, uploadFile }));
+    fireEvent.click(await screen.findByLabelText('Delete manual.pdf'));
+    fireEvent.click(screen.getByLabelText('Confirm delete manual.pdf'));
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!input) throw new Error('File picker is not ready');
+
+    fireEvent.change(input, { target: { files: [new File(['notes'], 'notes.txt', { type: 'text/plain' })] } });
+    expect(await screen.findByText('2 chunks')).toBeTruthy();
+    await act(async () => { finishDelete(); });
+
+    try {
+      await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(3));
+      expect(deleteDocument).toHaveBeenCalledExactlyOnceWith(doc_id, documentGeneration);
+      expect(screen.getByText('2 chunks')).toBeTruthy();
+    } finally {
+      finishRefresh?.();
+    }
   });
 
   it('keeps clear-all available through the backend header action', async () => {

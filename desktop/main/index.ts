@@ -79,10 +79,10 @@ import { migrateLegacyStoreLayout, resolveProfileLayout } from './backend/store/
 import {
   applyPackUpdate,
   checkAppUpdateVerified,
-  fetchFeedText,
+  fetchSignedFeed,
   loadUpdatesState,
   loopbackPackInstallerFile,
-  readPackFeedFile,
+  readPackFeedFiles,
   runUpdateCheck,
   saveUpdatesState,
   validateSignedFeedDocument,
@@ -90,6 +90,7 @@ import {
   UPDATE_FEED_PUBLIC_KEY,
   type AppUpdateCandidate,
   type PackUpdateCandidate,
+  verifyPackFeedSignature,
 } from './update-checker.js';
 import { downloadArtifactFileWithElectron } from './electron-artifact-transport.js';
 import { MAX_PACK_ARCHIVE_BYTES } from './backend/packs/pack-size-limits.js';
@@ -781,18 +782,9 @@ export function bootstrap(): void {
     const performUpdateCheck = async (generation: number): Promise<void> => {
       const state = loadUpdatesState(updatesProfileDir);
       if (!state.optIn) return;
-      const fetchConfiguredFeed = async (url: string): Promise<string> => {
-        if (state.feedFile === undefined) return fetchFeedText(url);
-        const text = readPackFeedFile(state.feedFile);
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          throw new Error('selected pack-feed.json is not valid JSON');
-        }
-        const provenance = validateSignedFeedDocument(parsed, [UPDATE_FEED_PUBLIC_KEY]);
-        if (!provenance.ok) throw new Error(provenance.detail ?? 'selected pack feed failed trust validation');
-        return text;
+      const fetchConfiguredFeed = async (url: string) => {
+        if (state.feedFile === undefined) return fetchSignedFeed(url);
+        return readPackFeedFiles(state.feedFile);
       };
       const outcome = await runUpdateCheck(
         state,
@@ -966,9 +958,18 @@ export function bootstrap(): void {
         if (selectedPath === undefined || path.basename(selectedPath).toLowerCase() !== 'pack-feed.json') {
           return { ok: false as const, detail: 'select a file named pack-feed.json' };
         }
-        const text = readPackFeedFile(selectedPath);
+        const signedFeed = readPackFeedFiles(selectedPath);
+        const feedSignature = verifyPackFeedSignature(
+          signedFeed.feedBytes,
+          signedFeed.signatureBytes,
+          [UPDATE_FEED_PUBLIC_KEY],
+        );
+        if (!feedSignature.ok) {
+          return { ok: false as const, detail: feedSignature.detail ?? 'selected pack feed failed trust validation' };
+        }
         let parsed: unknown;
         try {
+          const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(signedFeed.feedBytes);
           parsed = JSON.parse(text);
         } catch {
           return { ok: false as const, detail: 'selected pack-feed.json is not valid JSON' };

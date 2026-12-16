@@ -10,7 +10,10 @@ import { PACK_UPDATES_STATE_KEY } from '../../storage/persisted-keys';
 
 function controllerWith(record: unknown) {
   const store = new Map<string, string>([[PACK_UPDATES_STATE_KEY, JSON.stringify(record)]]);
-  const fetchFeed = vi.fn(async (_url: string): Promise<string> => '{}');
+  const fetchFeed = vi.fn(async (_url: string) => ({
+    feedBytes: new Uint8Array(),
+    signatureBytes: new Uint8Array(),
+  }));
   const downloadArtifact = vi.fn(async (_url: string, _bytes: number): Promise<Uint8Array> => new Uint8Array());
   const deps: BrowserUpdatesDeps = {
     manager: () => ({ listPacks: async () => [], installPack: async () => { throw new Error('unused'); } }),

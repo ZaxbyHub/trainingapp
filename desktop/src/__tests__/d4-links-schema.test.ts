@@ -58,12 +58,12 @@ async function loadStoreModule() {
   return import('../../main/backend/store/sqlite-store.js');
 }
 
-describe('d4 SCHEMA (issue #80): links columns and the current schema_version seed', () => {
-  itReal('links carries chunk_id, slide_id, pack_id, score, rank, computed_at and the seed is current', async () => {
+describe('d4 SCHEMA (issue #80): links columns and the current live schema version', () => {
+  itReal('links carries chunk_id, slide_id, pack_id, score, rank, computed_at and the live version is current', async () => {
     const { openStore } = await loadStoreModule();
     const store = openStore({ dbPath: makeTempDbPath(), dims: 8, repoRoot: REPO_ROOT });
     try {
-      console.log('[D4SCHEMA] asserting links schema carries pack_id/rank/computed_at and the current schema_version seed');
+      console.log('[D4SCHEMA] asserting links schema carries pack_id/rank/computed_at and the current live version');
 
       const columns = (
         store.db.prepare('PRAGMA table_info(links)').all() as Array<{
@@ -87,12 +87,11 @@ describe('d4 SCHEMA (issue #80): links columns and the current schema_version se
         .map((col) => col.name);
       expect(pkColumns).toEqual(['chunk_id', 'slide_id']);
 
-      // SCHEMA-BUMP-CONTRACT: the seed version moved 1 -> 2 -> 3 (C3/#70)
-      // -> 4 (doc_claims, #278); the assertion tracks the current seed.
+      // Check the live schema after openStore applies the migration ladder.
       const version = store.db
         .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(version.value).toBe('6');
+      expect(version.value).toBe('7');
     } finally {
       store.close();
     }
