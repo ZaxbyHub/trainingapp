@@ -175,7 +175,7 @@ function classify(value: unknown, threw: string | null): Decision | null {
 
 // Drive the producer's exported validator in a plain node process (no test
 // runner module interception), so the real exported function is exercised.
-function validateThroughExport(attempt: Attempt): Decision | null {
+function validateThroughExport(attempt: Attempt, expectations: Record<string, unknown> = EXPECTATIONS): Decision | null {
   const attemptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'audit-portable-attempt-')), 'attempt.json');
   tempDirs.push(path.dirname(attemptPath));
   fs.writeFileSync(attemptPath, JSON.stringify(attempt, null, 2));
@@ -198,7 +198,7 @@ function validateThroughExport(attempt: Attempt): Decision | null {
     let value;
     let threw = null;
     try {
-      value = fn(record, ${JSON.stringify(EXPECTATIONS)});
+      value = fn(record, ${JSON.stringify(expectations)});
       if (value && typeof value.then === 'function') value = await value;
     } catch (error) {
       threw = String((error && error.message) || error);
@@ -330,6 +330,44 @@ describe('portable guest qualification receipt', () => {
         attempt.digest = WRONG_DIGEST;
       }),
       'an attempt whose joined digest does not match',
+    );
+  });
+
+  // TF-1 (external-binding discrimination): the two rejections above can be
+  // produced by a validator that only compares the record against ITSELF —
+  // the mutations leave `candidate` (and therefore record-internal
+  // consistency) intact. These cases bind the record to the ARTIFACT under
+  // test: the record is fully self-consistent, so only a validator that
+  // consults the external expected head/digest can reject it.
+  it('rejects a self-consistent stale record whose every head field names the stale head', () => {
+    const decision = validateThroughExport(
+      attemptWith((attempt) => {
+        attempt.head = STALE_HEAD;
+        attempt.testedHead = STALE_HEAD;
+        attempt.headSha = STALE_HEAD;
+        if (attempt.candidate && typeof attempt.candidate === 'object') {
+          (attempt.candidate as Record<string, unknown>).head = STALE_HEAD;
+        }
+      }),
+    );
+    requireTrue(decision !== null, 'the producer exposes no decidable validation surface');
+    requireTrue(
+      decision!.accepted === false,
+      `a record whose every head field names a stale head must be rejected against the expected head, but it was accepted (${decision!.detail})`,
+    );
+  });
+
+  it('rejects an otherwise-valid record when only the expected digest differs', () => {
+    const decision = validateThroughExport(baseAttempt(), {
+      ...EXPECTATIONS,
+      expectedDigest: WRONG_DIGEST,
+      digest: WRONG_DIGEST,
+      expected: { digest: WRONG_DIGEST, head: HEAD },
+    });
+    requireTrue(decision !== null, 'the producer exposes no decidable validation surface');
+    requireTrue(
+      decision!.accepted === false,
+      `an attempt record must be validated against the ARTIFACT digest, not merely against itself; varying only the expectations must reject (${decision!.detail})`,
     );
   });
 

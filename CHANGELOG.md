@@ -44,6 +44,25 @@
   `tests/test_release_bundle_contract.py` pins that behaviour and is rostered
   into the merge-blocking `security` job's Audit guards step.
 
+- **Portable-release qualification chain (PR #457)**: the canonical recipe's
+  output directory is FIXED at `desktop/desktop-release/staging/` (`--out`
+  may only repeat it — the previously documented `--out .release-portable`
+  is no longer accepted), and the release workflow gains a qualification and
+  promotion stage: `scripts/qualify-portable-guest.mjs` runs the packaged
+  candidate on a disposable Windows guest and writes
+  `staging/portable-attempt.json`, and
+  `build-portable-release.mjs --emit-distribution --archive <candidate>`
+  validates that receipt against the archive digest and current head before
+  promoting the archive, its parts, checksums and README into
+  `distribution/`. Promotion is failure-safe (pre-checked move plan, best-
+  effort rollback with aggregate failure reporting) and requires the staged
+  README. `scripts/check-portable-bundle.mjs` gains an asar runtime-
+  resolution gate; `scripts/quality-harness.mjs` gains `--preflight`,
+  `--capabilities` and a real WebAssembly preflight probe; both new guard
+  specs are rostered into the required `security` job's Audit guards step.
+  The guest-runtime receipt itself is produced at distribution time — see
+  `docs/releases/portable-attempt-contract.md`.
+
 - **The Python ML dependency range moves to the CVE-fixed line, and torch is pinned**:
   - `requirements.txt` moves `sentence-transformers` from `>=2.2.0,<3.0.0` to `>=5.6.0,<6.0.0`. CVE-2026-68770 (critical) is fixed in 5.6.0, so the previous range admitted only vulnerable versions (epic #284 ASK 5, issue #354 AC4). The range stops below 6.0.0 because 6.x forces `transformers` 5.x plus `huggingface-hub>=1.3.0`, which is incompatible with the transformers 4.x line the pip-audit ignore list names.
   - The move also repairs the packaged reranker. ADR 0003 F3(a) records that the shipped 2.7.0 `CrossEncoder` did not accept the `local_files_only` kwarg at all, so `reranking.py` could not construct it - the reranker was dead in the frozen app. 5.7.0's `CrossEncoder` and `SentenceTransformer` both accept the kwarg, and the executed probe confirmed a real encode and a real cross-encode on the new range.

@@ -2,9 +2,13 @@
 /**
  * Build the FULL offline-capable testers bundle for a release.
  *
- * Usage: node scripts/build-portable-release.mjs [--out <dir>] [--mx <0-9>]
+ * Usage:
+ *   node scripts/build-portable-release.mjs [--mx <0-9>]            (staging build)
+ *   node scripts/build-portable-release.mjs --emit-distribution \
+ *        --archive <staged-candidate.7z> [--allow-unqualified]     (promotion;
+ *        reads the guest receipt from staging/portable-attempt.json)
  *
- * Produces in <out> (default <repo>/.release-portable):
+ * The output directory is FIXED at desktop/desktop-release/staging/:
  *   TrainingApp-portable-<version>-<sha>-win64.7z.part-00, ...part-01, ...
  *   SHA256SUMS-parts.txt, <archive>.sha256, README-portable.txt
  *
@@ -89,7 +93,10 @@ if (emitDistribution) {
   const archiveArg = flagValue('--archive');
   if (!archiveArg) fail('distribution promotion requires --archive <staged-candidate.7z>');
   const candidate = path.resolve(archiveArg);
-  if (!candidate.startsWith(`${STAGING}${path.sep}`)) fail('distribution promotion accepts candidates only from desktop/desktop-release/staging/');
+  // Windows paths are case-insensitive; compare the prefix case-blindly so
+  // equivalent spellings of the staging directory are not spuriously refused.
+  const norm = (p) => process.platform === 'win32' ? p.toLowerCase() : p;
+  if (!norm(candidate).startsWith(norm(`${STAGING}${path.sep}`))) fail('distribution promotion accepts candidates only from desktop/desktop-release/staging/');
   const archiveName = path.basename(candidate);
   const sidecar = path.join(path.dirname(candidate), `${archiveName}.sha256`);
   const partsFile = path.join(path.dirname(candidate), 'SHA256SUMS-parts.txt');
@@ -131,9 +138,12 @@ if (emitDistribution) {
   // R5: failure-safe promotion — compute the FULL move plan (archive +
   // support assets), verify no destination collides, then move everything
   // in one pass. Any failure rolls the archive back to staging so a retry
-  // is possible; the distribution directory never shows a partial set.
+  // is possible; if any rollback rename itself fails, the aggregate error
+  // names every unrestored path so the partial state is never silent.
   const stageDir = path.dirname(candidatePath);
   const partPrefix = archiveName + '.part-';
+  const readme = path.join(stageDir, 'README-portable.txt');
+  if (!fs.existsSync(readme)) failPromotion('staged README-portable.txt is required for promotion');
   const moves = [];
   for (const entry of fs.readdirSync(stageDir)) {
     if (entry.startsWith(partPrefix)
@@ -155,14 +165,26 @@ if (emitDistribution) {
       moved.push([dest, src]);
     }
   } catch (error) {
-    // Roll back everything this run moved, then re-raise — the staging
-    // tree stays intact so a retry is possible; the distribution
-    // directory never shows a partial promoted set.
+    // Roll back everything this run moved, then re-raise. Rollback is
+    // best-effort but never silent: collect every restore failure and
+    // surface them so the operator knows exactly which paths ended up
+    // where before retrying or repairing manually.
+    const rollbackFailures = [];
     for (const [dest, src] of moved.reverse()) {
-      try { fs.renameSync(dest, src); } catch { /* best-effort rollback */ }
+      try { fs.renameSync(dest, src); } catch (rollbackError) {
+        rollbackFailures.push(`${dest} -> ${src}: ${rollbackError.message}`);
+      }
+    }
+    if (rollbackFailures.length) {
+      failPromotion(`rollback incomplete after move failure (${error.message}); unrestored paths: ${rollbackFailures.join('; ')}`);
     }
     throw error;
   }
+  // The unqualified-candidate marker describes the archive while it is
+  // still in staging; once promoted it is qualified — remove the marker
+  // so staging cannot contradict the distribution set.
+  const marker = path.join(stageDir, 'UNQUALIFIED-CANDIDATE.txt');
+  if (fs.existsSync(marker)) fs.rmSync(marker);
   console.log(`build-portable-release: promoted qualified archive ${promoted}`);
   process.exit(0);
 }

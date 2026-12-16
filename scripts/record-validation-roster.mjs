@@ -108,9 +108,12 @@ function validateRoster(roster, expectedHead) {
         if (entry.attemptId !== attemptId) bad.push(entry.suite + '.aid');
         if (entry.head !== attemptHead) bad.push(entry.suite + '.head');
         if (entry.guestImage !== evidence.guestImage) bad.push(entry.suite + '.gi');
-        if (JSON.stringify(entry.dependencies ?? {}) !== JSON.stringify(attempt.environment?.toolchain ?? {})) bad.push(entry.suite + '.dep');
-        if (JSON.stringify(entry.selectedCases ?? []) !== JSON.stringify(evidence.selectedCases ?? [])) bad.push(entry.suite + '.sc');
-        if (JSON.stringify(entry.cleanup ?? {}) !== JSON.stringify(evidence.cleanup ?? {})) bad.push(entry.suite + '.cl');
+        // CS-7: compare structured bindings key-order-independently via the
+        // module's own canonical()/same() (raw JSON.stringify refused
+        // semantically identical rosters that were re-serialized).
+        if (!same(entry.dependencies ?? {}, attempt.environment?.toolchain ?? {})) bad.push(entry.suite + '.dep');
+        if (!same(entry.selectedCases ?? [], evidence.selectedCases ?? [])) bad.push(entry.suite + '.sc');
+        if (!same(entry.cleanup ?? {}, evidence.cleanup ?? {})) bad.push(entry.suite + '.cl');
       }
       return bad;
     };
@@ -118,7 +121,7 @@ function validateRoster(roster, expectedHead) {
     const anyRep = candidates.some(reproduces);
     if (!anyRep) {
       const observations = candidates.map(attempt => bindingMismatches(attempt));
-      fail('no retained attempt reproduces the positive suite bindings; observations: ' + JSON.stringify(observations).slice(0, 1200));
+      fail('no retained attempt reproduces the positive suite bindings; observations: ' + JSON.stringify(observations).slice(0, 4000));
     }
   }
   return true;
@@ -133,7 +136,10 @@ try {
   } else {
     const attemptsArg = option(args, '--attempts');
     const outArg = option(args, '--out');
-    if (!attemptsArg || !outArg) fail('usage: --attempts <a.json,b.json> --out <roster.json>');
+    if (!attemptsArg || !outArg) {
+      console.error('usage: record-validation-roster --attempts <a.json,b.json> --out <roster.json>');
+      process.exitCode = 2;
+    } else {
     const attempts = attemptsArg.split(',').map(file => readJson(path.resolve(root, file)));
     if (!attempts.length) fail('at least one attempt is required');
     const identity = identityOf(attempts[0]);
@@ -178,6 +184,7 @@ try {
         writeJson(path.resolve(root, outArg), roster);
         console.log('record-validation-roster: complete passing roster recorded');
       }
+    }
     }
   }
 } catch (error) {

@@ -625,6 +625,11 @@ _AUDIT_GUARD_ROSTER = [
     # recipe and asset set, so it must bind on every PR via this unbucketed
     # roster for the same reason.
     "tests/test_release_bundle_contract.py",
+    # PR #457: the Windows qualification guards pin the guest driver, the
+    # roster receipts and the preflight contracts — same unbucketed-required
+    # rationale as the release-contract guard above.
+    "tests/test_qualification_windows_preflight.py",
+    "tests/test_qualification_suite_receipts.py",
 ]
 
 

@@ -663,6 +663,27 @@ def test_checker_rejects_a_required_renderer_entry_without_a_path(tmp_path: Path
     assert "no usable path" in result.stderr
 
 
+def test_checker_rejects_a_renderer_path_escaping_the_models_root(tmp_path: Path):
+    """CS-1 mirror of the main-manifest escape control: a required renderer
+    entry whose path escapes the renderer models root must FAIL the gate, not
+    be satisfied by a same-named file OUTSIDE the bundle copy."""
+    root = _synthetic_bundle(tmp_path)
+    outside = tmp_path / "outside-ort.bin"
+    outside.write_bytes(b"x" * (16 * 1024 * 1024))
+    manifest = json.loads(
+        (root / "resources" / "web_ui" / "models" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    entry = manifest["models"][0]["files"][0]
+    entry["path"] = "../../outside-ort.bin"
+    entry["sizeBytes"] = 16 * 1024 * 1024
+    _write(root, "resources/web_ui/models/manifest.json", json.dumps(manifest))
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "resolves outside the renderer models root" in result.stderr
+
+
 def test_checker_rejects_a_group_without_a_weight_file(tmp_path: Path):
     """A renamed or dropped model must fail, not skip the stub check."""
     root = _synthetic_bundle(tmp_path)
@@ -788,13 +809,12 @@ def test_the_roster_pin_catches_de_rostering_the_guard(tmp_path, monkeypatch):
     cip = _ci_paths_module()
 
     original = SECURITY_WORKFLOW.read_text(encoding="utf-8")
-    # The guard is the LAST roster entry in the pytest invocation, so
-    # de-rostering it means dropping its line and closing the previous line's
-    # continuation.
+    # The guard line moved when the PR #457 qualification guards joined the
+    # invocation; de-rostering it now means dropping its own line (the guard
+    # is no longer the -q-terminated last entry).
     mutated = original.replace(
-        "            tests/test_docs_migration_notes.py \\\n"
-        "            tests/test_release_bundle_contract.py -q",
-        "            tests/test_docs_migration_notes.py -q",
+        "            tests/test_release_bundle_contract.py \\\n",
+        "",
     )
     assert mutated != original, "the guard is not rostered in security.yml"
     workflow = tmp_path / "security.yml"

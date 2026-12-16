@@ -115,6 +115,12 @@ const filesOf = (node, prefix, acc = []) => {
   for (const [name, child] of Object.entries(node.files ?? {})) {
     const p = prefix ? `${prefix}/${name}` : name;
     if (child.files) filesOf(child, p, acc);
+    // Unpacked ("unpacked": true) and link entries carry no in-archive
+    // payload offset — recording them here would produce NaN offsets and a
+    // semantically wrong rebuilt archive (IA-4/CS-5). Skip them: retained
+    // unpacked entries keep their on-disk mirror; the rebuilt header's
+    // cloned metadata preserves their flags.
+    else if (child.unpacked || child.link) continue;
     else acc.push({ path: p, offset: Number(child.offset), size: child.size, entry: child });
   }
   return acc;
@@ -241,7 +247,23 @@ export const launchInJob = (exe, args, cwd, env) => {
   };
   // Poll the sidecar so waitFor() observes markers as they flush.
   const protocolPoller = setInterval(drainProtocol, 250);
-  child.once('exit', () => { try { clearInterval(protocolPoller); } catch { /* detached */ } drainProtocol(); });
+  child.once('exit', () => {
+    try { clearInterval(protocolPoller); } catch { /* detached */ }
+    drainProtocol();
+    // RP-9: the wrapper has exited — no further marker can arrive, so
+    // resolve every outstanding waiter immediately instead of burning the
+    // full budget (a deterministic wrapper failure must not cost ~7 minutes
+    // per candidate).
+    for (const waiter of [...waiters]) {
+      if (waiter.resolved) continue;
+      waiter.resolved = true;
+      waiters.splice(waiters.indexOf(waiter), 1);
+      waiter.resolve(null);
+    }
+    // RP-3: the sidecar has served its purpose; remove it so failed runs do
+    // not leak one temp file per launch.
+    try { fs.rmSync(protocolFile, { force: true }); } catch { /* best-effort */ }
+  });
   return {
     child,
     getPid: () => { drainProtocol(); return jobPid; },
@@ -300,7 +322,17 @@ class CdpClient {
           client.onData(chunk);
         }
       });
+      // A clean close after upgrade emits no 'error'; reject every pending
+      // send immediately instead of letting each wait out its 10-minute
+      // read timeout (RP-5).
+      socket.on('close', () => {
+        if (client) client.rejectAllPending(new Error('cdp socket closed'));
+      });
     });
+  }
+  rejectAllPending(error) {
+    for (const [, pending] of this.pending) pending.reject(error);
+    this.pending.clear();
   }
   onData(chunk) {
     this.buffer = Buffer.concat([this.buffer, chunk]);
@@ -329,16 +361,9 @@ class CdpClient {
     const frame = this.encodeFrame(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     this.socket.write(frame);
     return new Promise((resolve, reject) => {
+      // The pending entry MUST be removed on timeout (RP-5): a late response
+      // for a settled id would otherwise resolve nothing and leak the entry.
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`cdp ${method} timed out`)); }, READ_TIMEOUT_MS);
-      this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject });
-    });
-  }
-  send(method, params = {}, sessionId) {
-    const id = this.nextId++;
-    const frame = this.encodeFrame(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    this.socket.write(frame);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`cdp ${method} timed out`)), READ_TIMEOUT_MS);
       this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject });
     });
   }
@@ -441,7 +466,15 @@ async function runGuest() {
     const seen = new Set(allDeps);
     while (queue.length && allDeps.length < 40) {
       const name = queue.shift();
-      const pkgEntry = directory?.files?.node_modules?.files?.[name]?.files?.['package.json'];
+      // CS-4: scoped packages nest under their @scope directory node, so the
+      // flat key lookup never found their manifests; resolve both shapes.
+      const pkgNode = name.startsWith('@')
+        ? (() => {
+            const [scope, pkg] = name.split('/');
+            return directory?.files?.node_modules?.files?.[scope]?.files?.[pkg];
+          })()
+        : directory?.files?.node_modules?.files?.[name];
+      const pkgEntry = pkgNode?.files?.['package.json'];
       if (!pkgEntry) continue;
       try {
         const pkg = JSON.parse(buffer.subarray(payloadStart + Number(pkgEntry.offset), payloadStart + Number(pkgEntry.offset) + pkgEntry.size).toString('utf8'));
@@ -487,9 +520,17 @@ async function runGuest() {
     // SEQUENCING (executed-run finding): the sidecar flushes are only
     // observable through the poller, so every gate waits on its own
     // marker; the escalation uses the OBSERVED pid.
+    const wrapperPid = brokenJob.child.pid;
+    if (wrapperPid) launchedPids.push(wrapperPid); // RP-1/RP-2: the wrapper itself is tracked before any wait
     const pidLine = await brokenJob.waitFor(/^JOB-PID:(\d+)$/, 240000);
     const pid = pidLine ? Number(/^JOB-PID:(\d+)$/.exec(pidLine)[1]) : brokenJob.getPid();
     if (pid) launchedPids.push(pid);
+    else if (pidLine === null) {
+      // The marker never arrived: kill the WRAPPER — closing its job handle
+      // lets the kernel take down the whole tree — instead of leaving an
+      // untracked tree to the wrapper's own 30-minute ceiling (RP-1).
+      spawnSync('taskkill', ['/PID', String(wrapperPid), '/T', '/F'], { windowsHide: true });
+    }
     const appExit = await brokenJob.waitFor(/^JOB-APP-EXIT$/, 60000);
     if (!appExit && pid) {
       // A corrupt-asar Electron launch can sit on an error dialog — tree-kill
@@ -552,6 +593,11 @@ async function runGuest() {
     return { client: await CdpClient.connect(page.webSocketDebuggerUrl) };
   };
   const withApp = async (stepName, fn) => {
+    // CS-6: the userData dir is shared across launches and taskkill /F skips
+    // Chromium's shutdown cleanup, so a previous launch's DevToolsActivePort
+    // can survive; clear it BEFORE the new launch so the freshness poll can
+    // never read a stale (or worse, OS-reassigned) port.
+    try { fs.rmSync(path.join(userData, 'DevToolsActivePort'), { force: true }); } catch { /* best-effort */ }
     const job = launchInJob(exe, ['--remote-debugging-port=0', `--user-data-dir=${userData}`], candidateDir,
       { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY, TRAININGAPP_QUALIFY_OFFLINE: '1' });
     const child = job.child;
@@ -567,15 +613,24 @@ async function runGuest() {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
+      // RP-2/RP-4: the WRAPPER is tracked before any wait, and a missing
+      // app PID no longer throws from finally — that replaced the original
+      // step error; record the gap in the step list instead. The kernel
+      // sweep still runs against whatever the wrapper reported.
+      const wrapperPid = job.child?.pid;
+      if (wrapperPid) launchedPids.push(wrapperPid);
       const pid = job.getPid();
-      if (!pid) fail(`step ${stepName}: the job wrapper never reported the app pid`);
-      launchedPids.push(pid);
+      if (!pid) steps.push({ name: stepName, status: 'fail', answer: '', detail: 'the job wrapper never reported the app pid' });
+      else launchedPids.push(pid);
       // R18: orderly shutdown — the DRIVER kills the APP root (alive, so the
       // /T tree kill is valid) and then AWAITS the wrapper's own completion
       // protocol (JOB-APP-EXIT -> job release -> JOB-DONE). The wrapper is
-      // never killed by the driver; killing it would skip the finally that
-      // performs the kernel sweep and emits the marker.
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      // never killed by the driver when the app PID is known; killing it
+      // would skip the finally that performs the kernel sweep. If NO pid was
+      // ever reported (RP-1), kill the WRAPPER: its finally still runs, the
+      // job handle closes and the kernel takes the tree down.
+      if (pid) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      else if (wrapperPid) spawnSync('taskkill', ['/PID', String(wrapperPid), '/T', '/F'], { windowsHide: true });
       const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 60000);
       const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 60000);
       const done = await job.waitFor(/^JOB-DONE$/, 60000);
@@ -674,10 +729,18 @@ async function runGuest() {
   assertOfflineAndClean(candidateDir, userData, 'returning');
   // (R10) cleanup happens in the finally below; the record's cleanup fields
   // are filled from the OBSERVED result, never asserted ahead of it.
+  const observedProfiles = new Set(
+    steps.map((step) => step.name)
+      .map((name) => (name.endsWith('-quality') ? 'Quality' : name.endsWith('-fast') ? 'Fast' : null))
+      .filter(Boolean),
+  );
   const record = {
     schemaVersion: 1,
     head, testedHead: head, joinedDigest: digest,
-    profile: 'Fast',
+    // IA-1: record the OBSERVED profile contract, not a hardcoded literal —
+    // the validator checks membership only, so a hardcoded 'Fast' could
+    // describe a run whose Quality legs actually executed.
+    profile: observedProfiles.has('Quality') ? 'Quality' : 'Fast',
     packs: packIdentities,
     steps,
     installedPath: candidateDir,
@@ -722,8 +785,13 @@ const validateFile = option('--validate');
 if (validateFile) {
   try {
     const record = readJson(path.resolve(validateFile));
-    const expectedDigest = option('--expected-digest') ?? first(record, ['joinedDigest', 'joinedSha256', 'digest']);
-    const expectedHead = option('--expected-head') ?? first(record, ['head', 'testedHead', 'headSha', 'commit']);
+    // TF-1 (production half): the CLI fallback that derives the expected
+    // digest/head FROM THE RECORD UNDER TEST is self-referential — a record
+    // that agrees with itself validates itself. External expectations are
+    // now REQUIRED on this path; omitting them is a usage error.
+    const expectedDigest = option('--expected-digest');
+    const expectedHead = option('--expected-head');
+    if (!expectedDigest || !expectedHead) fail('--validate requires --expected-digest <sha256> and --expected-head <sha> (self-derived expectations are not evidence)');
     validatePortableAttempt(record, { expectedDigest, expectedHead });
     console.log('qualify-portable-guest: attempt valid');
   } catch (error) {

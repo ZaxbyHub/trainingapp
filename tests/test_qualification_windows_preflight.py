@@ -66,7 +66,9 @@ CAPABILITY_TOKENS = {
     "staged-model": ["model", "staged"],
 }
 
-MISSING_KEY_RE = re.compile(r"missing|absent|unavail|lacking|problem|fail|blocked", re.I)
+MISSING_KEY_RE = re.compile(
+    r"missing|absent|unavail|lacking|problem|fail|blocked", re.I
+)
 NODE = shutil.which("node")
 
 
@@ -107,7 +109,9 @@ NPM_SUITES = [name for name, cmd in ROSTER if cmd.startswith("npm")]
 PYTHON_SUITES = [name for name, cmd in ROSTER if "python" in cmd]
 
 
-def _run(args: list[str], env: dict[str, str] | None = None, timeout: int = 90) -> subprocess.CompletedProcess:
+def _run(
+    args: list[str], env: dict[str, str] | None = None, timeout: int = 90
+) -> subprocess.CompletedProcess:
     child_env = dict(os.environ)
     if env:
         child_env.update(env)
@@ -128,7 +132,9 @@ def _matrix(missing: str | None) -> str:
     return json.dumps(matrix)
 
 
-def _parse_report(proc: subprocess.CompletedProcess, report_path: Path) -> dict[str, Any]:
+def _parse_report(
+    proc: subprocess.CompletedProcess, report_path: Path
+) -> dict[str, Any]:
     if report_path.is_file():
         try:
             return json.loads(report_path.read_text(encoding="utf-8"))
@@ -155,6 +161,7 @@ def _preflight(missing: str | None, tmp_path: Path) -> tuple[dict[str, Any], str
         "--preflight mode)",
     )
     matrix = _matrix(missing)
+    timeouts: list[str] = []
     last: tuple[dict[str, Any], str] = ({}, "")
     for form in ("cli", "env"):
         report_path = tmp_path / f"preflight-{missing}-{form}.json"
@@ -166,13 +173,21 @@ def _preflight(missing: str | None, tmp_path: Path) -> tuple[dict[str, Any], str
             env["QUALITY_HARNESS_CAPABILITIES"] = matrix
         try:
             proc = _run(args, env=env, timeout=90)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as timeout:
+            # TF-7: a hang is a blocking defect, not a missing preflight
+            # surface — record it and fail loudly if no form completes.
+            timeouts.append(f"{form}: killed after {timeout.timeout}s")
             continue
         report = _parse_report(proc, report_path)
         output = f"{proc.stdout}\n{proc.stderr}"
         last = (report, output)
         if _find_preflight(report):
             return report, output
+    if timeouts and not last[1]:
+        _require(
+            False,
+            f"the harness preflight HUNG instead of reporting: {'; '.join(timeouts)}",
+        )
     return last
 
 
@@ -221,7 +236,13 @@ def _is_missing_marker(node: Any) -> bool:
     if isinstance(node, bool):
         return node is False
     if isinstance(node, str):
-        return bool(re.search(r"missing|absent|unavail|lacking|not\s+installed|not\s+found", node, re.I))
+        return bool(
+            re.search(
+                r"missing|absent|unavail|lacking|not\s+installed|not\s+found",
+                node,
+                re.I,
+            )
+        )
     return False
 
 
@@ -237,7 +258,9 @@ def _missing_entry(preflight: dict[str, Any], capability: str) -> dict[str, Any]
         key_text = f"{path_text} {subtree_text}"
         if not any(token.lower() in key_text for token in tokens):
             continue
-        marked = any(MISSING_KEY_RE.search(segment) for segment in path) or _is_missing_marker(value)
+        marked = any(
+            MISSING_KEY_RE.search(segment) for segment in path
+        ) or _is_missing_marker(value)
         if not marked:
             continue
         candidates.append((path, value))
@@ -253,7 +276,13 @@ def _is_blocked(report: dict[str, Any]) -> bool:
     for path, value in _walk(report):
         if not path:
             continue
-        if re.search(r"blocked", path[-1], re.I) and value not in (False, None, 0, "", []):
+        if re.search(r"blocked", path[-1], re.I) and value not in (
+            False,
+            None,
+            0,
+            "",
+            [],
+        ):
             return True
         if isinstance(value, str) and re.fullmatch(r"blocked", value.strip(), re.I):
             return True
@@ -276,11 +305,15 @@ def _executed_gates(report: dict[str, Any]) -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def complete_preflight(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], str]:
+def complete_preflight(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[dict[str, Any], str]:
     return _preflight(None, tmp_path_factory.mktemp("preflight-complete"))
 
 
-def test_the_harness_exposes_a_windows_preflight(complete_preflight: tuple[dict[str, Any], str]) -> None:
+def test_the_harness_exposes_a_windows_preflight(
+    complete_preflight: tuple[dict[str, Any], str]
+) -> None:
     report, output = complete_preflight
     preflight = _find_preflight(report)
     _require(
@@ -290,7 +323,9 @@ def test_the_harness_exposes_a_windows_preflight(complete_preflight: tuple[dict[
     )
 
 
-def test_a_complete_capability_matrix_is_not_blocked(complete_preflight: tuple[dict[str, Any], str]) -> None:
+def test_a_complete_capability_matrix_is_not_blocked(
+    complete_preflight: tuple[dict[str, Any], str]
+) -> None:
     report, output = complete_preflight
     _require(
         not _is_blocked(report),
@@ -306,7 +341,9 @@ def test_a_missing_prerequisite_is_named_with_the_suites_it_affects(
     case_dir.mkdir(parents=True, exist_ok=True)
     report, output = _preflight(capability, case_dir)
     preflight = _find_preflight(report)
-    _require(bool(preflight), f"the harness report exposes no preflight results:\n{output}")
+    _require(
+        bool(preflight), f"the harness report exposes no preflight results:\n{output}"
+    )
     _require(
         _is_blocked(report),
         f"a missing {capability} must block the verdict; report was:\n{json.dumps(report)}",
@@ -345,14 +382,25 @@ def test_a_missing_prerequisite_is_named_with_the_suites_it_affects(
         f"the preflight names {capability} even when the capability matrix is complete, "
         "so the report cannot distinguish a missing prerequisite",
     )
-    affected = _suites(report)
+    # TF-4: an unrelated roster-name echo anywhere in the report must not
+    # satisfy the "names WHICH suite it affects" requirement — a suite only
+    # counts as affected when it appears in the same SUBTREE that names the
+    # missing capability (the missing-prerequisite entry), not anywhere in
+    # the document.
+    affected: set[str] = set()
+    for _, node in _walk(report):
+        if _mentions(node, CAPABILITY_TOKENS[capability]):
+            affected |= _suites(node)
     _require(
         bool(affected),
-        f"the preflight must name the suite(s) the missing {capability} affects",
+        f"the preflight must name the suite(s) the missing {capability} affects "
+        f"(a suite bound to the {capability} mention's subtree, not an unrelated roster echo)",
     )
 
 
-def test_a_blocked_full_run_executes_no_gate_and_withholds_the_verdict(tmp_path: Path) -> None:
+def test_a_blocked_full_run_executes_no_gate_and_withholds_the_verdict(
+    tmp_path: Path,
+) -> None:
     report_path = tmp_path / "blocked-run.json"
     proc = _run(
         [

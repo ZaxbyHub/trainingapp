@@ -93,6 +93,8 @@ public static class QualifyJob {
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool ResumeThread(IntPtr thread);
   [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateProcess(IntPtr process, uint exitCode);
+  [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
@@ -121,7 +123,13 @@ public static class QualifyJob {
     # R20: containment is established BEFORE the first application instruction
     # executes (the target is CREATE_SUSPENDED until ResumeThread below), so
     # no descendant can be born outside the job.
-    if (-not [QualifyJob]::AssignProcessToJobObject($job, $pi.hProcess)) { throw ('AssignProcessToJobObject failed: ' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
+    if (-not [QualifyJob]::AssignProcessToJobObject($job, $pi.hProcess)) {
+      # IA-7: a process that never joined the job is NOT covered by
+      # kill-on-close — terminate the suspended target explicitly so the
+      # assignment-failure path cannot leak it.
+      [QualifyJob]::TerminateProcess($pi.hProcess, 1) | Out-Null
+      throw ('AssignProcessToJobObject failed: ' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
     [QualifyJob]::ResumeThread($pi.hThread) | Out-Null
     Write-Marker "JOB-PID:$($pi.dwProcessId)"
     # Wait for the target to exit (WAIT_OBJECT_0 = 0), 30-minute ceiling.

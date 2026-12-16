@@ -137,6 +137,11 @@ const probePythonImport = () => {
 // R7: the probe must exercise the WASM capability, not just file presence —
 // a real WebAssembly.instantiate smoke in a child process; a failure to
 // instantiate reports the prerequisite as missing before gates run.
+// IA-2 (disclosed scope): this exercises the HOST runtime's WASM support —
+// it verifies presence of the shipped artifact and host capability, NOT the
+// integrity or guest-renderer compatibility of the ort-wasm bytes themselves
+// (that is covered by the bundle gate's --verify-hashes pinning at build
+// time and the distribution-time guest run).
 const probeWasm = () => {
   const present = [
     'web_ui/public/ort/ort-wasm-simd-threaded.wasm',

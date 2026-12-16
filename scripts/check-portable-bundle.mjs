@@ -119,7 +119,10 @@ const readAsar = () => {
       if (fs.existsSync(file) && fs.statSync(file).isFile()) ASAR_ENTRIES.set(entry, { unpackedPath: file, size: fs.statSync(file).size });
       continue;
     }
-    if (fs.existsSync(file) && fs.statSync(file).isFile()) ASAR_ENTRIES.set(entry, { unpackedPath: file, size: fs.statSync(file).size });
+    // IA-5/CS-2: only entries Electron itself marks unpacked resolve to the
+    // mirror; a stale file under app.asar.unpacked for a PACKED entry must
+    // not shadow the archive bytes the runtime would actually serve.
+    void file;
   }
 };
 const asarBytes = (entry) => entry?.bytes ?? (entry?.unpackedPath ? fs.readFileSync(entry.unpackedPath) : null);
@@ -544,14 +547,26 @@ if (fs.existsSync(rendererManifestPath)) {
           );
           continue;
         }
-        const abs = path.resolve(rendererManifestPath, '..', file.path);
+        // CS-1: the renderer path must stay inside the renderer models root
+        // (same fail-closed containment the main manifest's entry path
+        // gets) — an escaping path would let the gate satisfy the offline
+        // asset check against a file OUTSIDE the bundle copy.
+        const rendererBase = path.dirname(rendererManifestPath);
+        const rendererAbs = path.resolve(rendererBase, file.path);
+        const rendererRel = path.relative(rendererBase, rendererAbs);
+        if (path.isAbsolute(file.path) || rendererRel.startsWith('..') || path.isAbsolute(rendererRel)) {
+          failures.push(
+            `resources/web_ui/models/manifest.json: ${entry.id ?? '(unnamed)'}: ${file.path} resolves outside the renderer models root`,
+          );
+          continue;
+        }
         check(
           `resources/web_ui/models/${file.path}`,
-          () => fs.existsSync(abs),
+          () => fs.existsSync(rendererAbs),
           'required browser offline runtime asset missing from the renderer copy',
         );
-        if (WEIGHT_EXT.test(file.path) && fs.existsSync(abs)) {
-          const size = fs.statSync(abs).size;
+        if (WEIGHT_EXT.test(file.path) && fs.existsSync(rendererAbs)) {
+          const size = fs.statSync(rendererAbs).size;
           check(
             `resources/web_ui/models/${file.path}`,
             () => size >= MIN_WEIGHT_BYTES,

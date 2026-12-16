@@ -37,8 +37,22 @@ turn the check off.
 ## Canonical build recipe
 
 ```bash
-node scripts/build-portable-release.mjs --out .release-portable
+node scripts/build-portable-release.mjs
 ```
+
+The output directory is FIXED at `desktop/desktop-release/staging/` —
+`--out` may only repeat that path. The staged candidate is then qualified
+and promoted:
+
+```bash
+node scripts/qualify-portable-guest.mjs   # writes staging/portable-attempt.json
+node scripts/build-portable-release.mjs --emit-distribution \
+     --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z
+```
+
+Promotion validates the guest attempt record against the archive digest and
+the current head, then moves the archive, its parts, both checksum files and
+`README-portable.txt` into `distribution/`.
 
 The script is the single recipe: it checks the real model/pack sources,
 runs `prepare-models` → renderer `build:desktop` → desktop `compile` →
