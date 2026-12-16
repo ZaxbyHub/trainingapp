@@ -190,6 +190,7 @@ export const launchInJob = (exe, args, cwd, env) => {
   // R22: parse the protocol LINE-BUFFERED (readline) — a chunk boundary can
     // split the PID digits, so partial markers are never committed.
   let jobPid = null;
+  let exited = false;
   const lines = [];
   const errorLines = [];
   const waiters = [];
@@ -206,6 +207,14 @@ export const launchInJob = (exe, args, cwd, env) => {
   child.stderr.on('data', (chunk) => errorLines.push(chunk));
   const waitFor = (pattern, timeoutMs) => new Promise((resolve) => {
     drainProtocol();
+    // FBR-2: after wrapper exit no further marker can ever arrive — a
+    // waiter registered post-exit must resolve immediately (against the
+    // final sidecar content) instead of burning its full timeout.
+    if (exited) {
+      for (const line of lines) if (pattern.test(line)) { resolve(line); return; }
+      resolve(null);
+      return;
+    }
     const waiter = { pattern, resolve };
     waiters.push(waiter);
     const timer = setTimeout(() => {
@@ -248,6 +257,7 @@ export const launchInJob = (exe, args, cwd, env) => {
   // Poll the sidecar so waitFor() observes markers as they flush.
   const protocolPoller = setInterval(drainProtocol, 250);
   child.once('exit', () => {
+    exited = true;
     try { clearInterval(protocolPoller); } catch { /* detached */ }
     drainProtocol();
     // RP-9: the wrapper has exited — no further marker can arrive, so
@@ -364,7 +374,10 @@ class CdpClient {
       // The pending entry MUST be removed on timeout (RP-5): a late response
       // for a settled id would otherwise resolve nothing and leak the entry.
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`cdp ${method} timed out`)); }, READ_TIMEOUT_MS);
-      this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject });
+      this.pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value); },
+        reject: (error) => { clearTimeout(timer); reject(error); },
+      });
     });
   }
   encodeFrame(text) {
@@ -593,11 +606,18 @@ async function runGuest() {
     return { client: await CdpClient.connect(page.webSocketDebuggerUrl) };
   };
   const withApp = async (stepName, fn) => {
-    // CS-6: the userData dir is shared across launches and taskkill /F skips
-    // Chromium's shutdown cleanup, so a previous launch's DevToolsActivePort
-    // can survive; clear it BEFORE the new launch so the freshness poll can
-    // never read a stale (or worse, OS-reassigned) port.
-    try { fs.rmSync(path.join(userData, 'DevToolsActivePort'), { force: true }); } catch { /* best-effort */ }
+    // CS-6/FBR-5: the userData dir is shared across launches and taskkill /F
+    // skips Chromium's shutdown cleanup, so a previous launch's
+    // DevToolsActivePort can survive; clear it BEFORE the new launch. A
+    // failed removal must fail the launch — silently proceeding would trust
+    // exactly the stale file this safeguard exists to remove.
+    const portFile = path.join(userData, 'DevToolsActivePort');
+    try {
+      fs.rmSync(portFile, { force: true });
+    } catch (stalePortError) {
+      fail(`step ${stepName}: cannot clear the previous launch's DevToolsActivePort (${stalePortError instanceof Error ? stalePortError.message : stalePortError}); the freshness safeguard cannot be established`);
+    }
+    if (fs.existsSync(portFile)) fail(`step ${stepName}: DevToolsActivePort still present after removal; the freshness safeguard cannot be established`);
     const job = launchInJob(exe, ['--remote-debugging-port=0', `--user-data-dir=${userData}`], candidateDir,
       { ...process.env, HTTP_PROXY: OFFLINE_PROXY, HTTPS_PROXY: OFFLINE_PROXY, TRAININGAPP_QUALIFY_OFFLINE: '1' });
     const child = job.child;
@@ -613,10 +633,11 @@ async function runGuest() {
       steps.push({ name: stepName, status: 'fail', answer: '', detail: String(error) });
       throw error;
     } finally {
-      // RP-2/RP-4: the WRAPPER is tracked before any wait, and a missing
-      // app PID no longer throws from finally — that replaced the original
-      // step error; record the gap in the step list instead. The kernel
-      // sweep still runs against whatever the wrapper reported.
+      // RP-2/RP-4/FBR-3: the WRAPPER is tracked before any wait, and the
+      // finally block NEVER throws — a throw here would replace the
+      // original step error. Cleanup uncertainty is recorded as fail
+      // steps; the terminal guarantees live in verifyNoSurvivors() and
+      // cleanup(), which both run after the loop regardless.
       const wrapperPid = job.child?.pid;
       if (wrapperPid) launchedPids.push(wrapperPid);
       const pid = job.getPid();
@@ -625,18 +646,23 @@ async function runGuest() {
       // R18: orderly shutdown — the DRIVER kills the APP root (alive, so the
       // /T tree kill is valid) and then AWAITS the wrapper's own completion
       // protocol (JOB-APP-EXIT -> job release -> JOB-DONE). The wrapper is
-      // never killed by the driver when the app PID is known; killing it
-      // would skip the finally that performs the kernel sweep. If NO pid was
-      // ever reported (RP-1), kill the WRAPPER: its finally still runs, the
-      // job handle closes and the kernel takes the tree down.
+      // never killed by the driver when the app PID is known. If NO pid was
+      // ever reported (RP-1), kill the WRAPPER instead: the kernel closes
+      // its job handle and KILL_ON_JOB_CLOSE takes the whole tree down.
+      // (Forced termination does NOT run the wrapper's PowerShell finally —
+      // the kernel does the containment work.)
       if (pid) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
       else if (wrapperPid) spawnSync('taskkill', ['/PID', String(wrapperPid), '/T', '/F'], { windowsHide: true });
-      const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 60000);
-      const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 60000);
-      const done = await job.waitFor(/^JOB-DONE$/, 60000);
-      if (closeErr) fail(`step ${stepName}: the job handle release failed (${closeErr}); tree termination unverified`);
-      if (!done) fail(`step ${stepName}: the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}`);
-      void appExit;
+      try {
+        const appExit = await job.waitFor(/^JOB-APP-EXIT$/, 60000);
+        const closeErr = await job.waitFor(/^JOB-CLOSE-ERR:/, 60000);
+        const done = await job.waitFor(/^JOB-DONE$/, 60000);
+        if (closeErr) steps.push({ name: stepName, status: 'fail', answer: '', detail: `the job handle release failed (${closeErr}); tree termination unverified` });
+        if (!done) steps.push({ name: stepName, status: 'fail', answer: '', detail: `the job wrapper never completed (no JOB-DONE); tree termination unobserved${job.getErrors() ? ': ' + job.getErrors().slice(0, 200) : ''}` });
+        void appExit;
+      } catch (shutdownObservationError) {
+        steps.push({ name: stepName, status: 'fail', answer: '', detail: `shutdown observation error: ${String(shutdownObservationError)}` });
+      }
     }
   };
   // Real file import: locate the file input node over CDP and hand it the

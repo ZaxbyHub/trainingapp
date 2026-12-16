@@ -676,7 +676,11 @@ def test_checker_rejects_a_renderer_path_escaping_the_models_root(tmp_path: Path
         )
     )
     entry = manifest["models"][0]["files"][0]
-    entry["path"] = "../../outside-ort.bin"
+    # models/ -> web_ui/ -> resources/ -> win-unpacked/ -> tmp_path: four
+    # traversals land EXACTLY on the created outside file, so the control
+    # proves an existing outside asset cannot satisfy the check (not merely
+    # a missing file).
+    entry["path"] = "../../../../outside-ort.bin"
     entry["sizeBytes"] = 16 * 1024 * 1024
     _write(root, "resources/web_ui/models/manifest.json", json.dumps(manifest))
     result = _check(root)

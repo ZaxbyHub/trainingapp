@@ -114,15 +114,14 @@ const readAsar = () => {
   };
   visit(directory);
   for (const [entry, meta] of [...ASAR_ENTRIES]) {
-    const file = path.join(UNPACKED_ROOT, ...entry.split('/'));
-    if (meta.unpacked) {
-      if (fs.existsSync(file) && fs.statSync(file).isFile()) ASAR_ENTRIES.set(entry, { unpackedPath: file, size: fs.statSync(file).size });
+    if (!meta.unpacked) {
+      // IA-5/CS-2: only entries Electron itself marks unpacked resolve to
+      // the app.asar.unpacked mirror; a stale mirror file for a PACKED
+      // entry must not shadow the archive bytes the runtime would serve.
       continue;
     }
-    // IA-5/CS-2: only entries Electron itself marks unpacked resolve to the
-    // mirror; a stale file under app.asar.unpacked for a PACKED entry must
-    // not shadow the archive bytes the runtime would actually serve.
-    void file;
+    const file = path.join(UNPACKED_ROOT, ...entry.split('/'));
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) ASAR_ENTRIES.set(entry, { unpackedPath: file, size: fs.statSync(file).size });
   }
 };
 const asarBytes = (entry) => entry?.bytes ?? (entry?.unpackedPath ? fs.readFileSync(entry.unpackedPath) : null);

@@ -193,11 +193,19 @@ def _preflight(missing: str | None, tmp_path: Path) -> tuple[dict[str, Any], str
 
 def _walk(node: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Any]]:
     found: list[tuple[tuple[str, ...], Any]] = []
+    # TF-4/FBR-7 root cause: container nodes (dicts/lists) were never
+    # yielded themselves, only their leaves — so _missing_entry could never
+    # find the per-capability entry DICT and every run silently fell into
+    # the weak whole-report fallback. Containers are yielded too (non-root).
     if isinstance(node, dict):
+        if path:
+            found.append((path, node))
         for key, value in node.items():
             found.append((path + (str(key),), value))
             found.extend(_walk(value, path + (str(key),)))
     elif isinstance(node, list):
+        if path:
+            found.append((path, node))
         for index, value in enumerate(node):
             found.extend(_walk(value, path + (str(index),)))
     return found
@@ -382,19 +390,17 @@ def test_a_missing_prerequisite_is_named_with_the_suites_it_affects(
         f"the preflight names {capability} even when the capability matrix is complete, "
         "so the report cannot distinguish a missing prerequisite",
     )
-    # TF-4: an unrelated roster-name echo anywhere in the report must not
-    # satisfy the "names WHICH suite it affects" requirement — a suite only
-    # counts as affected when it appears in the same SUBTREE that names the
-    # missing capability (the missing-prerequisite entry), not anywhere in
-    # the document.
-    affected: set[str] = set()
-    for _, node in _walk(report):
-        if _mentions(node, CAPABILITY_TOKENS[capability]):
-            affected |= _suites(node)
+    # TF-4/FBR-7: an unrelated roster-name echo (e.g. a plannedGates list)
+    # is PRESENT IN BOTH REPORTS — the complete-matrix baseline echoes the
+    # same constant roster — while a real affected-suite listing appears
+    # only in the missing-capability run. Bind the affected set to that
+    # diff instead of the whole document.
+    affected = _suites(report) - _suites(complete)
     _require(
         bool(affected),
         f"the preflight must name the suite(s) the missing {capability} affects "
-        f"(a suite bound to the {capability} mention's subtree, not an unrelated roster echo)",
+        f"(suites present in the missing run but absent from the complete-matrix "
+        f"baseline — a constant roster echo does not count)",
     )
 
 

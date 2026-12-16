@@ -45,7 +45,9 @@ The output directory is FIXED at `desktop/desktop-release/staging/` —
 and promoted:
 
 ```bash
-node scripts/qualify-portable-guest.mjs   # writes staging/portable-attempt.json
+node scripts/qualify-portable-guest.mjs --run \
+     --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z \
+     --head <commit-sha>   # runs the disposable-guest qualification; writes staging/portable-attempt.json
 node scripts/build-portable-release.mjs --emit-distribution \
      --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z
 ```
