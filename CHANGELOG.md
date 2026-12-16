@@ -48,9 +48,12 @@
   output directory is FIXED at `desktop/desktop-release/staging/` (`--out`
   may only repeat it — the previously documented `--out .release-portable`
   is no longer accepted), and the release workflow gains a qualification and
-  promotion stage: `scripts/qualify-portable-guest.mjs` runs the packaged
-  candidate on a disposable Windows guest and writes
-  `staging/portable-attempt.json`, and
+  promotion stage: `scripts/qualify-portable-guest.mjs --run --archive
+  <candidate> --head <sha> --document <file> --out
+  desktop/desktop-release/staging/portable-attempt.json` runs the packaged
+  candidate on a disposable Windows guest (a document import is required for
+  the offline-return steps) and writes the receipt to the staging directory,
+  and
   `build-portable-release.mjs --emit-distribution --archive <candidate>`
   validates that receipt against the archive digest and current head before
   promoting the archive, its parts, checksums and README into

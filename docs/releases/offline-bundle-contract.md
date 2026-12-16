@@ -47,7 +47,13 @@ and promoted:
 ```bash
 node scripts/qualify-portable-guest.mjs --run \
      --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z \
-     --head <commit-sha>   # runs the disposable-guest qualification; writes staging/portable-attempt.json
+     --head <commit-sha> \
+     --document <path-to-course-or-doc-file> \
+     --out desktop/desktop-release/staging/portable-attempt.json
+# Runs the disposable-guest qualification (run it from the repository root,
+# inside the Windows guest); writes staging/portable-attempt.json. The
+# document import exercises the persisted-identity offline-return path and
+# is required — without it the returning steps cannot satisfy the receipt.
 node scripts/build-portable-release.mjs --emit-distribution \
      --archive desktop/desktop-release/staging/TrainingApp-portable-<version>-<sha>-win64.7z
 ```

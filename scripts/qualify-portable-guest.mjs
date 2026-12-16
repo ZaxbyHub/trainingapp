@@ -2,7 +2,7 @@
 // scripts/qualify-portable-guest.mjs — guest-side qualification producer
 // (issue #436 AC2). Two surfaces:
 //
-//   --validate <attempt.json> [--expected-digest <sha256>] [--expected-head <commit>]
+//   --validate <attempt.json> --expected-digest <sha256> --expected-head <commit>
 //       Pure validator (also exported): rejects missing, stale, synthetic,
 //       non-Windows, digest-mismatched, incomplete attempts and attempts whose
 //       broken-copy control is absent, unrejected, not separately digested, or
@@ -796,7 +796,8 @@ async function runGuest() {
   // FBR2-1: shutdown uncertainty makes a successful receipt IMPOSSIBLE —
   // it must not merely coexist with a passing step (the validator's
   // step-required check accepts any matching passing step). This gate runs
-  // BEFORE the first validate/write, and again after cleanup below.
+  // BEFORE the first validate/write (the cleanup-verified gate below the
+  // write is a separate, pre-existing safeguard).
   if (shutdownUncertain.length) {
     fail(`qualification shutdown could not be verified; no receipt published (${shutdownUncertain.slice(0, 6).join('; ')})`);
   }
