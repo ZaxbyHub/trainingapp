@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 from urllib.parse import unquote, unquote_to_bytes
 
+import anyio
 from fastapi import FastAPI, File, HTTPException, Request, Security, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -1032,6 +1033,10 @@ async def install_pack(
     pm = _require_pack_manager()
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
+    if not file.filename.lower().endswith(".zip"):
+        raise HTTPException(
+            status_code=400, detail="pack install accepts .zip archives only"
+        )
     wire_size = _upload_size(file)
     if wire_size > PACK_ZIP_MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -1039,23 +1044,49 @@ async def install_pack(
             detail="File too large. Maximum size is 512 MiB. Uploaded file is "
             f"{wire_size / (1024 * 1024):.1f} MiB",
         )
+    await file.seek(0)
+    install_cancelled = threading.Event()
+
+    def _extract_install_and_cleanup():
+        tmp_dir = None
+        try:
+            tmp_dir = _extract_pack_zip(file.file, file.filename)
+            if install_cancelled.is_set():
+                return None
+            # Extraction, install, and cleanup share one worker lifetime. The
+            # request handler waits for this worker on cancellation so FastAPI
+            # cannot close the upload while extraction is still reading it.
+            return pm.install(tmp_dir)
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    worker = asyncio.create_task(asyncio.to_thread(_extract_install_and_cleanup))
     try:
-        await file.seek(0)
-        tmp_dir = await asyncio.to_thread(
-            _extract_pack_zip, file.file, file.filename
-        )
+        result = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        install_cancelled.set()
+        # AnyIO cancellation scopes are level-triggered. Shield this cleanup
+        # wait so cancellation cannot make the request return while its worker
+        # still owns the upload file or staging directory.
+        with anyio.CancelScope(shield=True):
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # A direct task.cancel() is edge-triggered. Ignore repeats
+                    # here; the AnyIO shield prevents level-triggered repeats.
+                    if worker.done():
+                        break
+                except Exception:
+                    # The original cancellation takes precedence, but consume
+                    # the worker's exception below to avoid an orphan warning.
+                    break
+            if not worker.cancelled():
+                worker.exception()
+        raise
     except PackManagerError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    try:
-        try:
-            # Off-loop: extraction+ingest are CPU/IO bound sync work; run them
-            # in a worker thread so concurrent /ask requests are not starved
-            # (review round: the other long-running engine ops already do this).
-            result = await asyncio.to_thread(pm.install, tmp_dir)
-        except PackManagerError as e:
-            raise HTTPException(status_code=409, detail=str(e))
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
     return {
         "pack_id": result.pack_id,
         "version": result.version,

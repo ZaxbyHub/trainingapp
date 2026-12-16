@@ -238,7 +238,8 @@ function UpdatesSection(): React.ReactElement {
       const url = feedUrlDraft.trim();
       const result = await bridge.setUpdateFeed(url === '' ? null : url);
       if (!result.ok) {
-        showError(result.detail ?? 'Could not save the signed feed selection');
+        if (result.cancelled) setFeedSelectionNotice(result.detail ?? 'Update feed selection cancelled.');
+        else showError(result.detail ?? 'Could not save the signed feed selection');
         return;
       }
       const latest = await bridge.getUpdateStatus();
@@ -392,9 +393,8 @@ function UpdatesSection(): React.ReactElement {
       )}
       {status !== null && status.optIn && status.refused.length > 0 && (
         <p className="settings-text" data-testid="updates-refused">
-          {status.refused.length} update{status.refused.length === 1 ? '' : 's'} refused (signature
-          verification failed):{' '}
-          {status.refused.map((entry) => `${entry.packId} v${entry.version}`).join(', ')}
+          {status.refused.length} update{status.refused.length === 1 ? '' : 's'} refused:{' '}
+          {status.refused.map((entry) => `${entry.packId} v${entry.version} (${entry.reason})`).join(', ')}
         </p>
       )}
       {status !== null && status.optIn && status.checkedAt !== null && (

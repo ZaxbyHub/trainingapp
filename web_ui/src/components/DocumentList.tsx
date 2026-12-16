@@ -398,7 +398,7 @@ export const DocumentList: React.FC<DocumentListProps> = React.memo(
       const pending = pendingRemovalIdsRef.current;
       pending.add(docId);
       const index = docs.findIndex((doc) => documentEntryIdentity(doc) === docId);
-      const isLive = (doc: DocumentEntry) => !pending.has(documentEntryIdentity(doc));
+      const isLive = (doc: DocumentEntry) => doc.canDelete !== false && !pending.has(documentEntryIdentity(doc));
       const neighbour = docs.slice(index + 1).find(isLive) ?? docs.slice(0, index).reverse().find(isLive);
       const listEl = listRef.current;
       pendingDeletesRef.current += 1;

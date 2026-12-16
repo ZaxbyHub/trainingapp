@@ -7,6 +7,7 @@ import pytest
 
 import vector_store
 from document_processor import DocumentChunk
+from rag_engine import RAGConfig, RAGEngine
 from vector_store import VectorStore
 
 
@@ -232,7 +233,7 @@ def test_cr0678_hybrid_hits_keep_their_chunk_after_corpus_mutation(monkeypatch):
 
 @pytest.mark.parametrize("writer", ["add_chunks", "add_chunks_with_embeddings"])
 def test_cr0690_pending_delete_blocks_exact_doc_across_writers(writer):
-    store, _ = _pending_delete_store()
+    store, marker = _pending_delete_store()
     chunks = [
         _chunk("deleted-doc", 1, "must not be reingested"),
         _chunk("other-doc", 0, "unrelated user document"),
@@ -243,36 +244,42 @@ def test_cr0690_pending_delete_blocks_exact_doc_across_writers(writer):
     ]
 
     if writer == "add_chunks":
-        added = store.add_chunks(chunks)
+        blocked_doc_ids = set()
+        added = store.add_chunks(chunks, blocked_doc_ids=blocked_doc_ids)
+        assert isinstance(added, int)
         assert added == 2
+        assert blocked_doc_ids == {"deleted-doc"}
     else:
         store.add_chunks_with_embeddings([_vector_payload(chunk) for chunk in chunks])
 
-    assert "deleted-doc_0" not in store.collection.rows
+    assert store.collection.rows["deleted-doc_0"]["document"] == "old document text"
     assert "deleted-doc_1" not in store.collection.rows
     assert store.collection.rows["other-doc_0"]["metadata"]["doc_id"] == "other-doc"
     second_metadata = store.collection.rows["second-doc_0"]["metadata"]
     assert second_metadata["doc_id"] == "second-doc"
     if writer == "add_chunks_with_embeddings":
         assert second_metadata["pack_id"] == "pack-a"
-    assert "deleted-doc" not in store.metadata["documents"]
-    assert "deleted-doc" not in store.metadata["pending_user_deletes"]
+    assert "deleted-doc" in store.metadata["documents"]
+    assert store.metadata["pending_user_deletes"]["deleted-doc"] == marker
 
 
 @pytest.mark.parametrize("writer", ["add_chunks", "add_chunks_with_embeddings"])
 def test_cr0690_all_blocked_ingest_is_reported_as_failure(writer):
     store, _ = _pending_delete_store()
     chunk = _chunk("deleted-doc", 1, "must not be reported as ingested")
+    blocked_doc_ids = set()
 
     with pytest.raises(ValueError, match="pending"):
         if writer == "add_chunks":
-            store.add_chunks([chunk])
+            store.add_chunks([chunk], blocked_doc_ids=blocked_doc_ids)
         else:
             store.add_chunks_with_embeddings([_vector_payload(chunk)])
 
-    assert "deleted-doc_0" not in store.collection.rows
+    if writer == "add_chunks":
+        assert blocked_doc_ids == {"deleted-doc"}
+    assert store.collection.rows["deleted-doc_0"]["document"] == "old document text"
     assert "deleted-doc_1" not in store.collection.rows
-    assert "deleted-doc" not in store.metadata["pending_user_deletes"]
+    assert "deleted-doc" in store.metadata["pending_user_deletes"]
 
 
 @pytest.mark.parametrize("writer", ["add_chunks", "add_chunks_with_embeddings"])
@@ -286,8 +293,22 @@ def test_cr0690_pending_delete_rejects_same_id_pack_write(writer):
         else:
             store.add_chunks_with_embeddings([_vector_payload(pack_chunk)])
 
+    assert store.collection.rows["deleted-doc_0"]["document"] == "old document text"
     assert "deleted-doc_1" not in store.collection.rows
-    assert "deleted-doc" not in store.metadata["documents"]
+    assert "deleted-doc" in store.metadata["documents"]
+    assert "deleted-doc" in store.metadata["pending_user_deletes"]
+
+
+@pytest.mark.parametrize("invalid_id", [[], {}], ids=["array", "object"])
+def test_cr8637_malformed_pending_marker_preserves_document(invalid_id):
+    store, marker = _pending_delete_store()
+    marker["chunk_ids"].append(invalid_id)
+    previous_rows = store.collection.rows.copy()
+
+    assert store.delete_user_document("deleted-doc", set()) == "ambiguous"
+    assert store.collection.rows == previous_rows
+    assert "deleted-doc" in store.metadata["documents"]
+    assert store.metadata["pending_user_deletes"]["deleted-doc"] == marker
 
 
 def test_cr0690_pending_delete_preserves_a_new_pack_claim_on_target_rows():
@@ -309,3 +330,172 @@ def test_cr0690_pending_delete_preserves_a_new_pack_claim_on_target_rows():
     assert "deleted-doc_1" not in store.collection.rows
     assert "deleted-doc" in store.metadata["pending_user_deletes"]
     assert "other-doc_0" in store.collection.rows
+
+
+def _directory_engine(chunks, add_chunks):
+    engine = RAGEngine.__new__(RAGEngine)
+    engine.doc_processor = SimpleNamespace(
+        process_directory=lambda _directory: chunks
+    )
+    engine.vector_store = SimpleNamespace(add_chunks=add_chunks)
+    return engine
+
+
+def test_cr0690_directory_ingest_reports_partial_pending_delete_block(tmp_path):
+    chunks = [
+        SimpleNamespace(
+            text="blocked", source="blocked.txt", doc_id="blocked-doc"
+        ),
+        SimpleNamespace(
+            text="allowed", source="allowed.txt", doc_id="allowed-doc"
+        ),
+    ]
+
+    def add_chunks(_chunks, *, blocked_doc_ids=None):
+        if blocked_doc_ids is not None:
+            blocked_doc_ids.add("blocked-doc")
+        return 1
+
+    stats = _directory_engine(chunks, add_chunks).ingest_directory(str(tmp_path))
+
+    assert stats["success"] is False
+    assert stats["partial"] is True
+    assert stats["documents"] == 1
+    assert stats["chunks_total"] == 2
+    assert stats["chunks_added"] == 1
+    assert stats["blocked_doc_ids"] == ["blocked-doc"]
+    assert "Partially ingested" in stats["message"]
+
+
+def test_cr0690_directory_ingest_reports_all_blocked_as_failure(tmp_path):
+    chunks = [
+        SimpleNamespace(
+            text="blocked", source="blocked.txt", doc_id="blocked-doc"
+        )
+    ]
+
+    def add_chunks(_chunks, *, blocked_doc_ids=None):
+        if blocked_doc_ids is not None:
+            blocked_doc_ids.add("blocked-doc")
+        error_type = getattr(vector_store, "PendingDocumentDeleteError", ValueError)
+        raise error_type(
+            "Cannot ingest a document while its exact user deletion is pending"
+        )
+
+    stats = _directory_engine(chunks, add_chunks).ingest_directory(str(tmp_path))
+
+    assert stats["success"] is False
+    assert stats["partial"] is False
+    assert stats["documents"] == 0
+    assert stats["chunks_total"] == 1
+    assert stats["chunks_added"] == 0
+    assert stats["blocked_doc_ids"] == ["blocked-doc"]
+    assert "No documents ingested" in stats["message"]
+
+
+def test_cr0690_directory_ingest_propagates_unrelated_value_error(tmp_path):
+    chunks = [
+        SimpleNamespace(
+            text="blocked", source="blocked.txt", doc_id="blocked-doc"
+        )
+    ]
+
+    def add_chunks(_chunks, *, blocked_doc_ids=None):
+        if blocked_doc_ids is not None:
+            blocked_doc_ids.add("blocked-doc")
+        raise ValueError("pending is part of an unrelated validation error")
+
+    with pytest.raises(ValueError, match="unrelated validation error"):
+        _directory_engine(chunks, add_chunks).ingest_directory(str(tmp_path))
+
+
+def test_cr0690_delete_reports_protected_for_pack_only_exact_id():
+    store = VectorStore.__new__(VectorStore)
+    store._lock = RLock()
+    store.collection = _FakeCollection()
+    store.metadata = {"documents": {}}
+
+    assert (
+        store.delete_user_document("pack-only-doc", {"pack-only-doc"})
+        == "protected"
+    )
+
+
+def test_cr0690_delete_migrated_source_only_entry_uses_exact_source_rows():
+    source = "legacy.txt"
+    chunk_id = f"{source}_0"
+    store = VectorStore.__new__(VectorStore)
+    store._lock = RLock()
+    store.collection = _FakeCollection(
+        {
+            chunk_id: {
+                "document": "legacy document text",
+                "embedding": [0.1, 0.2],
+                "metadata": {
+                    "source": source,
+                    "source_path": source,
+                    "chunk_index": 0,
+                },
+            }
+        }
+    )
+    store.metadata = {
+        "documents": {
+            source: {
+                "doc_id": source,
+                "source_display": source,
+                "source_path": source,
+                "chunks": 1,
+            }
+        },
+        "pending_user_deletes": {},
+        "document_count": 1,
+        "chunk_count": 1,
+    }
+    store._save_metadata = lambda: None
+
+    assert store.delete_user_document(source, set()) == "deleted"
+    assert chunk_id not in store.collection.rows
+    assert source not in store.metadata["documents"]
+    assert not store.metadata["pending_user_deletes"]
+
+
+@pytest.mark.parametrize("question", ["Explain this slide", "Summarize the pinned lesson"])
+def test_cr0690_pinned_evidence_deduplicates_retrieved_doc_chunk_identity(question):
+    ordinary = DocumentChunk(
+        text="same content",
+        source="shared-source.txt",
+        chunk_index=0,
+        doc_id="stable-doc-id",
+    )
+    pinned = DocumentChunk(
+        text="same content",
+        source="shared-source.txt",
+        chunk_index=0,
+        doc_id="stable-doc-id",
+        chunk_id="stored-chunk-id",
+    )
+    engine = RAGEngine.__new__(RAGEngine)
+    engine._ensure_llm = lambda: None
+    engine._ensure_query_transformer = lambda: None
+    engine._query_transformer = None
+    engine.llm_init_error = None
+    engine.llm = SimpleNamespace(
+        answer_question=lambda _question=None, context="", *_args, **_kwargs: context
+    )
+    engine.config = RAGConfig()
+    engine.reranker = None
+    engine.vector_store = SimpleNamespace(
+        get_context=lambda *_args, **_kwargs: (
+            ordinary.text,
+            [ordinary.source],
+            [ordinary],
+        )
+    )
+
+    result = engine.query(question, pinned_evidence=[pinned])
+
+    assert result.answer.count(pinned.text) == 1
+    assert result.chunks_retrieved == 1
+    assert len(result.retrieved_chunks) == 1
+    assert result.retrieved_chunks[0]["doc_id"] == "stable-doc-id"

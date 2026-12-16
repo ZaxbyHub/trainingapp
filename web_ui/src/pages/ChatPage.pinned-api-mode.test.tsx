@@ -8,6 +8,7 @@ import '@testing-library/jest-dom';
 import * as ragModule from '../lib/rag/rag-orchestrator';
 import * as inferenceModule from '../lib/inference';
 import * as streamingModule from '../lib/streaming';
+import * as historyModule from '../lib/chat/history-snapshot';
 
 // Shared mock instance to track calls (assigned fresh in beforeEach)
 let mockStreamManagerInstance: {
@@ -133,8 +134,7 @@ describe('api-mode pinned-slide identifiers (issue #412)', () => {
   });
 
   /** Render ChatPage with a LIVE pin, exactly as App will. */
-  const renderWithLivePin = (stale = false) =>
-    render(
+  const pageWithPin = (stale = false) => (
       <ChatPage
         messages={[]}
         onMessagesChange={() => {}}
@@ -155,6 +155,25 @@ describe('api-mode pinned-slide identifiers (issue #412)', () => {
         onDismissPinnedSlide={() => {}}
       />
     );
+  const renderWithLivePin = (stale = false) => render(pageWithPin(stale));
+
+  it('keeps the pin the user clicked while desktop settings are loading', async () => {
+    let release!: (history: Awaited<ReturnType<typeof historyModule.buildDesktopHistorySnapshot>>) => void;
+    const history = new Promise<Awaited<ReturnType<typeof historyModule.buildDesktopHistorySnapshot>>>(
+      (resolve) => { release = resolve; },
+    );
+    const snapshot = vi.spyOn(historyModule, 'buildDesktopHistorySnapshot').mockReturnValueOnce(history);
+    const { rerender } = renderWithLivePin();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('pinned-slide-explain'));
+    });
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    rerender(pageWithPin(true));
+    await act(async () => { release([]); });
+    expect(mockStreamManagerInstance.startSSEStream.mock.calls[0]?.[1]).toMatchObject({
+      pinned_slide: { slide_id: '5rN4PvXJM5d', pack_id: 'pack-123' },
+    });
+  });
 
   it('[AC10-RED] the pinned-slide banner renders in api mode with a live pin', () => {
     renderWithLivePin();

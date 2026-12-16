@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,7 +86,7 @@ describe('desktop ask request boundaries', () => {
       const addPack = store.db.prepare('INSERT INTO packs (id, name, version, source_class, active) VALUES (?, ?, ?, ?, 1)');
       const addDocument = store.db.prepare('INSERT INTO docs (id, source_class, path, sha256, title, pack_id) VALUES (?, ?, ?, ?, ?, ?)');
       const addChunk = store.db.prepare('INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, 0, ?, ?)');
-      for (const pack of ['course-a', 'course-b']) {
+      for (const pack of ['course-a', 'course-b', ...Array.from({ length: 31 }, (_, i) => `other-${i}`)]) {
         addPack.run(pack, pack, '1.0.0', 'training');
         addDocument.run(pack, 'training', 'docs/slide-12-handoff.json', pack, 'Handoff', pack);
         addChunk.run(`chunk-${pack}`, pack, `Training evidence from ${pack}.`, pack);
@@ -94,6 +95,60 @@ describe('desktop ask request boundaries', () => {
       expect(resolvePinnedSlide(store, { slide_id: 'handoff' })).toBeUndefined();
       const resolved = resolvePinnedSlide(store, { slide_id: 'handoff', pack_id: 'course-b' });
       expect(resolved?.chunks.map((chunk) => chunk.text)).toEqual(['Training evidence from course-b.']);
+    } finally {
+      store?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  itReal('resolves a managed slide from its manifest when a user row kept the shared bytes first', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-412-shared-slide-'));
+    const installPath = path.join(dir, 'managed-course');
+    const slidePath = 'docs/slide-12-handoff.json';
+    const slideBytes = Buffer.from('{"title":"Handoff"}', 'utf8');
+    const sha256 = createHash('sha256').update(slideBytes).digest('hex');
+    let store: ReturnType<typeof openStore> | undefined;
+    try {
+      fs.mkdirSync(path.join(installPath, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(installPath, slidePath), slideBytes);
+      fs.writeFileSync(path.join(installPath, 'pack.json'), JSON.stringify({
+        id: 'course',
+        version: '1.0.0',
+        docs: [{ path: slidePath, sha256 }],
+      }));
+
+      store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: 8 });
+      const addPack = store.db.prepare(
+        'INSERT INTO packs (id, name, version, source_class, active, install_path) VALUES (?, ?, ?, ?, 1, ?)',
+      );
+      const addDocument = store.db.prepare(
+        'INSERT INTO docs (id, source_class, path, sha256, title, pack_id) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      const addClaim = store.db.prepare('INSERT INTO doc_claims (doc_id, claimant) VALUES (?, ?)');
+      const addChunk = store.db.prepare(
+        'INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, 0, ?, ?)',
+      );
+
+      addPack.run('course', 'Course', '1.0.0', 'training', installPath);
+      addDocument.run('shared-user-doc', 'user', 'imports/handout.pdf', sha256, 'Handoff', null);
+      addClaim.run('shared-user-doc', 'user');
+      addClaim.run('shared-user-doc', 'pack:course');
+      addChunk.run('chunk-shared-user-doc', 'shared-user-doc', 'Training evidence from the handoff slide.', sha256);
+
+      const resolved = resolvePinnedSlide(store, { slide_id: 'handoff', pack_id: 'course' });
+      expect(resolved?.packId).toBe('course');
+      expect(resolved?.chunks.map((chunk) => chunk.text)).toEqual(['Training evidence from the handoff slide.']);
+      expect(resolved?.chunks[0]?.source).toBe(slidePath);
+
+      const retained = path.join(installPath, 'pack.json');
+      fs.writeFileSync(retained, JSON.stringify({
+        id: 'course', version: '0.9.0', docs: [{ path: slidePath, sha256 }],
+      }));
+      expect(resolvePinnedSlide(store, { slide_id: 'handoff', pack_id: 'course' })).toBeUndefined();
+
+      const oversized = JSON.stringify({ id: 'course', version: '1.0.0', docs: [{ path: slidePath, sha256 }] });
+      fs.writeFileSync(retained, oversized + ' '.repeat(2 * 1024 * 1024));
+      expect(resolvePinnedSlide(store, { slide_id: 'handoff', pack_id: 'course' })).toBeUndefined();
     } finally {
       store?.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -126,8 +181,19 @@ describe('desktop ask request boundaries', () => {
     expect(response.status).toBe(200);
     expect(body.safety).toMatchObject({ category: 'clinical', matchedRules: expect.any(Array) });
     const audit = sensor.mock.calls.find(([event]) => event === '[trainingapp-audit]');
-    expect(audit?.[1]).toEqual({ event: 'clinical_refusal', ...body.safety });
-    expect(JSON.stringify(audit)).not.toContain(question);
+    expect(audit?.[1]).toEqual({
+      event: 'clinical_refusal', category: 'clinical', matchedRules: ['dosing-personal-take'],
+    });
+
+    const stream = await post('/ask/stream', { question });
+    const frames = (await stream.text()).split(/\r?\n\r?\n/)
+      .filter((frame) => frame.startsWith('data: '))
+      .map((frame) => JSON.parse(frame.slice(6)));
+    expect(stream.status).toBe(200);
+    expect(frames).toEqual([
+      expect.objectContaining({ token: expect.any(String) }),
+      expect.objectContaining({ done: true, citations: [] }),
+    ]);
     expect(query).not.toHaveBeenCalled();
   });
 });

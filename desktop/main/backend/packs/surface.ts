@@ -26,7 +26,11 @@ export function createPackSurface(manager: PackManager): PackSurfaceWithFileInst
         warnings: result.warnings,
       };
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch (error) {
+        console.warn('Could not remove the temporary pack extraction directory', dir, error);
+      }
     }
   };
 

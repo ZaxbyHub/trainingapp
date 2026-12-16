@@ -71,12 +71,16 @@ export async function downloadArtifactFileWithElectron(
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw new Error(`artifact download answered HTTP ${response.statusCode}`);
     }
+    // Chromium delivers decoded data, while Content-Length may still describe the wire bytes.
+    const header = response.headers['content-encoding'];
+    const encodings = Array.isArray(header) ? header.join(',') : header;
+    const encoded = encodings?.split(',').some((value) => value.trim().toLowerCase() !== 'identity');
     await stageArtifactStreamToFile(
       response,
       expectedBytes,
       destination,
       watchdog.signal,
-      response.headers['content-length'],
+      encoded ? undefined : response.headers['content-length'],
       watchdog.progress,
     );
     completed = true;

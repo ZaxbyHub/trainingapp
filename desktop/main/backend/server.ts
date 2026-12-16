@@ -699,6 +699,11 @@ function proxyToUpstream(req: IncomingMessage, res: ServerResponse, upstreamPort
  * `listenOnRandomPort(server)` binds it; `server.close()` stops it.
  */
 export function createBackendServer(opts: BackendServerOptions): http.Server {
+  // PackManager serializes lifecycle operations. Keep at most one request per
+  // server parsing/staging a pack archive so uploads cannot pile up while
+  // waiting for that lock.
+  let activePackUploads = 0;
+  const maxConcurrentPackUploads = 1;
   const acquireDocumentStore = (): (() => void) => {
     const getStore = opts.getDocumentStore;
     if (getStore === undefined) return () => {};
@@ -1281,8 +1286,18 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
           case 'POST /packs/install': {
             const packs = requirePackSurface(res, opts.packs, cors);
             if (packs === null) return;
-            const assertAdmittedStore = acquireDocumentStore();
+            if (activePackUploads >= maxConcurrentPackUploads) {
+              // Do not parse or drain an untrusted competing body. The close
+              // bounds the unread request lifecycle after the retryable reply.
+              res.setHeader('Connection', 'close');
+              sendJson(res, 409, {
+                detail: 'A pack upload or install is already in progress. Retry after it completes.',
+              }, cors);
+              return;
+            }
+            activePackUploads += 1;
             try {
+              const assertAdmittedStore = acquireDocumentStore();
               const staged = await stagePackUpload(req, req.headers['content-type'] ?? '');
               let installed;
               try {
@@ -1312,6 +1327,10 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                 return;
               }
               throw err;
+            } finally {
+              // Runs for successful installs, 413 returns, parse failures, and
+              // request aborts (including failures before staging completes).
+              activePackUploads -= 1;
             }
             return;
           }

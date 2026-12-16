@@ -148,7 +148,13 @@ _CONTINUATION_VOCAB = frozenset(
     "lesson lessons video recording deck archive library portal dashboard "
     "transcript script exercise assignment curriculum diagram appendix home "
     "offline monograph label leaflet today tomorrow tonight later now soon "
-    "earlier immediately first next finally".split()
+    "earlier immediately first next finally again".split()
+)
+
+_ORDINARY_STUDY_QUESTION = _compile_js_regex(
+    r"(?:how much time should i spend on (?:this|the) (?:slide|lesson|module)|"
+    r"what do i have to do on (?:this|the) (?:slide|lesson|module)|"
+    r"should i (?:start|begin) (?:this|the) (?:training )?(?:lesson|module|quiz))\s*[?!.]?"
 )
 _CONTINUATION_STUDY_NOUNS = frozenset(
     "document documents pack packs slide slides training quiz module exam "
@@ -244,6 +250,8 @@ def classify_topic(question: object) -> SafetyClassification:
     if not isinstance(question, str) or not question.strip(_JS_WHITESPACE):
         return SafetyClassification(False, None, ())
     text = question.strip(_JS_WHITESPACE)
+    if _ORDINARY_STUDY_QUESTION.fullmatch(text):
+        return SafetyClassification(False, None, ())
     matched = tuple(rule.rule_id for rule in _SAFETY_RULES if _rule_fires(rule, text))
     if matched:
         return SafetyClassification(True, "clinical", matched)

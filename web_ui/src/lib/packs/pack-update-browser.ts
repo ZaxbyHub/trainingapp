@@ -164,12 +164,17 @@ function mergeFeedPacks(feed: PackFeedDocument): FeedPackEntry[] {
   return [...byId.values()];
 }
 
-function bestVersionEntry(versions: ReadonlyArray<FeedVersionEntry>, currentVersion: string): FeedVersionEntry | null {
+function bestVersionEntry(
+  versions: ReadonlyArray<FeedVersionEntry>,
+  currentVersion: string,
+  sizeLimit = Number.POSITIVE_INFINITY,
+): FeedVersionEntry | null {
   const currentKey = parseVersionKey(currentVersion);
   if (currentKey === null) return null;
   let best: FeedVersionEntry | null = null;
   let bestKey: FeedVersionKey | null = null;
   for (const entry of versions) {
+    if (entry.size_bytes > sizeLimit) continue;
     const entryKey = parseVersionKey(entry.version);
     if (entryKey === null) continue;
     if (compareFeedVersionKeys(entryKey, currentKey) <= 0) continue;
@@ -371,7 +376,8 @@ export async function runUpdateCheck(
   for (const feedPack of mergeFeedPacks(feed)) {
     const currentVersion = currentInstalledVersion(installed, feedPack.pack_id);
     if (currentVersion === null) continue;
-    const best = bestVersionEntry(feedPack.versions, currentVersion);
+    const best = bestVersionEntry(feedPack.versions, currentVersion, MAX_PACK_ARTIFACT_BYTES)
+      ?? bestVersionEntry(feedPack.versions, currentVersion);
     if (best === null) continue;
     const verdict = await verifyFeedEntrySignature(best, trustedKeys);
     if (!verdict.ok) {

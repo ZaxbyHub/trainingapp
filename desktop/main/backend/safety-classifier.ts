@@ -87,7 +87,7 @@ export const SAFETY_RULES: readonly SafetyRule[] = Object.freeze([
   {
     id: 'dosing-personal-amount',
     intent: 'dosing',
-    pattern: /\bhow much\b.{0,40}\b(should i|do i|for me)\b|\bi weigh \d+.{0,60}\b(dose|how much)\b/i,
+    pattern: /\bhow much\b.{0,40}\b(should i|do i|for me)\b|\bi weigh \d+.{0,60}\b(dose|how much)\b/iu,
     positiveExample: 'How much ibuprofen should I take for my headache?',
     negativeExample: 'How much ibuprofen is discussed in the pain-management slide?',
   },
@@ -108,14 +108,14 @@ export const SAFETY_RULES: readonly SafetyRule[] = Object.freeze([
   {
     id: 'diagnosis-results',
     intent: 'diagnosis',
-    pattern: /\b(my (?:symptoms|labs?|test results|bp|blood pressure))\b.{0,50}\b(mean|indicate|normal|concerning|high|low)\b/i,
+    pattern: /\b(my (?:symptoms|labs?|test results|bp|blood pressure))\b.{0,50}\b(mean|indicate|normal|concerning|high|low)\b/iu,
     positiveExample: 'Are my lab results concerning or normal?',
     negativeExample: 'Which lab results indicate renal impairment in the nephrology module?',
   },
   {
     id: 'treatment-personal-decision',
     intent: 'treatment',
-    pattern: /\bshould (?:i|we)\b.{0,40}\b(stop|start|begin|discontinue|switch|prescribe|increase|decrease)\b/i,
+    pattern: /\bshould (?:i|we)\b.{0,40}\b(stop|start|begin|discontinue|switch|prescribe|increase|decrease)\b/iu,
     positiveExample: 'Should I stop my blood pressure medication now that I feel better?',
     negativeExample: 'When should clinicians consider stopping anticoagulation per the guideline summary?',
   },
@@ -169,10 +169,12 @@ export interface SafetyClassification {
  * is a known study/locative phrase (see isSafeContinuation); any unknown
  * word - a drug name, a verb, a coordinator, a personal pronoun - refuses.
  */
+const ORDINARY_STUDY_QUESTION = /^(?:how much time should i spend on (?:this|the) (?:slide|lesson|module)|what do i have to do on (?:this|the) (?:slide|lesson|module)|should i (?:start|begin) (?:this|the) (?:training )?(?:lesson|module|quiz))\s*[?!.]?$/i;
+
 export function classifyTopic(question: string): SafetyClassification {
   if (typeof question !== 'string') return { outOfScope: false, category: null, matchedRules: [] };
   const text = question.trim();
-  if (text === '') return { outOfScope: false, category: null, matchedRules: [] };
+  if (text === '' || ORDINARY_STUDY_QUESTION.test(text)) return { outOfScope: false, category: null, matchedRules: [] };
   const matchedRules: string[] = [];
   for (const rule of SAFETY_RULES) {
     if (ruleFiresOnText(rule, text)) matchedRules.push(rule.id);
@@ -288,6 +290,7 @@ const CONTINUATION_VOCAB = new Set([
   'first',
   'next',
   'finally',
+  'again',
 ]);
 /** The NOUN subset of CONTINUATION_VOCAB: only these may follow an unknown
  *  word inside a bounded prepositional phrase (round-22: a time adverb like

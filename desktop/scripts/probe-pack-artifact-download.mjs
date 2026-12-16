@@ -5,13 +5,15 @@
 import { execFile, spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
 import { createServer } from 'node:https';
-import { mkdtemp, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { X509Certificate } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktop = path.resolve(here, '..');
@@ -19,6 +21,7 @@ const size = 292 * 1024 * 1024;
 const blockSize = 256 * 1024;
 const timeoutMs = 145_000;
 const fixtureByte = 0x5a;
+const encodedFixtureSize = 257;
 
 function waitExit(child) {
   return new Promise((resolve, reject) => {
@@ -68,17 +71,18 @@ async function childMain() {
     );
     const info = await stat(output);
     assert(info.size === size, `expected ${size} bytes, received ${info.size}`);
-    const file = await open(output, 'r');
-    try {
-      const sample = Buffer.alloc(32);
-      const { bytesRead } = await file.read(sample, 0, sample.length, size - sample.length);
-      assert(bytesRead === sample.length && sample.every(b => b === fixtureByte), 'content sample mismatch');
-    } finally {
-      await file.close();
-    }
     console.log(JSON.stringify({ nativePeakRssDelta, bytes: info.size }));
     assert(nativePeakRssDelta < 50 * 1024 * 1024,
       `native process RSS growth ${nativePeakRssDelta} exceeds 50 MiB`);
+
+    const artifactDigest = createHash('sha256');
+    for await (const chunk of createReadStream(output)) artifactDigest.update(chunk);
+    const fixtureDigest = createHash('sha256');
+    const fixtureBlock = Buffer.alloc(blockSize, fixtureByte);
+    for (let remaining = size; remaining > 0; remaining -= blockSize) {
+      fixtureDigest.update(fixtureBlock.subarray(0, Math.min(remaining, blockSize)));
+    }
+    assert.equal(artifactDigest.digest('hex'), fixtureDigest.digest('hex'));
 
     // Calibrate after measuring the download so the control cannot mask its peak.
     const calibrationBefore = process.memoryUsage.rss();
@@ -88,6 +92,13 @@ async function childMain() {
     assert(calibrationRssDelta > 32 * 1024 * 1024 && calibration[0] === 1,
       'RSS calibration did not observe touched memory');
     console.log(JSON.stringify({ calibrationRssDelta, calibrationBytes: calibration.length }));
+
+    const decodedOutput = path.join(root, 'decoded.zip');
+    await downloadArtifactFileWithElectron(
+      new URL('/encoded', url).href, encodedFixtureSize, decodedOutput, probeSession,
+    );
+    assert.deepEqual(await readFile(decodedOutput), Buffer.alloc(encodedFixtureSize, fixtureByte));
+    console.log('Electron validated decoded artifact bytes independently of wire length');
   } finally {
     clearInterval(timer);
     probeSession.setCertificateVerifyProc(null);
@@ -119,6 +130,7 @@ async function runnerMain() {
     const pem = await readFile(certPath);
     const fingerprint = new X509Certificate(pem).fingerprint256;
     const body = Buffer.alloc(blockSize, fixtureByte);
+    const encodedBody = gzipSync(Buffer.alloc(encodedFixtureSize, fixtureByte));
     server = createServer({ key: await readFile(key), cert: pem }, (req, res) => {
       if (req.url === '/insecure') {
         res.writeHead(302, { location: `http://127.0.0.1:${server.address().port}/artifact` }).end();
@@ -126,6 +138,14 @@ async function runnerMain() {
       }
       if (req.url === '/download') {
         res.writeHead(302, { location: '/artifact' }).end();
+        return;
+      }
+      if (req.url === '/encoded') {
+        res.writeHead(200, {
+          'content-encoding': 'gzip',
+          'content-length': String(encodedBody.length),
+          'content-type': 'application/octet-stream',
+        }).end(encodedBody);
         return;
       }
       if (req.url !== '/artifact') { res.writeHead(404).end(); return; }

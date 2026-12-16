@@ -13,8 +13,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { app, ipcMain, __resetElectronStub } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, __resetElectronStub } from 'electron';
 import { bootstrap } from '../../main/index';
+import { DEFAULT_UPDATE_FEED_URL, loadUpdatesState, saveUpdatesState } from '../../main/update-checker.js';
 
 // Hermetic userData (b3 precedent): bootstrap activates the diagnostics file
 // sink under <userData>/logs; the updates sidecar rides
@@ -127,6 +128,112 @@ describe('updates IPC handler: persisted marker contract (issue #366)', () => {
         process.env.TRAININGAPP_DESKTOP_STORE_PATH = previousStorePath;
       }
     }
+  });
+
+  it('preserves local feed opt-in while older binaries read network updates as disabled', () => {
+    const profile = path.dirname(UPDATES_SIDECAR);
+    const feedFile = path.join(hermeticUserData, 'pack-feed.json');
+    saveUpdatesState(profile, { optIn: true, feedFile });
+
+    const stored = JSON.parse(fs.readFileSync(UPDATES_SIDECAR, 'utf8'));
+    expect(stored).toEqual({ optIn: false, feedFile, localFeedOptIn: true });
+    expect(loadUpdatesState(profile)).toEqual({ optIn: true, feedFile });
+
+    saveUpdatesState(profile, { optIn: false, feedFile });
+    expect(loadUpdatesState(profile)).toEqual({ optIn: false, feedFile });
+
+    fs.writeFileSync(UPDATES_SIDECAR, JSON.stringify({ optIn: true, feedFile }));
+    expect(loadUpdatesState(profile)).toEqual({ optIn: true, feedFile });
+  });
+
+  it('normalizes the new feed and cannot publish an older check failure against it', async () => {
+    const abortOldCheck = new AbortController();
+    const oldCheck = new Promise<Response>((_resolve, reject) => {
+      abortOldCheck.signal.addEventListener('abort', () => reject(new Error('old feed failed')), { once: true });
+    });
+    void oldCheck.catch(() => undefined);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(oldCheck);
+    try {
+      bootstrap();
+      const setOptIn = await getRegisteredHandler('desktop:updates:set-opt-in');
+      const setFeed = await getRegisteredHandler('desktop:updates:set-feed');
+      const status = await getRegisteredHandler('desktop:updates:status');
+      const pendingCheck = setOptIn(null, true);
+      expect(fetchSpy).toHaveBeenCalled();
+
+      vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1, checkboxChecked: false });
+      expect(await setFeed(null, '  HTTPS://EXAMPLE.INVALID:443/updates/pack-feed.json  ')).toMatchObject({ ok: true });
+      abortOldCheck.abort();
+      await pendingCheck;
+
+      expect(status()).toMatchObject({
+        feedUrl: 'https://example.invalid/updates/pack-feed.json',
+        checkedAt: null,
+        error: null,
+      });
+      expect(loadUpdatesState(path.dirname(UPDATES_SIDECAR))).toEqual({
+        optIn: true,
+        feedUrl: 'https://example.invalid/updates/pack-feed.json',
+      });
+    } finally {
+      abortOldCheck.abort();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('leaves the newer confirmed feed selected when an older local picker returns', async () => {
+    bootstrap();
+    const pickFeed = await getRegisteredHandler('desktop:updates:pick-feed');
+    const setFeed = await getRegisteredHandler('desktop:updates:set-feed');
+    const status = await getRegisteredHandler('desktop:updates:status');
+    let closePicker!: (choice: Electron.OpenDialogReturnValue) => void;
+    const pendingDialog = new Promise<Electron.OpenDialogReturnValue>((resolve) => {
+      closePicker = resolve;
+    });
+    vi.mocked(dialog.showOpenDialog).mockReturnValueOnce(pendingDialog);
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1, checkboxChecked: false });
+    const pendingPick = pickFeed(null);
+    const newFeed = 'https://example.invalid/newer-feed.json';
+    try {
+      expect(await setFeed(null, newFeed)).toMatchObject({ ok: true });
+      closePicker({ canceled: false, filePaths: [path.join(hermeticUserData, 'pack-feed.json')] });
+      expect(await pendingPick).toMatchObject({ ok: false, cancelled: true });
+      expect(status()).toMatchObject({ feedUrl: newFeed });
+    } finally {
+      closePicker({ canceled: true, filePaths: [] });
+      await pendingPick;
+    }
+  });
+
+  it('requires native confirmation for a changed custom feed', async () => {
+    bootstrap();
+    const setFeed = await getRegisteredHandler('desktop:updates:set-feed');
+    const status = await getRegisteredHandler('desktop:updates:status');
+    const customUrl = 'https://example.invalid/verified-feed.json';
+    const prompt = vi.mocked(dialog.showMessageBox);
+
+    const requester = new BrowserWindow({ show: false });
+    try {
+      expect(await setFeed({ sender: requester.webContents }, customUrl))
+        .toMatchObject({ ok: false, cancelled: true });
+      expect(prompt).toHaveBeenLastCalledWith(requester, expect.objectContaining({
+        detail: customUrl,
+        defaultId: 0,
+        cancelId: 0,
+      }));
+    } finally {
+      if (BrowserWindow.getAllWindows().includes(requester)) requester.destroy();
+    }
+    expect(status()).toMatchObject({ feedUrl: DEFAULT_UPDATE_FEED_URL });
+
+    prompt.mockResolvedValueOnce({ response: 1, checkboxChecked: false });
+    expect(await setFeed(null, customUrl)).toMatchObject({ ok: true });
+    expect(status()).toMatchObject({ feedUrl: customUrl });
+
+    expect(await setFeed(null, customUrl)).toMatchObject({ ok: true });
+    expect(await setFeed(null, null)).toMatchObject({ ok: true, source: 'default' });
+    expect(prompt).toHaveBeenCalledTimes(2);
+    expect(status()).toMatchObject({ feedUrl: DEFAULT_UPDATE_FEED_URL });
   });
 
   it('validation failure carries NO marker and persists nothing (updates-ipc)', async () => {

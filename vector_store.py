@@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
 _chroma_lock = threading.RLock()
 
 
+class PendingDocumentDeleteError(ValueError):
+    """Raised when ingest targets an identity whose user delete is pending."""
+
+
 class EmbeddingModel:
     """Wrapper for sentence transformer embedding model."""
 
@@ -727,31 +731,17 @@ class VectorStore:
     def _block_pending_user_deletes_for_ingest_locked(
         self, doc_keys: Set[str]
     ) -> Set[str]:
-        """Retry pending exact user deletions and block those identities.
+        """Block identities with pending exact user deletions.
 
-        Callers hold ``_chroma_lock`` followed by ``self._lock``. PackManager
-        callers already hold the registry lock outside both store locks.
+        Callers hold ``_chroma_lock`` followed by ``self._lock``. A pending
+        delete is durable state owned by the delete path; ingest must not
+        resume it or clear its marker as a side effect.
         """
         pending_deletes = self.metadata.get("pending_user_deletes", {})
         if not isinstance(pending_deletes, dict):
             return set()
 
-        blocked = {key for key in doc_keys if key in pending_deletes}
-        for key in blocked:
-            marker = pending_deletes.get(key)
-            if (
-                isinstance(marker, dict)
-                and marker.get("key") == key
-                and isinstance(marker.get("doc_id"), str)
-                and marker["doc_id"]
-            ):
-                # The current ingest remains blocked even if this retry
-                # completes and clears the marker. A later operation can
-                # explicitly re-add the document after the delete is settled.
-                self._resume_pending_user_delete_locked(
-                    key, marker["doc_id"], marker
-                )
-        return blocked
+        return {key for key in doc_keys if key in pending_deletes}
 
     def add_chunks(
         self,
@@ -759,6 +749,7 @@ class VectorStore:
         chunk_batch_size: int = 100,
         embed_batch_size: Optional[int] = None,
         rebuild_index: bool = False,
+        blocked_doc_ids: Optional[Set[str]] = None,
     ) -> int:
         """Add document chunks to the vector store.
 
@@ -769,6 +760,9 @@ class VectorStore:
                               If None, embedder uses its default batching.
             rebuild_index: If True, rebuild the legacy BM25Okapi index after adding.
                           If False (default), only update incremental BM25 structures.
+            blocked_doc_ids: Optional set populated with stable document identities
+                             blocked by pending user deletes. The integer return
+                             value is unchanged.
         """
         if chunk_batch_size <= 0:
             raise ValueError(
@@ -837,6 +831,8 @@ class VectorStore:
                 blocked_doc_keys = (
                     self._block_pending_user_deletes_for_ingest_locked(doc_keys)
                 )
+                if blocked_doc_ids is not None:
+                    blocked_doc_ids.update(blocked_doc_keys)
                 blocked_pack_keys = set()
                 for chunk in chunks:
                     meta_key = getattr(chunk, "doc_id", None) or chunk.source
@@ -854,7 +850,7 @@ class VectorStore:
                     ):
                         blocked_pack_keys.add(meta_key)
                 if blocked_pack_keys:
-                    raise ValueError(
+                    raise PendingDocumentDeleteError(
                         "Cannot ingest pack chunks while an exact user deletion "
                         f"is pending: {sorted(blocked_pack_keys)}"
                     )
@@ -865,7 +861,7 @@ class VectorStore:
                         for chunk in chunks
                     )
                 ):
-                    raise ValueError(
+                    raise PendingDocumentDeleteError(
                         "Cannot ingest a document while its exact user deletion "
                         "is pending"
                     )
@@ -1047,7 +1043,7 @@ class VectorStore:
                     ):
                         blocked_pack_keys.add(key)
                 if blocked_pack_keys:
-                    raise ValueError(
+                    raise PendingDocumentDeleteError(
                         "Cannot ingest pack chunks while an exact user deletion "
                         f"is pending: {sorted(blocked_pack_keys)}"
                     )
@@ -1062,7 +1058,7 @@ class VectorStore:
                 embeddings = [embeddings[index] for index in allowed_indices]
                 metadatas = [metadatas[index] for index in allowed_indices]
             if blocked_doc_keys and not ids:
-                raise ValueError(
+                raise PendingDocumentDeleteError(
                     "Cannot ingest a document while its exact user deletion is pending"
                 )
             if not ids:
@@ -2294,11 +2290,12 @@ class VectorStore:
         ):
             return "ambiguous"
         chunk_ids = marker["chunk_ids"]
-        if (
-            not chunk_ids
-            or any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids)
-            or len(set(chunk_ids)) != len(chunk_ids)
+        if not chunk_ids or any(
+            not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids
         ):
+            return "ambiguous"
+        chunk_id_set = set(chunk_ids)
+        if len(chunk_id_set) != len(chunk_ids):
             return "ambiguous"
 
         try:
@@ -2309,7 +2306,7 @@ class VectorStore:
         existing_ids = list(fetched.get("ids") or [])
         metadatas = list(fetched.get("metadatas") or [])
         if len(existing_ids) != len(metadatas) or any(
-            chunk_id not in chunk_ids for chunk_id in existing_ids
+            chunk_id not in chunk_id_set for chunk_id in existing_ids
         ):
             return "ambiguous"
         if any(not isinstance(meta, dict) for meta in metadatas):
@@ -2446,10 +2443,20 @@ class VectorStore:
             ):
                 return "protected"
         else:
-            # Metadata with a stable ID but no exact rows could be a retry only
-            # when a pending marker exists. Without one, do not infer ownership
-            # from source and risk deleting a different same-source row.
-            if isinstance(entry, dict) and entry.get("doc_id"):
+            # The legacy metadata migration synthesizes doc_id from the source
+            # key. Permit its source-only rows through the exact legacy checks
+            # below; for other stable IDs, do not infer ownership from source.
+            migrated_source_only_entry = (
+                isinstance(entry, dict)
+                and entry.get("doc_id") == key
+                and entry.get("source_display") == key
+                and entry.get("source_path") == key
+            )
+            if (
+                isinstance(entry, dict)
+                and entry.get("doc_id")
+                and not migrated_source_only_entry
+            ):
                 return "missing"
             identity = "legacy_source"
             source_display = (
@@ -2472,6 +2479,10 @@ class VectorStore:
                 return "ambiguous"
             if any(not isinstance(meta, dict) for meta in metadatas):
                 return "ambiguous"
+            if migrated_source_only_entry and any(meta.get("doc_id") for meta in metadatas):
+                # Stable rows at the same source cannot establish ownership
+                # for a migrated source key when its exact stable ID is absent.
+                return "missing"
             if any(
                 meta.get("pack_id")
                 or meta.get("pack_version")
@@ -2551,6 +2562,8 @@ class VectorStore:
             return "missing"
         with _chroma_lock:
             with self._lock:
+                if reference in pack_claimed_doc_ids:
+                    return "protected"
                 documents = self.metadata.get("documents", {})
                 stable_matches = []
                 path_matches = []

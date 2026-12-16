@@ -567,8 +567,11 @@ export function DocumentsPage() {
       await refreshDesktopDocumentListing(() => canApplyUploadResult(generation));
     } catch (error) {
       console.error('Failed to confirm an uploaded document in the desktop library:', error);
+      if (canApplyUploadResult(generation)) {
+        showToast('The desktop document list could not be refreshed. Reopen Documents to confirm uploaded files.', 'error');
+      }
     }
-  }, [canApplyUploadResult, refreshDesktopDocumentListing]);
+  }, [canApplyUploadResult, refreshDesktopDocumentListing, showToast]);
   // F3: in-flight processFile promises keyed by docId, so handleDelete can wait
   // for processing to settle before removing chunks (avoids orphan chunks).
   // #402: the promise settles with whether the document became searchable, so

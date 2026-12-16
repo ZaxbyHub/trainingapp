@@ -575,7 +575,9 @@ paths:
         "400":
           description: Missing/invalid file part or not a zip archive
         "409":
-          description: Pack manager refused the install (downgrade, already active, invalid pack)
+          description: >-
+            Pack manager refused the install (downgrade, already active, invalid pack), or another
+            pack upload/install is in progress. Retry after the active operation completes.
         "413":
           description: Pack archive exceeds the 512 MiB limit
         "503":

@@ -105,6 +105,21 @@ class PackManagerError(Exception):
     """Raised for refused or failed pack lifecycle operations."""
 
 
+def _validated_declared_index_path(manifest: Dict[str, Any]) -> Optional[str]:
+    """Return the safe relative index path retained in new registry rows."""
+    if "index" not in manifest:
+        return None
+    index = manifest["index"]
+    if not isinstance(index, dict) or not isinstance(index.get("path"), str):
+        raise PackManagerError("pack manifest index metadata is invalid")
+    from pack_extract import PackExtractError, safe_entry_name
+
+    try:
+        return safe_entry_name(index["path"])
+    except PackExtractError as error:
+        raise PackManagerError("pack manifest index path is unsafe") from error
+
+
 def normalize_text(text: str) -> str:
     """ADR-0004 normalization: CRLF -> LF, trailing horizontal whitespace
     stripped per line. Bare CR is intentionally NOT normalized."""
@@ -649,6 +664,7 @@ class PackManager:
         re-ingesting from its retained managed dir (content-hash ids make
         this byte-identical to the original install)."""
         manifest = self._validated_manifest(Path(row["install_path"]))
+        row["declared_index_path"] = _validated_declared_index_path(manifest)
         chunks = self._build_chunks(Path(row["install_path"]), manifest)
         self._embed_and_add(chunks)
         row["active"] = True
@@ -668,6 +684,7 @@ class PackManager:
             )
         with _registry_lock:
             manifest = self._validated_manifest(source)
+            declared_index_path = _validated_declared_index_path(manifest)
 
             # C8 (issue #75): hardening gate — opt-in signature verification
             # and embedding/schema compatibility, both fail-closed BEFORE any
@@ -797,6 +814,10 @@ class PackManager:
                     "install_path": str(managed),
                     "supersedes": list(manifest.get("supersedes", [])),
                     "docs": new_docs,
+                    # New readers use this install-validated relative path
+                    # instead of reparsing the manifest under the request lock.
+                    # Older rows omit the key and retain the bounded fallback.
+                    "declared_index_path": declared_index_path,
                     # C4 (issue #71): additive; queried per-keystroke by the
                     # recency prior instead of re-reading the manifest.
                     "published_at": manifest.get("published_at"),

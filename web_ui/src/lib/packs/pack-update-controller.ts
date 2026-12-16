@@ -54,6 +54,7 @@ export interface UpdatesBridge {
     ok: boolean;
     source?: 'default' | 'https';
     filename?: string;
+    cancelled?: true;
     detail?: string;
   }>;
   pickUpdateFeed?(): Promise<{

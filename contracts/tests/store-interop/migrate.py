@@ -364,6 +364,8 @@ def migrate(conn: sqlite3.Connection) -> int:
         _reconcile_doc_claims(conn)
     if version < 6:
         with conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             conn.execute('ALTER TABLE chunks ADD COLUMN page_number INTEGER')
             conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
     return _read_schema_version(conn)

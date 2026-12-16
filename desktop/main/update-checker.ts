@@ -369,14 +369,15 @@ export function loadUpdatesState(profileDir: string): UpdatesState {
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return { optIn: false };
     }
-    const record = parsed as { optIn?: unknown; feedUrl?: unknown; feedFile?: unknown };
+    const record = parsed as { optIn?: unknown; feedUrl?: unknown; feedFile?: unknown; localFeedOptIn?: unknown };
     if (typeof record.optIn !== 'boolean') return { optIn: false };
     if (
       typeof record.feedFile === 'string' &&
       path.isAbsolute(record.feedFile) &&
       path.basename(record.feedFile).toLowerCase() === 'pack-feed.json'
     ) {
-      return { optIn: record.optIn, feedFile: record.feedFile };
+      const localOptIn = record.localFeedOptIn === undefined ? record.optIn : record.localFeedOptIn === true;
+      return { optIn: localOptIn, feedFile: record.feedFile };
     }
     // Exact-shape contract: the feedUrl key exists only when a usable string
     // is stored, so a default state reads back as exactly `{ optIn: false }`.
@@ -396,7 +397,12 @@ export function saveUpdatesState(profileDir: string, state: UpdatesState): void 
   let fd: number | null = null;
   try {
     fd = openSync(tmp, 'w');
-    writeSync(fd, JSON.stringify(state, null, 2));
+    // Older binaries only understand the legacy HTTPS opt-in key. A local
+    // feed choice must leave their implicit network updates disabled.
+    const persisted = state.feedFile === undefined
+      ? state
+      : { optIn: false, feedFile: state.feedFile, localFeedOptIn: state.optIn };
+    writeSync(fd, JSON.stringify(persisted, null, 2));
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
@@ -1041,7 +1047,7 @@ export async function stageArtifactStreamToFile(
       }
     }
   }
-  if (failed) {
+  if (failed || deadline.aborted) {
     if (destinationCreated) {
       try { unlinkSync(destination); } catch { /* no completed file to remove */ }
     }
@@ -1382,13 +1388,13 @@ export async function applyPackUpdate(
       try {
         await artifactHandle.close();
       } catch {
-        outcome = { applied: false, reason: 'could not close private update staging file' };
+        console.warn('[trainingapp-desktop] could not close private update staging file');
       }
     }
     try {
       rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
-      return { applied: false, reason: 'could not remove private update staging files' };
+      console.warn('[trainingapp-desktop] could not remove private update staging files');
     }
     return outcome;
   }

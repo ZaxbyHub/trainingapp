@@ -75,10 +75,12 @@ resolve to (the default URL uses the Releases "latest" asset pattern).
 
 - **Packs:** Documents page → Knowledge Packs → **Update** on the badge row. Requires the
   opt-in; installation reuses the hardened zip pipeline, then the new version becomes active.
-  Pack archives are capped at **512 MiB** compressed. The loopback route streams uploads to disk, and
-  the feed schema enforces the same ceiling on pack `size_bytes` (app installers are manual
-  downloads and use the app entry's own cap).
-  Larger pack downloads get more time to finish. A download times out after 60 seconds without progress.
+  Desktop pack archives are capped at **512 MiB** compressed. Desktop streams uploads to
+  disk and gives larger downloads more time to finish, with a 60-second idle timeout.
+  Browser pack downloads are capped at **50 MiB** and have a fixed 120-second timeout.
+  Setting a new custom HTTPS feed in Desktop Settings requires native confirmation of its address.
+  The shared feed must stay within the limits of every supported client using it.
+  App installers are manual downloads and use the app entry's own cap.
 - **App binary:** Settings → Updates → download from the notice → run the installer
   (per-user NSIS; profiles, packs, and settings survive — `deleteAppDataOnUninstall` is false).
 

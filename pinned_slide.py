@@ -16,6 +16,12 @@ from pack_manager import _registry_lock
 _SLIDE_DOC = re.compile(r"(?:^|/)slide-[0-9]+-([A-Za-z0-9_.:-]+)\.json$")
 _MAX_PACK_INDEX_BYTES = 512 * 1024 * 1024
 _MAX_PACK_MANIFEST_BYTES = 1024 * 1024
+_MAX_LEGACY_PACK_MANIFEST_BYTES = 64 * 1024 * 1024
+_LEGACY_MANIFEST_READ_CHUNK_BYTES = 64 * 1024
+
+
+class _LegacyManifestLimitExceeded(ValueError):
+    """The bounded reader refused an oversized pre-registry manifest."""
 
 
 class PinnedSlideUnavailable(Exception):
@@ -28,6 +34,10 @@ def _copy_with_pack_claim(
     attributed = replace(
         chunk,
         source=source,
+        # The stored path describes whichever pack wrote this shared chunk
+        # most recently. Learn attribution should use the active claimant's
+        # display source when no authoritative filesystem path is available.
+        source_path=None,
         pack_id=row.get("pack_id"),
         pack_version=row.get("version"),
         pack_published_at=row.get("published_at"),
@@ -39,6 +49,49 @@ def _copy_with_pack_claim(
     return attributed
 
 
+def _read_legacy_manifest(manifest_path: Path) -> Any:
+    """Read an older registry's manifest with bounded whitespace tolerance.
+
+    Older installed rows do not cache the validated index path. Strip JSON
+    whitespace as the file streams so padded manifests stay compatible without
+    retaining the padding in memory. The compact JSON still uses the historical
+    one-MiB parse ceiling, and the raw stream has its own finite ceiling.
+    """
+    compact = bytearray()
+    raw_bytes = 0
+    in_string = False
+    escaped = False
+    with manifest_path.open("rb") as stream:
+        while True:
+            block = stream.read(_LEGACY_MANIFEST_READ_CHUNK_BYTES)
+            if not block:
+                break
+            raw_bytes += len(block)
+            if raw_bytes > _MAX_LEGACY_PACK_MANIFEST_BYTES:
+                raise _LegacyManifestLimitExceeded(
+                    "raw manifest exceeds legacy read limit"
+                )
+            for byte in block:
+                if in_string:
+                    compact.append(byte)
+                    if escaped:
+                        escaped = False
+                    elif byte == 0x5C:  # backslash
+                        escaped = True
+                    elif byte == 0x22:  # quote
+                        in_string = False
+                elif byte == 0x22:  # quote
+                    compact.append(byte)
+                    in_string = True
+                elif byte not in (0x20, 0x09, 0x0A, 0x0D):
+                    compact.append(byte)
+                if len(compact) > _MAX_PACK_MANIFEST_BYTES:
+                    raise _LegacyManifestLimitExceeded(
+                        "compact manifest exceeds parse limit"
+                    )
+    return json.loads(compact)
+
+
 def _declared_link_index_path(row: Dict[str, Any]) -> Optional[Path]:
     """Resolve a declared link index, or return None for legacy/no-index packs."""
     install_path = row.get("install_path")
@@ -47,29 +100,45 @@ def _declared_link_index_path(row: Dict[str, Any]) -> Optional[Path]:
     root = Path(install_path)
     manifest_path = root / "pack.json"
     try:
-        if (
-            manifest_path.is_symlink()
-            or not manifest_path.is_file()
-        ):
-            raise PinnedSlideUnavailable("active document pack manifest is unavailable")
-        with manifest_path.open("rb") as stream:
-            raw_manifest = stream.read(_MAX_PACK_MANIFEST_BYTES + 1)
-        if len(raw_manifest) > _MAX_PACK_MANIFEST_BYTES:
-            raise PinnedSlideUnavailable("active document pack manifest is unavailable")
-        manifest = json.loads(raw_manifest)
-    except (OSError, UnicodeError, ValueError) as error:
-        raise PinnedSlideUnavailable("active document pack manifest is unavailable") from error
-    if not isinstance(manifest, dict):
-        raise PinnedSlideUnavailable("active document pack manifest is unavailable")
-    if "index" not in manifest:
-        return None
-    index = manifest["index"]
-    if not isinstance(index, dict) or not isinstance(index.get("path"), str):
-        raise PinnedSlideUnavailable("active document link metadata is unavailable")
+        if "declared_index_path" in row:
+            declared_index_path = row["declared_index_path"]
+            if declared_index_path is None:
+                return None
+            if not isinstance(declared_index_path, str):
+                raise PinnedSlideUnavailable(
+                    "active document link metadata is unavailable"
+                )
+        else:
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                raise PinnedSlideUnavailable(
+                    "active document pack manifest is unavailable"
+                )
+            manifest = _read_legacy_manifest(manifest_path)
+            if not isinstance(manifest, dict):
+                raise PinnedSlideUnavailable(
+                    "active document pack manifest is unavailable"
+                )
+            if "index" not in manifest:
+                return None
+            index = manifest["index"]
+            if not isinstance(index, dict) or not isinstance(index.get("path"), str):
+                raise PinnedSlideUnavailable(
+                    "active document link metadata is unavailable"
+                )
+            declared_index_path = index["path"]
+    except _LegacyManifestLimitExceeded as error:
+        raise PinnedSlideUnavailable(
+            "legacy pack manifest exceeds link lookup limits; reinstall the pack "
+            "to refresh its registry metadata"
+        ) from error
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
+        raise PinnedSlideUnavailable(
+            "active document pack manifest is unavailable"
+        ) from error
     from pack_extract import PackExtractError, safe_entry_name
 
     try:
-        relative_path = safe_entry_name(index["path"])
+        relative_path = safe_entry_name(declared_index_path)
         resolved_root = root.resolve()
         index_path = root.joinpath(*relative_path.split("/"))
         resolved_index_path = index_path.resolve()
@@ -78,7 +147,9 @@ def _declared_link_index_path(row: Dict[str, Any]) -> Optional[Path]:
         for part in relative_path.split("/"):
             current_path = current_path / part
             if current_path.is_symlink():
-                raise PinnedSlideUnavailable("active document link metadata is unavailable")
+                raise PinnedSlideUnavailable(
+                    "active document link metadata is unavailable"
+                )
     except (PackExtractError, OSError, ValueError) as error:
         raise PinnedSlideUnavailable("active document link metadata is unavailable") from error
     return index_path

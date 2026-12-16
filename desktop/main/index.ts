@@ -778,8 +778,7 @@ export function bootstrap(): void {
     // results — a slower stale check (boot vs check-now vs toggle) is dropped
     // instead of clobbering newer state.
     let updateCheckGeneration = 0;
-    const performUpdateCheck = async (): Promise<void> => {
-      const generation = ++updateCheckGeneration;
+    const performUpdateCheck = async (generation: number): Promise<void> => {
       const state = loadUpdatesState(updatesProfileDir);
       if (!state.optIn) return;
       const fetchConfiguredFeed = async (url: string): Promise<string> => {
@@ -843,9 +842,13 @@ export function bootstrap(): void {
       updateCheckGeneration += 1;
       updatesStatus = emptyUpdatesStatus();
       if (enabled) {
+        const generation = updateCheckGeneration;
         try {
-          await performUpdateCheck();
+          await performUpdateCheck(generation);
         } catch (err) {
+          if (generation !== updateCheckGeneration) {
+            return { ok: true as const, status: updatesStatus, persisted: true as const };
+          }
           updatesStatus = {
             ...updatesStatus,
             error: err instanceof Error ? err.message : String(err),
@@ -863,10 +866,13 @@ export function bootstrap(): void {
       }
       return { ok: true as const, status: updatesStatus, persisted: true as const };
     });
-    ipcMain.handle('desktop:updates:set-feed', (_event, feedUrl: unknown) => {
+    let feedSelectionGeneration = 0;
+    let confirmingCustomFeed = false;
+    ipcMain.handle('desktop:updates:set-feed', async (event, feedUrl: unknown) => {
       if (feedUrl !== null && typeof feedUrl !== 'string') {
         return { ok: false as const, detail: 'feed URL must be HTTPS or null' };
       }
+      let normalizedFeedUrl: string | undefined;
       if (typeof feedUrl === 'string') {
         if (feedUrl.length > 2048) return { ok: false as const, detail: 'feed URL is too long' };
         let parsed: URL;
@@ -878,16 +884,53 @@ export function bootstrap(): void {
         if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
           return { ok: false as const, detail: 'feed URL must use HTTPS without credentials' };
         }
+        normalizedFeedUrl = parsed.href;
       }
       try {
-        const current = loadUpdatesState(updatesProfileDir);
+        let current = loadUpdatesState(updatesProfileDir);
+        if (normalizedFeedUrl !== undefined && normalizedFeedUrl !== DEFAULT_UPDATE_FEED_URL
+            && normalizedFeedUrl !== current.feedUrl) {
+          if (confirmingCustomFeed) {
+            return { ok: false as const, detail: 'An update feed confirmation is already open.' };
+          }
+          confirmingCustomFeed = true;
+          const selectionGeneration = feedSelectionGeneration;
+          try {
+            const options: Electron.MessageBoxOptions = {
+              type: 'question',
+              title: 'Confirm custom update feed',
+              message: 'Use this HTTPS address to check for updates?',
+              detail: normalizedFeedUrl,
+              buttons: ['Cancel', 'Use this feed'],
+              defaultId: 0,
+              cancelId: 0,
+              noLink: true,
+            };
+            const window = BrowserWindow.getAllWindows().find((win) => win.webContents === event?.sender);
+            const choice = window === undefined
+              ? await dialog.showMessageBox(options)
+              : await dialog.showMessageBox(window, options);
+            if (choice.response !== 1) {
+              return { ok: false as const, cancelled: true as const, detail: 'Update feed selection cancelled.' };
+            }
+            const latest = loadUpdatesState(updatesProfileDir);
+            if (selectionGeneration !== feedSelectionGeneration
+                || latest.feedUrl !== current.feedUrl || latest.feedFile !== current.feedFile) {
+              return { ok: false as const, detail: 'The update feed changed during confirmation.' };
+            }
+            current = latest;
+          } finally {
+            confirmingCustomFeed = false;
+          }
+        }
         saveUpdatesState(updatesProfileDir, {
           optIn: current.optIn,
-          ...(typeof feedUrl === 'string' ? { feedUrl } : {}),
+          ...(normalizedFeedUrl === undefined ? {} : { feedUrl: normalizedFeedUrl }),
         });
       } catch {
         return { ok: false as const, detail: 'could not save the update feed setting' };
       }
+      feedSelectionGeneration += 1;
       updateCheckGeneration += 1;
       lastOutcomeEntries = {};
       updatesStatus = emptyUpdatesStatus();
@@ -897,23 +940,29 @@ export function bootstrap(): void {
         source: feedUrl === null ? 'default' as const : 'https' as const,
       };
     });
-    ipcMain.handle('desktop:updates:pick-feed', async () => {
-      let selectedPath: string | undefined;
+    ipcMain.handle('desktop:updates:pick-feed', async (event) => {
+      const selectionGeneration = feedSelectionGeneration;
+      const selectedFrom = loadUpdatesState(updatesProfileDir);
       try {
-        const focusedWindow = BrowserWindow.getFocusedWindow();
-        const choice = focusedWindow === null
+        const window = BrowserWindow.getAllWindows().find((win) => win.webContents === event?.sender);
+        const choice = window === undefined
           ? await dialog.showOpenDialog({
               title: 'Select a signed pack-feed.json',
               properties: ['openFile'],
               filters: [{ name: 'Signed pack feed', extensions: ['json'] }],
             })
-          : await dialog.showOpenDialog(focusedWindow, {
+          : await dialog.showOpenDialog(window, {
               title: 'Select a signed pack-feed.json',
               properties: ['openFile'],
               filters: [{ name: 'Signed pack feed', extensions: ['json'] }],
             });
         if (choice.canceled) return { ok: false as const, cancelled: true as const };
-        selectedPath = choice.filePaths[0];
+        const current = loadUpdatesState(updatesProfileDir);
+        if (selectionGeneration !== feedSelectionGeneration
+            || current.feedUrl !== selectedFrom.feedUrl || current.feedFile !== selectedFrom.feedFile) {
+          return { ok: false as const, cancelled: true as const, detail: 'The update feed changed while the picker was open.' };
+        }
+        const selectedPath = choice.filePaths[0];
         if (selectedPath === undefined || path.basename(selectedPath).toLowerCase() !== 'pack-feed.json') {
           return { ok: false as const, detail: 'select a file named pack-feed.json' };
         }
@@ -926,12 +975,12 @@ export function bootstrap(): void {
         }
         const provenance = validateSignedFeedDocument(parsed, [UPDATE_FEED_PUBLIC_KEY]);
         if (!provenance.ok) return { ok: false as const, detail: provenance.detail ?? 'selected pack feed failed trust validation' };
-        const current = loadUpdatesState(updatesProfileDir);
         try {
           saveUpdatesState(updatesProfileDir, { optIn: current.optIn, feedFile: path.resolve(selectedPath) });
         } catch {
           return { ok: false as const, detail: 'could not save the selected pack feed setting' };
         }
+        feedSelectionGeneration += 1;
         updateCheckGeneration += 1;
         lastOutcomeEntries = {};
         updatesStatus = emptyUpdatesStatus();
@@ -986,10 +1035,12 @@ export function bootstrap(): void {
       if (!loadUpdatesState(updatesProfileDir).optIn) {
         return { ok: false as const, detail: 'update checks are disabled (opt-in required)' };
       }
+      const generation = ++updateCheckGeneration;
       try {
-        await performUpdateCheck();
+        await performUpdateCheck(generation);
         return { ok: true as const, status: updatesStatus };
       } catch (err) {
+        if (generation !== updateCheckGeneration) return { ok: true as const, status: updatesStatus };
         updatesStatus = { ...updatesStatus, error: err instanceof Error ? err.message : String(err), checkedAt: new Date().toISOString() };
         pushUpdatesStatus();
         return { ok: false as const, detail: updatesStatus.error ?? 'update check failed' };
@@ -1080,7 +1131,9 @@ export function bootstrap(): void {
     // happens otherwise). Renderer surfaces pull desktop:updates:status on
     // mount, so a notice is never lost to a boot/window race (ADR-0010).
     if (loadUpdatesState(updatesProfileDir).optIn) {
-      performUpdateCheck().catch((err: unknown) => {
+      const generation = ++updateCheckGeneration;
+      performUpdateCheck(generation).catch((err: unknown) => {
+        if (generation !== updateCheckGeneration) return;
         console.error('[trainingapp-desktop] update check failed:', err instanceof Error ? err.message : err);
       });
     }

@@ -34,10 +34,22 @@ export async function stagePackUpload(
   request: IncomingMessage,
   contentType: string,
 ): Promise<StagedPackUpload> {
+  if (request.aborted) throw new PackUploadError('pack upload was interrupted');
+  let requestInterrupted = false;
+  let stopParsing: ((error: PackUploadError) => void) | null = null;
+  const onRequestInterrupted = (): void => {
+    requestInterrupted = true;
+    stopParsing?.(new PackUploadError('pack upload was interrupted'));
+  };
+  request.once('aborted', onRequestInterrupted);
+  request.once('error', onRequestInterrupted);
+
   let workspace: string;
   try {
     workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pack-upload-'));
   } catch {
+    request.off('aborted', onRequestInterrupted);
+    request.off('error', onRequestInterrupted);
     throw new PackUploadError('could not create pack upload staging', 400);
   }
 
@@ -50,7 +62,7 @@ export async function stagePackUpload(
     try {
       await fs.promises.rm(workspace, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
-      throw new Error('could not remove pack upload staging files');
+      console.warn('[trainingapp-backend] could not remove pack upload staging files');
     }
   };
 
@@ -83,7 +95,7 @@ export async function stagePackUpload(
       }
       const safeName = path.basename(info.filename.replaceAll('\\', '/'));
       if (!safeName.toLowerCase().endsWith('.zip')) {
-        fail(new PackUploadError('pack install accepts .zip archives only', 422));
+        fail(new PackUploadError('pack install accepts .zip archives only', 400));
         file.resume();
         return;
       }
@@ -93,7 +105,9 @@ export async function stagePackUpload(
         fail(new PackUploadError(`pack archive exceeds the ${MAX_PACK_ARCHIVE_BYTES} byte upload cap`, 413));
       });
       pending.file = streamPipeline(file, fs.createWriteStream(archivePath, { flags: 'wx' })).catch(() => {
-        fail(new PackUploadError('could not stage pack archive'));
+        const error = new PackUploadError('could not stage pack archive');
+        fail(error);
+        stopParsing?.(parserFailure ?? error);
       });
     });
     parser.on('field', () => {
@@ -124,14 +138,17 @@ export async function stagePackUpload(
         parser.destroy();
         reject(error);
       };
+      stopParsing = stop;
       parser.once('close', resolve);
       parser.once('error', () => stop(new PackUploadError('malformed multipart pack upload')));
-      request.once('aborted', () => stop(new PackUploadError('pack upload was interrupted')));
-      request.once('error', () => stop(new PackUploadError('pack upload was interrupted')));
       totalLimit.once('error', (error: unknown) => {
         stop(error instanceof PackUploadError ? error : new PackUploadError('multipart request exceeds its size cap', 413));
       });
-      request.pipe(totalLimit).pipe(parser);
+      if (requestInterrupted || request.aborted) {
+        stop(new PackUploadError('pack upload was interrupted'));
+      } else {
+        request.pipe(totalLimit).pipe(parser);
+      }
     });
     await parseDone;
     if (pending.file !== null) await pending.file;
@@ -150,5 +167,8 @@ export async function stagePackUpload(
     await cleanup();
     if (error instanceof PackUploadError) throw error;
     throw new PackUploadError('pack upload failed');
+  } finally {
+    request.off('aborted', onRequestInterrupted);
+    request.off('error', onRequestInterrupted);
   }
 }

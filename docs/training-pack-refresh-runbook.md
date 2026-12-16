@@ -146,6 +146,13 @@ verify the Ed25519 signature against the build-time-baked public key, and
 install through the same hardened loopback route as a drag-drop zip
 (every C8 guard applies; pack archives are capped at 512 MiB compressed).
 
+- **Pre-publish feed check.** Keep every entry at or below 50 MiB on feeds
+  serving older browser or Desktop releases that enforce the previous feed
+  schema. These releases reject the entire feed if any entry exceeds that
+  limit, including the Desktop app update notice. Publish larger packs
+  through a separate feed for compatible Desktop releases. Raise the shared
+  limit only after all clients using the previous schema have moved off it.
+
 ## Step 6 — Post-publish checks
 
 - **Learn regression.** The Learn panel surfaces slide grounding for

@@ -280,6 +280,26 @@ describe('DocumentsPage — Electron mode (AC2)', () => {
     expect(screen.queryByLabelText('Delete duplicate.txt')).toBeNull();
   });
 
+  it('reports when a successful upload cannot refresh the desktop library', async () => {
+    const listDocuments = vi.fn()
+      .mockResolvedValueOnce({ documents: [], total: 0 })
+      .mockRejectedValueOnce(new Error('listing unavailable'));
+    const uploadFile = vi.fn(async () => ({ success: true, documents: 1, chunks_added: 4 }));
+    renderWithSession(makeSession({ listDocuments, uploadFile }));
+
+    const input = await waitFor(() => {
+      const element = document.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!element) throw new Error('File picker is not ready');
+      return element;
+    });
+    fireEvent.change(input, {
+      target: { files: [new File(['notes'], 'notes.txt', { type: 'text/plain' })] },
+    });
+
+    expect(await screen.findByText(/The desktop document list could not be refreshed/)).toBeTruthy();
+    expect(screen.queryByLabelText('Delete notes.txt')).toBeNull();
+  });
+
   it('PR 456: preserves concurrent optimistic uploads after a confirmed delete', async () => {
     let serverRows = [
       { id: 'C:/docs/target.pdf', doc_id: 'target-id', can_delete: true, chunk_count: 1 },

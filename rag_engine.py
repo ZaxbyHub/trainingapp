@@ -19,7 +19,7 @@ from config import default_gguf_threads
 from document_processor import DocumentChunk, DocumentProcessor
 from learn_panel import build_learn_results
 from llm_interface import InferenceConfig, QueryCancelled, SmartLLM
-from vector_store import VectorStore
+from vector_store import PendingDocumentDeleteError, VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -393,20 +393,60 @@ class RAGEngine:
         if callback:
             callback(f"Embedding {len(chunks)} chunks...", 50)
 
-        added = self.vector_store.add_chunks(chunks)
+        blocked_doc_ids = set()
+        try:
+            added = self.vector_store.add_chunks(
+                chunks, blocked_doc_ids=blocked_doc_ids
+            )
+        except PendingDocumentDeleteError:
+            # add_chunks keeps its existing fail-fast behavior for a batch
+            # blocked in full. Surface that as an ingestion result; unrelated
+            # ValueErrors still propagate as real ingest failures.
+            all_chunks_blocked = bool(chunks) and all(
+                (getattr(chunk, "doc_id", None) or chunk.source) in blocked_doc_ids
+                for chunk in chunks
+            )
+            if not all_chunks_blocked:
+                raise
+            added = 0
 
         elapsed = time.time() - start_time
+        successful_sources = {
+            chunk.source
+            for chunk in chunks
+            if (getattr(chunk, "doc_id", None) or chunk.source) not in blocked_doc_ids
+        }
 
         stats = {
-            "success": True,
-            "documents": len(set(c.source for c in chunks)),
+            "success": not blocked_doc_ids,
+            "documents": len(successful_sources),
             "chunks_total": len(chunks),
             "chunks_added": added,
             "time_seconds": elapsed,
         }
+        if blocked_doc_ids:
+            stats["partial"] = bool(successful_sources)
+            stats["blocked_doc_ids"] = sorted(blocked_doc_ids)
+            outcome = (
+                "Partially ingested"
+                if successful_sources
+                else "No documents ingested"
+            )
+            stats["message"] = (
+                f"{outcome}; pending deletion blocked document identities: "
+                f"{', '.join(stats['blocked_doc_ids'])}"
+            )
 
         if callback:
-            callback(f"[OK] Ingested {stats['documents']} documents", 100)
+            if blocked_doc_ids:
+                status = "[Partial]" if successful_sources else "[Blocked]"
+                callback(
+                    f"{status} Ingested {stats['documents']} documents; "
+                    f"{len(blocked_doc_ids)} blocked by pending deletes",
+                    100,
+                )
+            else:
+                callback(f"[OK] Ingested {stats['documents']} documents", 100)
 
         return stats
 
@@ -514,8 +554,8 @@ class RAGEngine:
                 chunks_retrieved=0,
             )
 
-        # Handle greeting directly
-        if len(words) <= 3 and any(
+        # A pin is an explicit evidence request, including short slide prompts.
+        if not pinned_evidence and len(words) <= 3 and any(
             keyword in question.lower() for keyword in greeting_keywords
         ):
             try:
@@ -713,11 +753,14 @@ class RAGEngine:
         # retrieval top-k. Deduplicate chunks already found by ordinary RAG.
         if pinned_evidence:
             def _evidence_key(chunk):
+                doc_id = getattr(chunk, "doc_id", None)
+                chunk_index = getattr(chunk, "chunk_index", None)
+                if doc_id and chunk_index is not None:
+                    return ("document_chunk", doc_id, chunk_index)
                 chunk_id = getattr(chunk, "chunk_id", None)
                 if chunk_id:
                     return ("chunk", chunk_id)
-                doc_id = getattr(chunk, "doc_id", None)
-                return (doc_id or chunk.source, chunk.chunk_index)
+                return (doc_id or chunk.source, chunk_index)
 
             pinned = list(pinned_evidence[:5])
             pinned_keys = {_evidence_key(chunk) for chunk in pinned}

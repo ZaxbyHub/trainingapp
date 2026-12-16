@@ -124,7 +124,7 @@ export type UpdateFeedPickerResult =
 
 export type UpdateFeedSelectionResult =
   | { ok: true; source: 'default' | 'https'; filename?: string }
-  | { ok: false; detail: string };
+  | { ok: false; cancelled?: true; detail: string };
 
 /** A renderer log entry forwarded to the main file sink (issue #248). The
  * message is the already-redacted persisted form — every persisted sink gates. */

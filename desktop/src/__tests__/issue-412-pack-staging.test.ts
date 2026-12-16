@@ -1,12 +1,13 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs/promises';
+import nativeFs from 'node:fs';
+import fs, { open as openStagedFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import { setTimeout } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { PackUploadError, stagePackUpload } from '../../main/backend/packs/upload.js';
@@ -19,6 +20,11 @@ import {
   getArtifactFileHardTimeoutMs,
   stageArtifactStreamToFile,
 } from '../../main/update-checker.js';
+
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 
 async function withUploadServer(
   check: (port: number, scratch: string) => Promise<void>,
@@ -204,6 +210,95 @@ describe('pack multipart staging ownership', () => {
       await res.text();
       expect(await fs.readdir(scratch)).toEqual([]);
     });
+  });
+
+  it('returns 400 for a non-ZIP filename and clears staging', async () => {
+    await withUploadServer(async (port, scratch) => {
+      const body = new FormData();
+      body.append('file', new Blob(['not a ZIP']), 'notes.txt');
+      const res = await fetch(`http://127.0.0.1:${port}/`, { method: 'POST', body });
+      expect(res.status).toBe(400);
+      await res.text();
+      expect(await fs.readdir(scratch)).toEqual([]);
+    });
+  });
+
+  it.each([
+    { filename: 'sample.zip', status: 200 },
+    { filename: 'notes.txt', status: 400 },
+  ])('preserves the $status response when upload staging removal fails', async ({ filename, status }) => {
+    await withUploadServer(async (port, scratch) => {
+      const remove = fs.rm.bind(fs);
+      const removeSpy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (typeof target === 'string' && path.dirname(target) === scratch) {
+          throw new Error('staging cleanup failure');
+        }
+        await remove(target, options);
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const body = new FormData();
+        body.append('file', new Blob(['upload receipt fixture']), filename);
+        const res = await fetch(`http://127.0.0.1:${port}/`, { method: 'POST', body });
+        expect(res.status).toBe(status);
+        expect(await res.text()).toBe(status === 200 ? 'upload receipt fixture' : '');
+        expect(warn).toHaveBeenCalledWith('[trainingapp-backend] could not remove pack upload staging files');
+      } finally {
+        warn.mockRestore();
+        removeSpy.mockRestore();
+      }
+    });
+  });
+
+  it('cleans staging when the request aborts during workspace creation', async () => {
+    const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'issue-412-pack-aborted-'));
+    const temp = vi.spyOn(os, 'tmpdir').mockReturnValue(scratch);
+    const request = new PassThrough() as unknown as Parameters<typeof stagePackUpload>[0];
+    let aborted = false;
+    Object.defineProperty(request, 'aborted', { configurable: true, get: () => aborted });
+    try {
+      const pending = stagePackUpload(request, 'multipart/form-data; boundary=owned-upload');
+      aborted = true;
+      request.emit('aborted');
+      await expect(pending).rejects.toMatchObject({ status: 400 });
+      expect(await fs.readdir(scratch)).toEqual([]);
+    } finally {
+      request.destroy();
+      temp.mockRestore();
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('stops staging after a write failure before the client finishes', async () => {
+    const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'issue-412-pack-write-failure-'));
+    const temp = vi.spyOn(os, 'tmpdir').mockReturnValue(scratch);
+    const output = new Writable({
+      write(_data, _encoding, done) { done(new Error('fixture: cannot write staging file')); },
+    });
+    const writer = vi.spyOn(nativeFs, 'createWriteStream').mockReturnValueOnce(
+      output as unknown as ReturnType<typeof nativeFs.createWriteStream>,
+    );
+    const request = new PassThrough() as unknown as Parameters<typeof stagePackUpload>[0];
+    const timer = new AbortController();
+    const pending = stagePackUpload(request, 'multipart/form-data; boundary=fixture').catch((error: unknown) => error);
+    try {
+      request.write('--fixture\r\nContent-Disposition: form-data; name="file"; filename="sample.zip"\r\n\r\n');
+      request.write(Buffer.alloc(512, 0x61));
+      const outcome = await Promise.race([
+        pending,
+        setTimeout(1000, 'upload remained pending', { signal: timer.signal }).catch(() => undefined),
+      ]);
+      expect(outcome).toMatchObject({ status: 400, message: 'could not stage pack archive' });
+      expect(await fs.readdir(scratch)).toEqual([]);
+    } finally {
+      timer.abort();
+      request.emit('aborted');
+      request.destroy();
+      await pending;
+      writer.mockRestore();
+      temp.mockRestore();
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
   });
 
   it('cleans an in-progress file after the client disconnects', async () => {
@@ -395,6 +490,32 @@ describe('file artifact download deadlines', () => {
     } finally {
       watchdog.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it('rejects and removes a complete artifact if the deadline expires during close', async () => {
+    const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'issue-412-artifact-close-'));
+    const destination = path.join(scratch, 'artifact.zip');
+    const deadline = new AbortController();
+    const open = fs.open.bind(fs);
+    const openSpy = vi.mocked(openStagedFile).mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        deadline.abort();
+        await close();
+      };
+      return handle;
+    });
+    const bytes = Buffer.from('artifact close fixture');
+    try {
+      await expect(stageArtifactStreamToFile(
+        Readable.from([bytes]), bytes.length, destination, deadline.signal, undefined, () => {},
+      )).rejects.toThrow('artifact download timed out');
+      await expect(fs.stat(destination)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      openSpy.mockReset().mockImplementation(open);
+      await fs.rm(scratch, { recursive: true, force: true });
     }
   });
 

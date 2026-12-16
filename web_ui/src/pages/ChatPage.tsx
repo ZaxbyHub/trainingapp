@@ -572,7 +572,8 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     assistantMessageId: string,
     owningId: string | undefined,
     owningMessages: ChatMessage[],
-    scope: ConversationSaveScope
+    scope: ConversationSaveScope,
+    activePin: PinnedSlide | null | undefined,
   ) => {
     // Create TokenStreamManager for this request
     const streamManager = new TokenStreamManager(
@@ -829,12 +830,12 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
             {
               question: text,
               history,
-              ...(pinnedSlideRef.current && pinnedSlideRef.current.stale !== true
+              ...(activePin && activePin.stale !== true
                 ? {
                     pinned_slide: {
-                      slide_id: pinnedSlideRef.current.slideId,
-                      ...(pinnedSlideRef.current.packId
-                        ? { pack_id: pinnedSlideRef.current.packId }
+                      slide_id: activePin.slideId,
+                      ...(activePin.packId
+                        ? { pack_id: activePin.packId }
                         : {}),
                     },
                   }
@@ -940,16 +941,10 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           const startTime = Date.now();
           let sources: string[] = [];
 
-          // D7 (issue #83): attach the pinned-slide context iff a LIVE pin is
-          // active (stale pins never attach — AC5/C5). Read from the ref so
-          // the value is the pin as of THIS send. The api-mode branch above
-          // intentionally sends nothing pinned: the frozen QuestionRequest
-          // contract has no such field (server-side parity is the issue's
-          // named follow-up).
-          const activePinnedSlide = pinnedSlideRef.current;
+          // Attach the live pin captured for this turn.
           const pinnedContext =
-            activePinnedSlide && activePinnedSlide.stale !== true
-              ? composePinnedContext(activePinnedSlide)
+            activePin && activePin.stale !== true
+              ? composePinnedContext(activePin)
               : undefined;
           for await (const event of orchestrator.query(text, {
             ...presetOptions(ragPreset),
@@ -1040,6 +1035,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
     thread: ChatMessage[],
     saveBeforeGeneration: boolean,
   ) => {
+    const activePin = pinnedSlideRef.current;
     const scope = captureConversationSaveScope?.() ?? { save: onSaveConversation, isCurrentView: () => true };
     const initialId = currentConversationIdRef.current;
     let owningId = initialId;
@@ -1120,7 +1116,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       setIsLoading(false);
       return;
     }
-    runGeneration(text, assistantId, owningId, thread, scope);
+    runGeneration(text, assistantId, owningId, thread, scope, activePin);
   }, [captureConversationSaveScope, onSaveConversation, mode, browserEngine, runGeneration, setCurrentConversationId, setMessages]);
 
 
