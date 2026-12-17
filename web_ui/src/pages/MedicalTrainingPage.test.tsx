@@ -37,6 +37,15 @@ it('waits for agreement, isolates history and resets search and consent on re-en
     expect(JSON.parse(String(init.body))).toMatchObject({retrieval, history: [], session: 'sample'});
   }
   view.unmount();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    'http://127.0.0.1:3123/medical/session',
+    'http://127.0.0.1:3123/medical/stream',
+    'http://127.0.0.1:3123/medical/stream',
+    'http://127.0.0.1:3123/medical/session',
+  ]);
+  for (const [, init] of fetcher.mock.calls) {
+    expect(new Headers(init.headers).get('X-Desktop-Token')).toBe('test');
+  }
   expect(JSON.parse(String(fetcher.mock.calls.at(-1)![1].body))).toEqual({action: 'end', session: 'sample'});
   render(page);
   expect(screen.queryByRole('textbox')).toBeNull();
