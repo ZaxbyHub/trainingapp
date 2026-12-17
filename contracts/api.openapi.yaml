@@ -125,6 +125,7 @@ paths:
         "503":
           description: Engine not initialized / no LLM backend (detail carries the model-load diagnostic when available)
   /medical/session:
+    x-desktop-only: true
     post:
       tags: [ask]
       operationId: medicalTrainingSession
@@ -162,6 +163,7 @@ paths:
         "503":
           description: Local medical model unavailable
   /medical/stream:
+    x-desktop-only: true
     post:
       tags: [ask]
       operationId: medicalTrainingStream
