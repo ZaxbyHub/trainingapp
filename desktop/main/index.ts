@@ -465,9 +465,16 @@ export function bootstrap(): void {
     // ciphertext only); the airgap flag comes from the installer resources
     // manifest (missing => false; TRAININGAPP_AIRGAP=1 can only tighten it).
     const externalAirgap = integrity.manifest?.airgap === true;
-    const models: { quality?: string; fast?: string } = {};
+    const models: { quality?: string; fast?: string; medical?: string } = {};
     if (integrity.decision === 'pass') {
-      if (integrity.modelDirs.engineQuality !== undefined) models.quality = integrity.modelDirs.engineQuality;
+      if (integrity.modelDirs.engineQuality !== undefined &&
+          !integrity.manifest?.models.some(m => m.group === 'llm-quality' && m.id === 'medgemma-2-e4b-it')) {
+        models.quality = integrity.modelDirs.engineQuality;
+      } else if (integrity.modelDirs.engineQuality) {
+        // A previous pilot installer used the Quality slot for MedGemma.
+        models.medical = integrity.modelDirs.engineQuality;
+      }
+      if (integrity.modelDirs.engineMedical !== undefined) models.medical = integrity.modelDirs.engineMedical;
       if (integrity.modelDirs.engineFast !== undefined) models.fast = integrity.modelDirs.engineFast;
     }
     const startup = buildProductionStartup({
@@ -1200,7 +1207,9 @@ export function bootstrap(): void {
       // not been staged yet still gets an honest gate at first run).
       const gateSizes = {
         qualityFileBytes:
-          qualityBytes?.bytes ?? (wm.manifest !== null ? manifestGroupBytes(wm.manifest, 'llm-quality') : undefined),
+          qualityBytes?.bytes ?? (wm.manifest !== null &&
+            !wm.manifest.models.some(m => m.group === 'llm-quality' && m.id === 'medgemma-2-e4b-it')
+            ? manifestGroupBytes(wm.manifest, 'llm-quality') : undefined),
         fastFileBytes:
           fastBytes?.bytes ?? (wm.manifest !== null ? manifestGroupBytes(wm.manifest, 'llm-fast') : undefined),
       };

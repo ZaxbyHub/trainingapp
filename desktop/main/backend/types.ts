@@ -238,6 +238,7 @@ export interface CancellationFlag {
 }
 
 export interface EngineQueryOptions {
+  medical?: { session: string; retrieval: boolean };
   nResults?: number;
   history?: unknown[];
   pinnedSlide?: PinnedSlideEvidence;
@@ -498,6 +499,8 @@ export interface EngineSurface {
    * Optional: StubEngine no-ops; callers must tolerate its absence.
    */
   preflight?(): Promise<void>;
+  startMedical?(session: string): Promise<void>;
+  endMedical?(session: string): Promise<void>;
   /**
    * B9 (issue #67): launch-time model presence for GET /status/models.
    * Reports which inference profiles have their GGUF staged on disk (never

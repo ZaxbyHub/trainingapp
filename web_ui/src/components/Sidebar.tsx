@@ -1,3 +1,4 @@
+import { isElectron } from '../lib/desktop-session';
 import { useEffect, useId, useRef } from 'react';
 import { Button, Icon, IconButton, SideNav, useAppShell, type SideNavItem } from '../ui';
 import { SidebarConversationItem } from './SidebarConversationItem';
@@ -11,7 +12,7 @@ interface SidebarConversation {
   updatedAt: string;
 }
 
-export type SidebarPage = 'chat' | 'documents' | 'training' | 'settings';
+export type SidebarPage = 'chat' | 'documents' | 'training' | 'medical' | 'settings';
 
 interface SidebarProps {
   currentConversationId?: string;
@@ -47,6 +48,7 @@ export const PRIMARY_NAV: readonly (SideNavItem & { id: SidebarPage })[] = [
   { id: 'chat', label: 'Chat', icon: 'message-square' },
   { id: 'documents', label: 'Documents', icon: 'file-text' },
   { id: 'training', label: 'Training', icon: 'layers' },
+  { id: 'medical', label: 'Medical Training', icon: 'book-open' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
 
@@ -173,7 +175,7 @@ export function Sidebar({
     <>
       <SideNav
         label="Main navigation"
-        items={PRIMARY_NAV}
+        items={isElectron() ? PRIMARY_NAV : PRIMARY_NAV.filter(item => item.id !== 'medical')}
         activeId={currentPage}
         onNavigate={(id) => {
           if (isSidebarPage(id)) onNavigate(id);

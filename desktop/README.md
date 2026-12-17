@@ -132,15 +132,25 @@ The node-mode default engine is `LlamaEngine`
 choice is recorded as an assumption, confirmed by ADR-0003), with Quality/Fast
 profile auto-selection.
 
-### Desktop generator pilot (#462)
+### Medical Training (#462)
 
-Fast stays on LFM2-1.2B-RAG. The installer ignores the retired
-`TRAININGAPP_PILOT_FAST` flag. A Voltron directory alone has no effect.
-For an optional Quality pilot place `medgemma-2-e4b-it/model.gguf` under
-the development model root. Manifest and explicit overrides take precedence.
-Set `TRAININGAPP_PILOT_QUALITY=1` before local staging and rebuild the manifest.
-Release bundles default to LFM2.5-2.6B. Keep the pilot local pending asset
-terms and hardware qualification.
+Standard desktop Fast uses LFM2-1.2B-RAG and Quality uses LFM2.5-2.6B.
+Medical Training is a separate desktop tab backed by local MedGemma 2 E4B.
+Each visit requires accepting a training-only agreement. Never enter patient
+records or use answers for patient care. Clinical refusal rules remain active.
+The session is temporary. Leaving clears the conversation and unloads MedGemma.
+Standard Chat loads its configured model on its next request.
+
+Document search starts off. Enabling it searches all indexed local uploads
+and packs. Switching it resets context. External providers, pinned slides
+and standard chat history are excluded from medical sessions.
+
+Place `medgemma-2-e4b-it/model.gguf` under the development model root alongside
+both LFM folders. To stage all three from repo-root models for local evaluation,
+set `TRAININGAPP_INCLUDE_MEDICAL=1` and rebuild the installer manifest.
+The optional group is `llm-medical`. The two old pilot flags are retired.
+Rebuild legacy Quality-pilot bundles to restore the absent LFM Quality file.
+Only distribute assets after reviewing the applicable terms and notices.
 
 Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT vulkan`
 (or `cpu`) to verify the [pinned digest](main/backend/inference/pilot-profiles.ts)
@@ -151,11 +161,8 @@ references survive, with no guarantee of semantic support (#441). Standalone
 four-option letter-only quizzes use constrained decoding without passages.
 When evidence is retrieved the model may abstain. Explicit sampling settings still win. Training use only.
 
-Automatic cold selection of MedGemma requires at least 10 GiB free RAM.
-Once loading starts the normal pressure setting applies (default 6 GiB).
-After downgrading and unloading the pilot, recovery reserves an additional
-6 GiB for reloading the model throughout the sustained recovery window.
-Explicit Quality selection still permits the normal sustained-pressure fallback.
+Medical cold loading requires at least 10 GiB free RAM. Sustained memory
+pressure ends the session. Reopen and agree again when memory is available.
 
 DOCX imports preserve table positions and blank cells. Word header rows and
 unmarked check matrices can supply column labels. Existing indexes require a

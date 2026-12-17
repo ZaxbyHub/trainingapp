@@ -123,7 +123,7 @@ describe('desktop security hotfixes', () => {
     expect(probeModelLoadOptions('model.gguf').modelPath).toBe('model.gguf');
 
     const backend = source('../../main/backend/server.ts');
-    expect(backend).toMatch(/The 21 contract operations/);
+    expect(backend).toMatch(/The 23 contract operations/);
     expect(backend).toContain("'cross-origin-resource-policy': 'cross-origin'");
     const routeCount = /The (\d+) contract operations/.exec(backend);
     expect(Number(routeCount?.[1])).toBe(CONTRACT_ROUTES.size);

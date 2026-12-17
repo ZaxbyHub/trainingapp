@@ -345,6 +345,7 @@ export interface StreamTokenEvent {
 }
 
 export interface StreamDoneEvent {
+  safety?: { category: 'clinical' };
   sources: string[];
   context_length: number;
   inference_time: number;

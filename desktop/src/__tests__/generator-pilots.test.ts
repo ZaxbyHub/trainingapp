@@ -23,8 +23,8 @@ vi.mock('node-llama-cpp', () => ({
     createGrammar: async () => 'grammar',
     loadModel: async () => ({
       fileInfo: { metadata: { general: state.metadata, tokenizer: { chat_template: 'embedded' } } },
-      createContext: async () => ({ getSequence: () => ({}), dispose: () => {} }),
-      dispose: () => {},
+      createContext: async () => ({ getSequence: () => ({}), dispose: async () => {} }),
+      dispose: async () => {},
     }), dispose: async () => {},
   }),
   JinjaTemplateChatWrapper: class { constructor(options: unknown) { state.wrapper(options); } },
@@ -54,7 +54,7 @@ function fixture(profile: 'quality' | 'fast') {
   fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
   state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
   const engine = new LlamaEngine({ modelDir: root, profile, vulkan: false,
-    models: profile === "fast" ? { fast: path.join(root, model.id, "model.gguf") } : {} });
+    models: { [profile]: path.join(root, model.id, "model.gguf") } });
   engine.attachRetrievalSurface({
     rerankDefault: false,
     search: async () => ['First', 'Second', 'Third'].map(text =>
@@ -126,7 +126,7 @@ describe('desktop generator pilots (#462)', () => {
     fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
     state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
     let gb = 8;
-    const engine = new LlamaEngine({modelDir: root, vulkan: false, gpuVerdict: () => null,
+    const engine = new LlamaEngine({modelDir: root, models: {quality: path.join(root, model.id, 'model.gguf')}, vulkan: false, gpuVerdict: () => null,
       freeMemBytes: () => gb * 1024 ** 3});
     expect(engine.effectiveProfile()).toBe('fast');
     gb = 11;
@@ -170,6 +170,57 @@ describe('desktop generator pilots (#462)', () => {
     const calls = state.prompt.mock.calls.length;
     expect((await engine.query(q)).answer).toBe('NOT FOUND');
     expect(state.prompt).toHaveBeenCalledTimes(calls);
+    await engine.shutdown();
+  });
+
+  it('requires medical admission, skips retrieval by default and releases the model on exit', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'medical-'));
+    roots.push(root);
+    const model = PILOT_PROFILES.quality;
+    for (const id of [model.id, 'lfm2.5-2.6b', 'lfm2-1.2b-rag']) {
+      fs.mkdirSync(path.join(root, id));
+      fs.writeFileSync(path.join(root, id, 'model.gguf'), 'fixture');
+    }
+    const engine = new LlamaEngine({modelDir: root, vulkan: false, freeMemBytes: () => 12 * 1024 ** 3});
+    expect(engine.modelStatus().models.quality.path).toContain('lfm2.5-2.6b');
+    const search = vi.fn(async () => []);
+    engine.attachRetrievalSurface({rerankDefault: false, search});
+    const medical = {session: 'test', retrieval: false};
+    await expect(engine.query('Hello', {medical})).rejects.toThrow(/agreement/);
+    state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
+    await engine.startMedical('test');
+    state.answers = ['Hello', 'Hello'];
+    await engine.query('Hello', {medical});
+    expect(search).not.toHaveBeenCalled();
+    expect(state.sessions.mock.calls[0]![0].systemPrompt).toContain('fictional');
+    await engine.query('Hello', {medical: {...medical, retrieval: true}});
+    expect(search).toHaveBeenCalledTimes(1);
+    await engine.endMedical('old');
+    expect(engine.residentLoadStatus().state).toBe('ready');
+    await engine.endMedical('test');
+    expect(engine.residentLoadStatus().state).toBe('idle');
+    await expect(engine.query('Hello', {medical})).rejects.toThrow(/agreement/);
+    await engine.shutdown();
+  });
+
+  it('disposes the wrong medical model and leaves ordinary GPU selection alone after a load error', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'medical-'));
+    roots.push(root);
+    const file = path.join(root, 'wrong.gguf');
+    fs.writeFileSync(file, 'wrong');
+    const dispose = vi.fn(async () => {});
+    const onGpuLoadFailure = vi.fn();
+    const engine = new LlamaEngine({
+      models: {medical: file}, freeMemBytes: () => 16 * 1024 ** 3,
+      gpuVerdict: () => ({backend: 'vulkan', ok: true, device: null, reason: 'test'}),
+      onGpuLoadFailure,
+      llamaFactory: vi.fn().mockResolvedValueOnce({dispose, generate: vi.fn()}).mockRejectedValue(new Error('allocation')),
+    });
+    await expect(engine.startMedical('one')).rejects.toThrow();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(engine.residentLoadStatus().state).toBe('idle');
+    await expect(engine.startMedical('two')).rejects.toThrow();
+    expect(onGpuLoadFailure).not.toHaveBeenCalled();
     await engine.shutdown();
   });
 

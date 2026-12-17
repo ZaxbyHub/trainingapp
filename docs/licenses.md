@@ -8,6 +8,14 @@ file from the repository root in dev (`<repo>/docs/licenses.md`) and from
 is wired into the installer by #84 (packaging), so packaged builds before that change
 show the wizard's "unavailable" fallback.
 
+### Optional local evaluation model
+
+Medical Training uses MedGemma 2 E4B IT Q4_K_M when installed. The default
+installer excludes these weights. The optional local staging flag and the
+in-app training acknowledgment do not grant redistribution rights. Review
+the source artifact terms and include all applicable notices before distributing
+a build containing this model.
+
 Model-selection decisions live in the ADRs: ADR-0001
 (embedding + reranker) and ADR-0002 (LLM Quality/Fast
 profiles, amended 2026-10-11 by #156 to the LFM lineup). This file records license

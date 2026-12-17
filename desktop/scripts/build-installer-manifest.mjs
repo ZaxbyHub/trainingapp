@@ -151,7 +151,7 @@ async function walkFiles(root, relDir = '') {
   return out;
 }
 
-const MODEL_GROUPS = new Set(['embedding', 'reranker', 'llm-quality', 'llm-fast']);
+const MODEL_GROUPS = new Set(['embedding', 'reranker', 'llm-quality', 'llm-fast', 'llm-medical']);
 const CLASS_SOURCE_CLASS = new Map([
   ['bundled-docs', 'bundled'],
   ['training', 'training'],

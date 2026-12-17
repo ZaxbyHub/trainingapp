@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Desktop generator pilot (#462)** adds an optional MedGemma 2 E4B IT Quality profile and retains LFM2 Fast. Fresh DOCX imports preserve table rows and blank cells. Local document lookups check numbered references before displaying short answers. Existing release bundles, browser generation and external providers keep their current models.
+- **Desktop generator pilot (#462)** keeps both LFM tiers and adds a separate local MedGemma Medical Training tab with per-session agreement and document search off by default. Fresh DOCX imports preserve table rows and blank cells. Local document lookups check numbered references before displaying short answers. Existing release bundles, browser generation and external providers keep their current models.
 
 - **Desktop retrieval (#413):** Hybrid search is the default. Corrected Ettin scoring is optional. Each path has a separately calibrated relevance threshold. Worker failure keeps embeddings and qualified hybrid results available. Desktop packaging rejects the defective tester.2 scoring artifact. Desktop and browser prompt budgets now account for dense CJK passages.
 

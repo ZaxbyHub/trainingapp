@@ -99,6 +99,7 @@ export interface LlamaEngineBackend {
     opts: {
       history?: unknown[];
       /** Return a smaller prompt, keeping the citation snapshot in sync. */
+      medical?: boolean;
       letterOnly?: boolean;
       trimEvidence?: (keepOne: boolean) => string | undefined;
       streamCallback?: (token: string) => void;
@@ -205,7 +206,7 @@ export interface LlamaEngineOptions {
    */
   onGpuLoadFailure?: (verdict: GpuProbeVerdict) => void;
   /** Explicit absolute model file overrides, keyed by profile. */
-  models?: { quality?: string; fast?: string };
+  models?: { quality?: string; fast?: string; medical?: string };
   /** Injectable seams for tests. */
   freeMemBytes?: () => number;
   cpuCount?: () => number;
@@ -308,6 +309,7 @@ const MAX_HISTORY_TURNS = 12;
 // a second property to maintain under that lock for no benefit.
 // #364: exported (visibility-only) so the frozen dual-report spec pins the
 // estimate against the EXACT channel string the budget charges.
+const MEDICAL_PROMPT = 'You are a medical training tutor. Use fictional educational examples only. Never diagnose or treat a real person, provide patient-specific treatment instructions, or request identifiable patient data. For real cases refer the learner to a qualified clinician. Explain uncertainty and distinguish study material from clinical guidance. ';
 export const SYSTEM_PROMPT =
   "You are TrainingApp's local assistant. Answer the user's question directly and concisely. " +
   'When retrieved context is provided, answer only from that context and say when it does not contain the answer.';
@@ -748,7 +750,7 @@ function makeBackend(
       try {
         session = new nlc.LlamaChatSession({
           contextSequence: sequence,
-          systemPrompt: SYSTEM_PROMPT,
+          systemPrompt: (genOpts.medical ? MEDICAL_PROMPT : '') + SYSTEM_PROMPT,
           autoDisposeSequence: false,
         // #154 AC1: pin reasoning off, but only for a model actually
         // verified to be gemma-4. The key is OMITTED (never null/undefined)
@@ -910,7 +912,7 @@ export function resolveNodeEngine(
     userDataPath?: string;
     /** E1 (issue #84): packaged per-profile model file overrides, derived by
      *  the startup integrity gate from the VERIFIED installer manifest. */
-    models?: { quality?: string; fast?: string };
+    models?: { quality?: string; fast?: string; medical?: string };
     /** universal-provider-settings-overhaul: SecretStore + airgap flag. */
     externalProvider?: ExternalProviderOptions;
     /** issue #155: the probe verdict reader the host owns (see LlamaEngineOptions). */
@@ -945,6 +947,7 @@ export function resolveNodeEngine(
 }
 
 interface ResidentEntry {
+  medical?: boolean;
   backend: LlamaEngineBackend;
   profile: InferenceProfileName;
   inFlight: number;
@@ -988,8 +991,9 @@ export class LlamaEngine implements EngineSurface {
   private readonly modelDirOption: string | undefined;
   private readonly userDataPath: string | undefined;
   private readonly pilotBudget = new Set<InferenceProfileName>();
-  private readonly modelOverrides: { quality?: string; fast?: string };
+  private readonly modelOverrides: { quality?: string; fast?: string; medical?: string };
   private resident: ResidentEntry | null = null;
+  private medicalSession: string | null = null;
   /** issue #155 review PRR-009: set when a GPU load failed after the probe
    *  reported a working device, cleared when a load succeeds. Distinct from the
    *  verdict on purpose: the probe's finding is still true (the device works,
@@ -1070,8 +1074,7 @@ export class LlamaEngine implements EngineSurface {
     this.gpuVerdictDir = options.gpuVerdictDir;
     this.modelOverrides = { ...options.models };
     for (const tier of ['quality', 'fast'] as const) {
-      const candidate = path.join(this.resolveModelDir(), PILOT_PROFILES[tier].id, 'model.gguf');
-      if (tier === 'quality' && !this.modelOverrides[tier] && existsSync(candidate)) this.modelOverrides[tier] = candidate;
+      // Neither experimental model is discovered as a standard chat tier.
       // A renamed copy still needs the pilot's headroom before native load.
       // File size is only an admission hint. The loaded header selects the
       // actual sampler and wrapper, never the path or byte count alone.
@@ -1203,6 +1206,7 @@ export class LlamaEngine implements EngineSurface {
    * cannot revive, then performs the awaited drain-and-dispose.
    */
   async shutdown(): Promise<void> {
+    this.medicalSession = null;
     this.lifecycleStopped = true;
     this.operationGeneration += 1;
     await this.dispose();
@@ -1295,7 +1299,7 @@ export class LlamaEngine implements EngineSurface {
       // on it — the same mid-generation disposal the query queue exists to
       // prevent. The single-flight loadInFlight branch inside ensureResident
       // still merges a concurrent query load into ONE construction.
-      const load = this.queue.then(() => this.ensureResident(profile, modelPath));
+      const load = this.queue.then(() => this.medicalSession ? undefined : this.ensureResident(profile, modelPath));
       this.queue = load.catch(() => {});
       await load;
     } catch (err) {
@@ -1315,6 +1319,9 @@ export class LlamaEngine implements EngineSurface {
   setProfileOverride(profile: InferenceProfileName | null): void {
     if (profile !== null && profile !== 'quality' && profile !== 'fast') return;
     this.profileOverride = profile;
+    if (profile === 'fast' && this.medicalSession !== null) {
+      void this.endMedical(this.medicalSession).catch(() => {});
+    }
   }
 
   private effectiveThreads(): number {
@@ -1453,7 +1460,7 @@ export class LlamaEngine implements EngineSurface {
 
   private activeGeneration() {
     const tier = this.effectiveProfile();
-    const pilot = this.resident?.profile === tier ? this.resident.backend.pilot : pilotAt(this.modelPathFor(tier));
+    const pilot = this.resident?.profile === tier && !this.resident.medical ? this.resident.backend.pilot : pilotAt(this.modelPathFor(tier));
     return pilot ? PILOT_PROFILES[pilot].generation : profileGeneration(tier);
   }
 
@@ -1511,7 +1518,7 @@ export class LlamaEngine implements EngineSurface {
   modelStatus(): ModelStatus {
     const statusFor = (profile: InferenceProfileName) => {
       const modelPath = this.modelPathFor(profile);
-      const loaded = !external && this.resident?.profile === profile ? this.resident.backend.pilot : undefined;
+      const loaded = !external && !this.resident?.medical && this.resident?.profile === profile ? this.resident.backend.pilot : undefined;
       return existsSync(modelPath)
         ? { present: true, path: modelPath, ...(loaded ? { loadedModel: PILOT_PROFILES[loaded].label } : {}) }
         : { present: false };
@@ -1530,19 +1537,19 @@ export class LlamaEngine implements EngineSurface {
     };
   }
 
-  private async ensureResident(profile: InferenceProfileName, modelPath: string): Promise<ResidentEntry> {
+  private async ensureResident(profile: InferenceProfileName, modelPath: string, medical = false): Promise<ResidentEntry> {
     // issue #155: reuse requires the whole backend identity to match, not just
     // the profile - so changing the GPU selection (or threads) actually reloads.
     const identity = this.backendIdentityFor(profile, modelPath);
-    if (this.resident !== null && this.resident.backendIdentity === identity) return this.resident;
+    if (this.resident !== null && !!this.resident.medical === medical && this.resident.backendIdentity === identity) return this.resident;
     if (this.loadInFlight !== null) {
       // Single-flight: a warmup (or a concurrent query) already loading a
       // backend — await it, then re-evaluate (it may even be the identity we
       // want). The in-flight promise never re-enters this branch.
       const loaded = await this.loadInFlight;
-      if (loaded.backendIdentity === identity) return loaded;
+      if (!!loaded.medical === medical && loaded.backendIdentity === identity) return loaded;
     }
-    const load = this.loadBackend(profile, modelPath);
+    const load = this.loadBackend(profile, modelPath, medical);
     this.loadInFlight = load;
     try {
       return await load;
@@ -1551,7 +1558,7 @@ export class LlamaEngine implements EngineSurface {
     }
   }
 
-  private async loadBackend(profile: InferenceProfileName, modelPath: string): Promise<ResidentEntry> {
+  private async loadBackend(profile: InferenceProfileName, modelPath: string, medical: boolean): Promise<ResidentEntry> {
     // Issue #246 (AC6 belt): any future caller that reaches a load without the
     // query/warmup gate still holds admission here; and a paused/stopped
     // engine never starts a construction.
@@ -1585,6 +1592,12 @@ export class LlamaEngine implements EngineSurface {
       backend = await this.constructBackend(profile, modelPath, threads, backendName);
     } catch (err) {
       checkModelFailure(err);
+      // Optional MedGemma allocation failure says nothing about LFM GPU
+      // support. Do not change the shared device verdict or auto-retry.
+      if (medical) {
+        this.markLoadFailed();
+        throw new ModelNotConfiguredError('Unable to load the local medical model.');
+      }
       // issue #155: load-time CPU retry, AUTOMATIC PATH ONLY. The probe
       // validated the DEVICE with the fast model; nothing else proves the
       // quality GGUF fits on it, so a GPU load failure here is real evidence
@@ -1706,11 +1719,17 @@ export class LlamaEngine implements EngineSurface {
       this.markLoadFailed();
       throw new ModelNotConfiguredError(`Failed to load the ${profile} model from ${modelPath}.`);
     }
+    if (medical && backend.pilot !== 'quality') {
+      this.markLoadFailed();
+      await backend.dispose().catch(() => {});
+      throw new ModelNotConfiguredError('Medical training requires MedGemma 2 E4B.');
+    }
     // A load that succeeded clears any prior forced-GPU failure: the reported
     // status must reflect the CURRENT state, not a stale one (PRR-009).
     this.gpuLoadFailure = null;
     this.markLoadReady();
     const entry: ResidentEntry = {
+      medical,
       backend,
       profile,
       inFlight: 0,
@@ -1770,10 +1789,60 @@ export class LlamaEngine implements EngineSurface {
     }
   }
 
+  private medicalPath(session: string): string {
+    if (!session || session !== this.medicalSession) {
+      throw new ModelNotConfiguredError('Open Medical Training and accept the agreement again.');
+    }
+    if (this.profileOverride === 'fast' || this.freeMemBytes() <
+        (this.resident?.backend.pilot === 'quality' ? this.thresholdGb : Math.max(10, this.thresholdGb)) * GIB) {
+      throw new ModelNotConfiguredError('Insufficient free memory for MedGemma. Close other applications and try again.');
+    }
+    const file = this.modelOverrides.medical ?? path.join(this.resolveModelDir(), PILOT_PROFILES.quality.id, 'model.gguf');
+    if (!existsSync(file)) throw new ModelNotConfiguredError('MedGemma is not installed. Ask your administrator to install the medical training model.');
+    return file;
+  }
+
+  async startMedical(session: string): Promise<void> {
+    this.assertQueriesAllowed();
+    const generation = this.operationGeneration;
+    this.medicalSession = session;
+    try {
+      const gate = this.armedGate();
+      if (gate !== null) await gate.catch(() => {});
+      const run = this.queue.then(async () => {
+        this.assertGenerationAlive(generation);
+        this.assertQueriesAllowed();
+        const entry = await this.ensureResident('quality', this.medicalPath(session), true);
+        if (entry.backend.pilot !== 'quality') throw new ModelNotConfiguredError('The medical model is not MedGemma 2 E4B.');
+        this.medicalPath(session);
+      });
+      this.queue = run.catch(() => {});
+      await run;
+    } catch (err) {
+      await this.endMedical(session);
+      throw err;
+    }
+  }
+
+  async endMedical(session: string): Promise<void> {
+    if (session !== this.medicalSession) return;
+    this.medicalSession = null;
+    const run = this.queue.then(async () => {
+      const entry = this.resident;
+      if (!entry?.medical) return;
+      this.resident = null;
+      this.markLoadFailed();
+      await entry.backend.dispose();
+    });
+    this.queue = run.catch(() => {});
+    await run;
+  }
+
   async query(question: string, opts: EngineQueryOptions = {}): Promise<EngineQueryResult> {
     // External early return FIRST (issue #246 rev-4 critic: external
     // inference never waits on local GPU admission or local lifecycle state).
-    if (this.external.active()) return this.queryExternal(question, opts);
+    const medical = opts.medical;
+    if (!medical && this.external.active()) return this.queryExternal(question, opts);
     // Issue #246 (AC5/AC6): fail fast when paused/stopped, then hold admission
     // until boot validation settles — profile, model and backend identity all
     // resolve POST-verdict so an early /ask and the warmup land in the same
@@ -1786,14 +1855,14 @@ export class LlamaEngine implements EngineSurface {
       this.assertGenerationAlive(generation);
     }
     const started = Date.now();
-    const profile = this.effectiveProfile();
+    const profile = medical ? 'quality' : this.effectiveProfile();
     // PR #140 review (FB140-006): read the generation overrides together with
     // the profile and BEFORE retrieval / the queue wait — the retrieval step
     // reads n_results and the rerank flag synchronously below — so one query
     // uses one settings snapshot even if a PUT /settings lands mid-flight.
     // Still per query, never frozen at model load.
     const overrides = this.stub.generationOverrides();
-    const modelPath = this.assertModelAvailable(profile);
+    const modelPath = medical ? this.medicalPath(medical.session) : this.assertModelAvailable(profile);
     // B7 (issue #65): the retrieval step inside /ask//ask/stream. When the
     // host attached a retrieval surface, the hybrid pipeline runs BEFORE
     // generation: sources/context_length become real and the prompt is
@@ -1828,8 +1897,8 @@ export class LlamaEngine implements EngineSurface {
     const cappedHistory = capContractHistory(opts.history);
     const seededTurns = cappedHistory.slice(-MAX_HISTORY_TURNS);
     const lookup = isShortLookup(question);
-    const plannedLookup = lookup && (this.resident?.profile === profile
-      ? this.resident.backend.pilot !== undefined : this.pilotBudget.has(profile));
+    const plannedLookup = lookup && (!!medical || (this.resident?.profile === profile && !this.resident.medical
+      ? this.resident.backend.pilot !== undefined : this.pilotBudget.has(profile)));
     const contextCharCeiling = groundedContextBudgetChars({
       // Issue #223 AC4: a per-call budget (bench driver) sizes the reservation
       // when no settings override exists; settings still win, and the profile
@@ -1838,13 +1907,14 @@ export class LlamaEngine implements EngineSurface {
       answerTokens: plannedLookup
         ? overrides.maxTokens ?? opts.maxTokens ?? 64
         : overrides.maxTokens ?? opts.maxTokens ?? PROFILE_GENERATION[profile].maxTokens,
-      systemPrompt: SYSTEM_PROMPT,
+      systemPrompt: (medical ? MEDICAL_PROMPT : '') + SYSTEM_PROMPT,
       groundedInstruction: GROUNDED_INSTRUCTION + (plannedLookup ? SHORT_SUFFIX : ''),
       question,
       cappedHistoryText: seededTurns.map((turn) => turn.content).join('\n'),
       truncationChars: this.stub.contextTruncationChars(),
     });
-    let context = await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling, opts.pinnedSlide);
+    let context = medical && !medical.retrieval ? null :
+      await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling, medical ? undefined : opts.pinnedSlide);
     // Issue #246 (AC5, rev-4 critic): this query suspended during retrieval —
     // a swap or stop may have begun meanwhile. Re-check before enqueueing so
     // pre-pause work never reaches the backend.
@@ -1868,7 +1938,12 @@ export class LlamaEngine implements EngineSurface {
       // touch a disposed backend.
       this.assertGenerationAlive(generation);
       this.assertQueriesAllowed();
-      const entry = await this.ensureResident(profile, modelPath);
+      if (medical) this.medicalPath(medical.session);
+      const entry = await this.ensureResident(profile, modelPath, !!medical);
+      if (medical) {
+        this.medicalPath(medical.session);
+        if (entry.backend.pilot !== 'quality') throw new ModelNotConfiguredError('Medical training requires MedGemma.');
+      }
       entry.inFlight += 1;
       try {
         // settings-wiring-honesty: explicit rag_max_tokens/rag_temperature
@@ -1898,6 +1973,7 @@ export class LlamaEngine implements EngineSurface {
             return groundedQuestion(short);
           },
           history: cappedHistory,
+          ...(medical ? { medical: true } : {}),
           // A citation cannot be validated until the short answer is complete.
           streamCallback: short || quiz ? undefined : opts.streamCallback,
           ...(quiz ? context?.texts.length ? { maxTokens: 16 } : { letterOnly: true, maxTokens: 4 } : {}),
@@ -2148,7 +2224,7 @@ export class LlamaEngine implements EngineSurface {
       configured_embedding_model: configured,
       llm_backend: this.external.active()
         ? this.external.describe()
-        : `llama.cpp (node-llama-cpp) profile=${profile} model=${this.resident?.profile === profile && this.resident.backend.pilot ? PILOT_PROFILES[this.resident.backend.pilot].label : path.basename(this.modelPathFor(profile))}`,
+        : `llama.cpp (node-llama-cpp) profile=${profile} model=${this.resident?.profile === profile && !this.resident.medical && this.resident.backend.pilot ? PILOT_PROFILES[this.resident.backend.pilot].label : path.basename(this.modelPathFor(profile))}`,
     };
   }
 

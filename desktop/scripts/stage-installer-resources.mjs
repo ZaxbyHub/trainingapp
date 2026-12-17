@@ -90,19 +90,11 @@ function fail(message) {
  * sizeBytes is the authority). Exported so the committed specs can pin the
  * consumer contract (root tokenizer files etc.) without executing the script.
  */
-// Select each pilot independently at build time. Existing bundles retain
-// their manifest-selected model IDs until a qualified replacement is staged.
-function generator(tier, legacyId, legacyLabel) {
-  const candidate = PILOT_PROFILES[tier];
-  const key = 'TRAININGAPP_PILOT_' + tier.toUpperCase();
-  const flag = tier === 'quality' ? process.env[key] ?? '0' : '0';
-  if (flag !== '0' && flag !== '1') throw new Error('Expected 0 or 1 for ' + key);
-  return {
-    group: 'llm-' + tier, files: ['model.gguf'],
-    ...(flag === '1'
-      ? { id: candidate.id, label: candidate.label + ' Q4_K_M', sha256: candidate.sha256 }
-      : { id: legacyId, label: legacyLabel }),
-  };
+// Medical training is an additional local asset, never a tier replacement.
+const includeMedical = process.env.TRAININGAPP_INCLUDE_MEDICAL ?? '0';
+if (!['0', '1'].includes(includeMedical)) throw new Error('Expected 0 or 1 for TRAININGAPP_INCLUDE_MEDICAL');
+function generator(tier, id, label) {
+  return { group: 'llm-' + tier, files: ['model.gguf'], id, label };
 }
 
 export const STAGED_MODELS = [
@@ -137,6 +129,10 @@ export const STAGED_MODELS = [
       'onnx/tokenizer_config.json',
     ],
   },
+  ...(includeMedical === '1' ? [{
+    ...generator('medical', PILOT_PROFILES.quality.id, PILOT_PROFILES.quality.label + ' Q4_K_M'),
+    sha256: PILOT_PROFILES.quality.sha256,
+  }] : []),
   generator('quality', 'lfm2.5-2.6b', 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)'),
   generator('fast', 'lfm2-1.2b-rag', 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)'),
 ];

@@ -43,6 +43,7 @@ export interface IntegrityGateInput {
 export interface IntegrityModelDirs {
   engineQuality?: string;
   engineFast?: string;
+  engineMedical?: string;
   embedder?: string;
   reranker?: string;
 }
@@ -92,6 +93,7 @@ function modelDirForGroup(
 export function deriveModelDirs(manifestDir: string, manifest: ResourcesManifest): IntegrityModelDirs {
   return {
     engineQuality: modelFileForEntry(manifestDir, manifest.models.find((m) => m.group === 'llm-quality'), 'model.gguf'),
+    engineMedical: modelFileForEntry(manifestDir, manifest.models.find((m) => m.group === 'llm-medical'), 'model.gguf'),
     engineFast: modelFileForEntry(manifestDir, manifest.models.find((m) => m.group === 'llm-fast'), 'model.gguf'),
     embedder: modelDirForGroup(manifestDir, manifest, 'embedding'),
     reranker: modelDirForGroup(manifestDir, manifest, 'reranker'),
