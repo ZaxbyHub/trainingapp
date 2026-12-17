@@ -949,7 +949,7 @@ class PackManager:
             rows = self._rows()
             return self.store.get_all_documents(self._claimed_doc_ids(rows))
 
-    def delete_user_document(self, reference: str) -> str:
+    def delete_user_document(self, reference: str, generation: str) -> str:
         """Delete an exact user document reference without racing pack changes.
 
         Lock order matches install/rollback/remove (registry then vector store).
@@ -960,7 +960,7 @@ class PackManager:
         with _registry_lock:
             rows = self._rows()
             return self.store.delete_user_document(
-                reference, self._claimed_doc_ids(rows)
+                reference, generation, self._claimed_doc_ids(rows)
             )
 
     def resolve_pinned_slide(

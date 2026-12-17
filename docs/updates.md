@@ -13,10 +13,10 @@ format), and the Ed25519 trust anchor baked into the build.
    `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json`, overridable
    per profile in `<profileDir>/updates.json` (`feedUrl`). HTTPS-only, no credentials, no
    identifying payload.
-3. The feed document is validated against `contracts/pack-feed.schema.json`; every version entry
-   must carry an Ed25519 signature over the artifact's sha256 verifiable with the baked public
-   key. Failures are refused and surfaced ("N updates refused") — **there is no unsigned
-   fallback**.
+3. The checker fetches `pack-feed.json.sig` and verifies its signature over the exact feed
+   bytes before decoding or validating the JSON. A missing or invalid companion stops the
+   check before any update notice. Each offered version also needs a trusted Ed25519 signature
+   over its artifact's SHA-256 digest.
 4. Pack updates appear as an "Update available: vNext" badge on the Knowledge Packs panel
    (Documents page). **Update** downloads the artifact (size-checked), re-verifies the digest +
    signature, and installs through the same loopback route as a drag-drop zip — so every C8 zip
@@ -32,7 +32,7 @@ The browser app runs the same pack-update flow in the page
 Settings → Updates (stored in this browser profile, removed by Clear Cache), the same feed
 schema and Ed25519 trust anchor (build-time `VITE_TRAININGAPP_UPDATE_TRUSTED_KEYS`, default the
 desktop key), the same digest + signature re-verification, and install through the browser
-pack manager's guarded path. Differences: the feed and artifact hosts must allow CORS from the
+pack manager's guarded path. Differences: the feed, companion, and artifact hosts must allow CORS from the
 app's origin (the default GitHub Releases URL redirects to a host that does not, so publish a
 CORS-enabled mirror for browser users), only the final URL is checked for https (`fetch` hides
 intermediate hops), and app-binary updates are not offered. The air-gapped build refuses the
@@ -40,8 +40,9 @@ opt-in.
 
 ## Publishing a feed (release owner)
 
-The feed is a Release asset named exactly `pack-feed.json` on the release the feed should
-resolve to (the default URL uses the Releases "latest" asset pattern).
+Attach both `pack-feed.json` and `pack-feed.json.sig` to the same release. Clients derive
+the companion URL by appending `.sig` to the configured URL's path before redirects. They
+keep the query string and discard the fragment.
 
 1. Build the artifacts (installer, pack zips) and compute digests:
    `sha256sum <artifact>` (lowercase hex, 64 chars).
@@ -68,8 +69,35 @@ resolve to (the default URL uses the Releases "latest" asset pattern).
      Draft202012Validator(s).validate(d); print('feed ok')"
    ```
 
-4. Attach `pack-feed.json` to the GitHub Release. Verify the default URL resolves:
-   `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json`.
+4. In the offline signing environment, generate the detached signature with the trusted
+   publisher's Ed25519 key and its configured key ID.
+
+   ```bash
+   node scripts/sign-pack-feed.mjs --feed pack-feed.json --private-key /offline/key.pem --key-id trainingapp-update-feed-2026-09
+   ```
+
+   The command signs the ASCII string `TrainingApp pack feed v1`, one LF byte, and the exact
+   feed bytes. It writes `pack-feed.json.sig` beside the feed and refuses an existing output.
+   The feed limit is 5 MiB. The UTF-8 companion is at most 4096 bytes and contains exactly
+   `algorithm`, `key_id`, and `value`. The value is padded base64 of the 64-byte signature.
+   Regenerate the companion whenever the feed bytes change, including whitespace or line endings.
+5. Stage both assets before directing users to the release. Check both default asset URLs
+   and, for a browser deployment, publish the same pair on the CORS-enabled mirror.
+
+   - `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json`
+   - `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json.sig`
+
+### Rotating the publisher key
+
+1. Generate the replacement key offline. Release Desktop and Browser clients that trust
+   both the old and new public keys.
+2. While clients that trust only the old key are still supported, sign
+   `pack-feed.json.sig` and the artifact digests offered to those clients with the old
+   key. Each feed has one detached signature, so clients must share trust in its signer.
+3. After support for old-key-only clients ends, sign the companion and current artifact
+   entries with the new key. Keep the old public key trusted for any entries that still
+   carry an old artifact signature, or re-sign those entries before removing that key.
+   Regenerate the companion after changing any feed entry.
 
 ## Applying updates (user)
 
@@ -84,6 +112,10 @@ resolve to (the default URL uses the Releases "latest" asset pattern).
 - **App binary:** Settings → Updates → download from the notice → run the installer
   (per-user NSIS; profiles, packs, and settings survive — `deleteAppDataOnUninstall` is false).
 
+For an offline Desktop feed, keep `pack-feed.json` and `pack-feed.json.sig` together in
+one directory. Use Settings → Updates to select the JSON file. Desktop verifies the same
+file pair when selected and whenever it checks that source.
+
 ## Rolling back
 
 - **Packs (automatic-safe):** superseded versions are retained on disk (C1/C8
@@ -94,7 +126,7 @@ resolve to (the default URL uses the Releases "latest" asset pattern).
 - **App binary (manual runbook):** reinstall the prior installer (keep it, or re-download from
   the Release whose `sha256` you can verify against the old feed entry — feeds for old releases
   stay valid). Per-user install; data survives. If the new build migrated data forward, check
-  `docs/migration-notes.md` (the store migration notes: current schema v5 is forward-only, and
+  `docs/migration-notes.md` (the store migration notes: the live schema migration is forward-only, and
   the downgrade recipe restores the pre-upgrade store) before downgrading.
 
 ## Verification recipe (local, offline)
@@ -111,7 +143,7 @@ part of a checkout; the committed suites above are the same assertions, runnable
 
 - transport: manual signed feed (ADR-0010 Option B)
 - opt-in: default OFF; zero calls until enabled (C5)
-- signatures: Ed25519 over artifact sha256, baked public key, mandatory, no fallback (C3)
+- signatures: Ed25519 over the exact feed bytes and a separate signature over each artifact digest
 - pack rollback: retained-version reactivation without re-fetch (C4)
 - app updates: detect + notify + operator-run installer; Authenticode deferred with named risk
   acceptance and owner (ADR-0010 §5)

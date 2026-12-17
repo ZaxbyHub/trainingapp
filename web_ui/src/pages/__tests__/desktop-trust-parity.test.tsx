@@ -256,13 +256,15 @@ describe('issue #412 AC4: desktop document deletion and profile visibility', () 
   it('deletes one user document through the desktop API and refreshes the list', async () => {
     installDesktopBridgeStub();
     const docId = 'C:/Users/test/Documents/handoff.pdf';
+    const generation = '11111111-1111-4111-8111-111111111111';
     let listed = true;
     const listDocuments = vi.fn(async () => ({
-      documents: listed ? [{ id: docId, chunk_count: 4 }] : [],
+      documents: listed ? [{ id: docId, chunk_count: 4, generation }] : [],
       total: listed ? 1 : 0,
     }));
-    const deleteDocument = vi.fn(async (id: string) => {
+    const deleteDocument = vi.fn(async (id: string, selectedGeneration: string) => {
       expect(id).toBe(docId);
+      expect(selectedGeneration).toBe(generation);
       listed = false;
       return { status: 'deleted' };
     });

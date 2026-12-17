@@ -284,7 +284,12 @@ paths:
   /documents/{doc_id}:
     delete:
       tags: [documents]
-      summary: Delete one user-owned document
+      summary: Delete one selected generation of a user-owned document
+      description: |
+        Send the generation from the selected document's listing. A refreshed
+        listing can return a new generation for the same reference. Clients
+        must ask the user to select that row again before deleting it. Older
+        clients must upgrade before deleting individual documents.
       operationId: deleteDocument
       parameters:
         - name: doc_id
@@ -295,6 +300,14 @@ paths:
             type: string
             minLength: 1
             maxLength: 2048
+        - name: generation
+          in: query
+          required: true
+          description: The selected document's generation. Send exactly one value.
+          schema:
+            type: string
+            format: uuid
+            pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
       responses:
         "200":
           description: Document and its search rows deleted
@@ -308,11 +321,33 @@ paths:
                     type: string
                     enum: [deleted]
         "422":
-          description: Malformed identifier
+          description: Malformed identifier, or a malformed or duplicated generation
+        "428":
+          description: Document generation is required
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [detail]
+                properties:
+                  detail:
+                    enum: [Document generation is required]
         "404":
-          description: Document not found
+          description: Document not found, including a retry after the generation was deleted
         "409":
-          description: Document is protected by pack ownership or the identifier is ambiguous
+          description: The selected generation is stale, the document is protected, or the identifier is ambiguous
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [detail]
+                properties:
+                  detail:
+                    type: string
+                  code:
+                    type: string
+                    enum: [stale_generation]
+                    description: Present when the current document generation differs from the selection.
         "503":
           description: Document store unavailable
   /search:
@@ -1177,6 +1212,10 @@ components:
         doc_id:
           type: string
           description: Stable document identifier for single-document deletion.
+        generation:
+          type: string
+          format: uuid
+          description: Opaque generation bound to this row. Required when deleting it.
         can_delete:
           type: boolean
           description: Whether deletion is eligible without removing pack-owned content.

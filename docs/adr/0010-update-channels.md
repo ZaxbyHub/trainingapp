@@ -52,7 +52,7 @@ checker (`desktop/main/update-checker.ts`), notices in-app, and the operator app
 | Option | Offline-first compatibility | Signing cost/ownership | Rollback complexity | Maintenance burden |
 |---|---|---|---|---|
 | A — electron-updater generic HTTP | Weak: background updater defaults on; strict opt-in fights the library | Library's own signature format; app must still be Authenticode-signed for silent install | Library retains prior installer; in-place upgrade otherwise | +1 runtime dep; feed format owned by upstream |
-| B — manual signed feed (selected) | Strong: zero network until opt-in; the gate is our code | Ed25519 over artifact sha256; public key baked at build; **signing ceremony owned by us** (below) | Packs: existing inactive-but-retained rollback (C1/C8), reactivation without re-fetch; app: reinstall runbook | One module + one schema; no new deps |
+| B — manual signed feed (selected) | Strong: zero network until opt-in; the gate is our code | Ed25519 over the complete feed and separate artifact digests; trusted publisher key built in; **signing ceremony owned by us** (below) | Packs: existing inactive-but-retained rollback (C1/C8), reactivation without re-fetch; app: reinstall runbook | One module + one schema; no new deps |
 
 ## Recommendation
 
@@ -72,22 +72,27 @@ document and the baked-key trust anchor would carry over.
    Updates (Electron-only); the state persists in `<profileDir>/updates.json` (fail-closed on
    corruption). Checks run at app start when opted in, and on the explicit "Check for updates
    now" action — no background timer.
-3. **Signature scheme:** Ed25519 over each artifact's sha256 (the lowercase 64-hex digest string,
-   UTF-8-encoded), base64 signature, `{algorithm: 'ed25519', key_id, value}` in the feed entry.
-   The public key is **baked into the build** (`UPDATE_FEED_PUBLIC_KEY` in
-   `desktop/main/update-checker.ts`); verification refuses missing signatures, unknown key_ids,
-   wrong algorithms, and any digest mismatch — **no unsigned fallback** on the feed path. The
-   feed format itself requires the signature block (the JSON Schema rejects unsigned entries).
-   Local drag-drop installs keep C8's optional-signature behavior unchanged; the feed path is the
-   mandatory-verify trust boundary (issue #88's different-trust-boundary rule).
+3. **Signature scheme:** the update client verifies `pack-feed.json.sig` before decoding the
+   feed. The Ed25519 message consists of the ASCII bytes of `TrainingApp pack feed v1`,
+   byte `0x0a`, and the exact feed bytes. The UTF-8 companion is limited to 4096 bytes and
+   contains exactly `algorithm: "ed25519"`, the trusted `key_id`, and `value` as canonical
+   padded base64 for the 64-byte signature. HTTPS clients append `.sig` to the configured
+   path, preserve its query, and clear its fragment before following redirects. Desktop
+   verifies the sibling pair for a locally selected feed.
+
+   Artifact signatures continue to cover the lowercase 64-hex SHA-256 digest string.
+   The app verifies the selected digest and signature against its trusted publisher key
+   before applying an update. Local drag-drop installs follow the C8 policy.
 4. **Key ceremony and custody:** keypair `trainingapp-update-feed-2026-09`, generated 2026-09-27
    with `node:crypto` (ed25519). The public half is committed as the baked constant. The private
    half was handed to the release owner (zaxbysauce) OUTSIDE any repository (generated on the
    build machine in a private directory, since moved to the offline release-signing store; the
    host path is deliberately NOT recorded here — review F-017) and it is never committed, never
    emailed, never left under `.agents/` (trace dirs are excluded only by unversioned local
-   config). Rotation = generate a new keypair, ship a build with the new baked key, publish feed
-   entries under the new `key_id` during transition. Signing procedure (offline, one command): see `docs/updates.md`.
+   config). To rotate, ship clients that trust both public keys before changing the signer. Keep
+   signing the feed companion and offered artifact digests with the old key throughout the
+   support window for old-key-only clients. Switch to the new key only after those clients leave
+   support. See the rotation and offline signing procedure in `docs/updates.md`.
 5. **App-binary signing (Authenticode):** **deferred with an explicit risk acceptance.** The
    distributed NSIS installer remains unsigned for now (as at the issue's baseline). Risk
    accepted: an unsigned installer cannot prove publisher identity to Windows SmartScreen, and
@@ -115,25 +120,12 @@ document and the baked-key trust anchor would carry over.
 
 ## Consequences
 
-- The feed is a published artifact: a release that should be updatable must attach a signed
-  `pack-feed.json` (runbook: `docs/updates.md`). No feed published → opted-in installs get an
-  explicit fetch error, nothing breaks.
+- An updatable release publishes both `pack-feed.json` and `pack-feed.json.sig`.
+  A missing or invalid companion stops that source's update check and reports an error.
 - Replay/freshness residual (explicit): feed entries carry no expiry, so a captured old
   (validly-signed) feed remains verifiable until superseded; HTTPS + operator-controlled feed
   URLs are the mitigations. A schema `expires_at` field is the sanctioned follow-up if this ever
   matters in practice.
-- Unsigned-metadata residual (explicit, review round 2 + F-003): the signature covers exactly
-  the artifact sha256 (the issue's scheme), so feed metadata around it — `download_url`,
-  `size_bytes` — is NOT signed. A feed tamperer without the key can repoint a download or
-  inflate the declared size. Mitigations: https-only per-hop transport, the sha256 gate as the
-  final arbiter (a repointed download fails it), pack downloads clamped to the platform limit
-  (50 MiB for browsers and 512 MiB for Desktop) plus the schema `maximum` on
-  pack `size_bytes`, and the diff's strictly-greater rule (a feed can never offer a version at
-  or below the installed/highest one, so replaying an old signed entry cannot downgrade anyone).
-  Accepted residual: an old-but-still-newer signed entry remains offerable until the feed is
-  refreshed. The same unsigned-metadata boundary applies to a manually selected local feed file.
-  Signing the whole canonical entry (C8's manifest pattern) is the named stronger
-
 - Sidecar forward-migration residual (explicit, review F-023): `updates.json` is
   duck-typed {optIn, feedUrl?} with no internal version discriminator - the same pattern as
   the sibling settings.json/first-run.json sidecars. Every unrecognized shape fails closed
@@ -141,7 +133,6 @@ document and the baked-key trust anchor would carry over.
   state_version field ships only if a migration ever needs one. The TS
   FeedVersionEntry.signature? optional is a diff-level convenience only - the JSON Schema
   requires the signature block.
-  follow-up.
 - Pack id + version substitution residual (closed, #278): the install leg goes through the
   loopback pack route, so the artifact that LANDS could in principle be a different pack or
   version than the candidate; closed by applyPackUpdate's post-install identity check

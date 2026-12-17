@@ -30,7 +30,8 @@ itReal('deletes a document’s FTS rows with one statement and preserves unrelat
 
       const prepare = vi.spyOn(db, 'prepare');
       try {
-        expect(deleteDocument(store, 'target')).toBe('deleted');
+        const generation = db.prepare('SELECT generation FROM document_generations WHERE doc_id = ?').get('target') as { generation: string };
+        expect(deleteDocument(store, 'target', generation.generation)).toBe('deleted');
         expect(prepare.mock.calls.filter(([sql]) => sql.startsWith('DELETE FROM chunks_fts'))).toHaveLength(1);
       } finally {
         prepare.mockRestore();

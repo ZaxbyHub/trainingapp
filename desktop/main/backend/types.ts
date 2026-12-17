@@ -74,7 +74,7 @@ export interface BatchIngestResult {
  * CONTRACT module never depends on the implementation).
  */
 export interface DocumentSurface {
-  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }>;
+  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; generation?: string }>; total: number }>;
   clearDocuments(): Promise<void>;
   ingestDirectory(directory: string): Promise<IngestResult>;
   ingestFile(input?: IngestFileInput): Promise<IngestResult>;
@@ -534,7 +534,7 @@ export interface EngineSurface {
    *  performs the awaited drain-and-dispose. Host stop only — never the swap. */
   shutdown?(): Promise<void>;
   search(query: string, nResults?: number): Promise<Array<{ text: string; source: string; similarity: number }>>;
-  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }>;
+  listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; generation?: string }>; total: number }>;
   clearDocuments(): Promise<void>;
   getStats(): Promise<StatsShape>;
   applySettingsPatch(patch: Record<string, unknown>, context?: SettingsCommitContext): { ok: true } | { ok: false; status: 400 | 422; detail: string; errors?: string[] };

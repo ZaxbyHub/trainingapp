@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
+import { dropV7DocumentGenerations } from './fixtures/drop-v7-document-generations.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -286,7 +287,7 @@ describe('d4 links runtime maintenance (issue #80)', () => {
 describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
   itReal('upgrades a v1 store: reserved links shape gains pack_id/rank/computed_at', async () => {
     const { openStore, migrate, CURRENT_SCHEMA_VERSION } = await loadModules();
-    expect(CURRENT_SCHEMA_VERSION).toBe(6);
+    expect(CURRENT_SCHEMA_VERSION).toBe(7);
     const dbPath = makeTempDbPath();
     const store = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
@@ -295,6 +296,7 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
       store.db.exec('DROP INDEX IF EXISTS links_slide_id_idx');
       store.db.exec('DROP TABLE links');
       store.db.exec('CREATE TABLE links (chunk_id TEXT NOT NULL REFERENCES chunks(id), slide_id TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY (chunk_id, slide_id))');
+      dropV7DocumentGenerations(store.db);
       store.db.exec('DROP TABLE doc_claims');
       store.db.exec('ALTER TABLE chunks DROP COLUMN page_number');
       store.db.exec("DELETE FROM meta WHERE key = 'doc_claims_reconciled'");
@@ -305,9 +307,9 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
     // Re-open runs the ladder via openStore's migrate call.
     const upgraded = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
-      expect(upgraded.schemaVersion).toBe(6);
+      expect(upgraded.schemaVersion).toBe(7);
       const version = upgraded.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as Row;
-      expect(version.value).toBe('6');
+      expect(version.value).toBe('7');
       const columns = upgraded.db.prepare('PRAGMA table_info(links)').all() as Array<Row>;
       const names = columns.map((c) => c.name).sort();
       expect(names).toEqual(['chunk_id', 'computed_at', 'pack_id', 'rank', 'score', 'slide_id']);
@@ -317,7 +319,7 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
     // The explicit ladder is idempotent at the current version.
     const again = openStore({ dbPath, dims: 8, repoRoot: REPO_ROOT });
     try {
-      expect(migrate(again.db)).toBe(6);
+      expect(migrate(again.db)).toBe(7);
     } finally {
       again.close();
     }
@@ -329,17 +331,20 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
     const freshPath = makeTempDbPath();
     const fresh = openStore({ dbPath: freshPath, dims: 8, repoRoot: REPO_ROOT });
     // Downgraded v1 store, then explicit migrate (ladder DDL).
-    const v1Path = makeTempDbPath();
-    const seed = openStore({ dbPath: v1Path, dims: 8, repoRoot: REPO_ROOT });
-    seed.db.exec('DROP INDEX IF EXISTS links_slide_id_idx');
-    seed.db.exec('DROP TABLE links');
-    seed.db.exec('CREATE TABLE links (chunk_id TEXT NOT NULL REFERENCES chunks(id), slide_id TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY (chunk_id, slide_id))');
-    seed.db.exec('DROP TABLE doc_claims');
-    seed.db.exec('ALTER TABLE chunks DROP COLUMN page_number');
-    seed.db.exec("DELETE FROM meta WHERE key = 'doc_claims_reconciled'");
-    seed.db.exec("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
-    expect(migrate(seed.db)).toBe(6);
+    let seed: ReturnType<typeof openStore> | undefined;
     try {
+      const v1Path = makeTempDbPath();
+      const seeded = openStore({ dbPath: v1Path, dims: 8, repoRoot: REPO_ROOT });
+      seed = seeded;
+      dropV7DocumentGenerations(seeded.db);
+      seeded.db.exec('DROP INDEX IF EXISTS links_slide_id_idx');
+      seeded.db.exec('DROP TABLE links');
+      seeded.db.exec('CREATE TABLE links (chunk_id TEXT NOT NULL REFERENCES chunks(id), slide_id TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY (chunk_id, slide_id))');
+      seeded.db.exec('DROP TABLE doc_claims');
+      seeded.db.exec('ALTER TABLE chunks DROP COLUMN page_number');
+      seeded.db.exec("DELETE FROM meta WHERE key = 'doc_claims_reconciled'");
+      seeded.db.exec("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+      expect(migrate(seeded.db)).toBe(7);
       const shapeOf = (db: import('../../main/backend/store/sqlite-store.js').StoreHandle['db']): string =>
         JSON.stringify(
           (db.prepare('PRAGMA table_info(links)').all() as Array<Row>).map((c) => [c.name, c.type, c.notnull, c.pk]),
@@ -348,11 +353,11 @@ describe('d4 migrate ladder v1 -> v2 (issue #80)', () => {
         (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'links'").all() as Array<Row>)
           .map((r) => String(r.name))
           .sort();
-      expect(shapeOf(seed.db)).toBe(shapeOf(fresh.db));
-      expect(indexesOf(seed.db)).toEqual(indexesOf(fresh.db));
+      expect(shapeOf(seeded.db)).toBe(shapeOf(fresh.db));
+      expect(indexesOf(seeded.db)).toEqual(indexesOf(fresh.db));
     } finally {
       fresh.close();
-      seed.close();
+      seed?.close();
     }
   });
 

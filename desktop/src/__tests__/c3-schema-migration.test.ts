@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { EmbeddingSurface } from '../../main/backend/ingest/embedder.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
+import { dropV7DocumentGenerations } from './fixtures/drop-v7-document-generations.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -112,10 +113,10 @@ function seedV2Store(dbPath: string): SqlDb {
 }
 
 describe('c3 store schema migration (issue #70 AC6)', () => {
-  itReal('openStore migrates a v2 store through v5: shape, mapping, and data preserved', async () => {
+  itReal('openStore migrates a v2 store through live schema v7: shape, mapping, and data preserved', async () => {
     const { openStore } = await import('../../main/backend/store/sqlite-store.js');
     const { CURRENT_SCHEMA_VERSION } = await import('../../main/backend/store/migrate.js');
-    expect(CURRENT_SCHEMA_VERSION).toBe(6);
+    expect(CURRENT_SCHEMA_VERSION).toBe(7);
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-migrate-'));
     tempDirs.push(dir);
@@ -128,10 +129,10 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }).value,
-      ).toBe('6');
+      ).toBe('7');
 
       // packs: v3 shape — PK (id, version) + active/install_path.
       const packCols = (
@@ -172,6 +173,8 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
       const docs = db.prepare('SELECT * FROM docs').all() as Array<Record<string, unknown>>;
       expect(docs).toHaveLength(1);
       expect(docs[0]).toMatchObject({ id: 'legacy-doc-sha', pack_id: 'legacy-pack' });
+      const documentGeneration = db.prepare('SELECT generation FROM document_generations WHERE doc_id = ?').get('legacy-doc-sha') as { generation: string };
+      expect(documentGeneration.generation).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
       // v4 (#278; this connection ran v2 -> v3 first, so foreign keys are ON
       // for the v3 -> v4 step — the claims insert must be legal in both
@@ -233,7 +236,7 @@ describe('c3 store schema migration (issue #70 AC6)', () => {
     try {
       const db = store.db as unknown as SqlDb;
       // Ladder ran through v5; identity tables are byte-identical.
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       const chunkRows = db.prepare('SELECT id, text, content_hash FROM chunks ORDER BY rowid').all() as Array<{
         id: string;
         text: string;
@@ -344,6 +347,7 @@ async function seedV3Store(
       insertFts.run(chunk.id, chunk.text);
       insertEmbedding.run(chunk.id, JSON.stringify(chunk.vector));
     }
+    dropV7DocumentGenerations(db);
     db.exec('DROP TABLE doc_claims');
     db.prepare("DELETE FROM meta WHERE key = 'doc_claims_reconciled'").run();
     db.exec('ALTER TABLE chunks DROP COLUMN page_number');
@@ -402,7 +406,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('done');
@@ -484,7 +488,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('pending');
@@ -549,6 +553,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     const store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
+      dropV7DocumentGenerations(db);
       // Direct v4 construction: the schema DDL already created doc_claims
       // (contracts/store.schema.sql), so only the backfill rows + the pending
       // stamp + the version dial-back are needed (mirrors migrateV3ToV4's
@@ -584,7 +589,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('done');
@@ -609,7 +614,7 @@ describe('v3 -> v4 store schema migration (issue #278)', () => {
     let store = openStore({ dbPath, dims: 8 });
     try {
       const db = store.db as unknown as SqlDb;
-      expect(store.schemaVersion).toBe(6);
+      expect(store.schemaVersion).toBe(7);
       expect(
         (db.prepare("SELECT value FROM meta WHERE key = 'doc_claims_reconciled'").get() as { value: string }).value,
       ).toBe('pending');

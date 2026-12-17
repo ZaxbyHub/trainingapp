@@ -6,14 +6,17 @@
 // Strategy: stub globalThis.fetch so the REAL fetchFeedText /
 // downloadArtifactBytes / validateFeedDocument / runUpdateCheck production
 // code runs against scripted responses. No other production seam is mocked.
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_PACK_ARTIFACT_BYTES,
   fetchFeedText,
+  fetchSignedFeed,
   downloadArtifactBytes,
   runUpdateCheck,
   validateFeedDocument,
   type FeedVersionEntry,
+  type SignedFeedBytes,
   type TrustedKey,
 } from '../../main/update-checker.js';
 
@@ -51,7 +54,23 @@ function responseWith(
   return response;
 }
 
-const TRUSTED: TrustedKey[] = [];
+const feedKeyPair = generateKeyPairSync('ed25519');
+const feedKeyId = 'e5-network-feed-key';
+const TRUSTED: TrustedKey[] = [{
+  key_id: feedKeyId,
+  public_key: feedKeyPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+}];
+
+function signFeedText(text: string): SignedFeedBytes {
+  const feedBytes = Buffer.from(text, 'utf8');
+  const message = Buffer.concat([Buffer.from('TrainingApp pack feed v1\n', 'ascii'), feedBytes]);
+  const signatureBytes = Buffer.from(JSON.stringify({
+    algorithm: 'ed25519',
+    key_id: feedKeyId,
+    value: sign(null, message, feedKeyPair.privateKey).toString('base64'),
+  }), 'utf8');
+  return { feedBytes, signatureBytes };
+}
 
 describe('e5 network hardening (review F-011/F-012/F-013)', () => {
   afterEach(() => {
@@ -93,6 +112,32 @@ describe('e5 network hardening (review F-011/F-012/F-013)', () => {
     const text = await fetchFeedText('https://example.invalid/feed.json');
     expect(JSON.parse(text).schema_version).toBe(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('fetchSignedFeed derives the sibling from the configured URL before redirects', async () => {
+    installFetchMock();
+    const configured = 'https://example.invalid/releases/pack-feed.json?channel=stable#preview';
+    const signatureUrl = 'https://example.invalid/releases/pack-feed.json.sig?channel=stable';
+    const redirectedFeedUrl = 'https://cdn.example.invalid/asset/opaque-feed';
+    const feedBytes = Buffer.from('{"schema_version":1,"packs":[]}', 'utf8');
+    const signatureBytes = Buffer.from('{"algorithm":"ed25519","key_id":"test","value":""}', 'utf8');
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === configured) {
+        return new Response(null, { status: 302, headers: { location: redirectedFeedUrl } });
+      }
+      if (url === redirectedFeedUrl) return new Response(feedBytes);
+      if (url === signatureUrl) return new Response(signatureBytes);
+      throw new Error(`unexpected feed URL ${url}`);
+    });
+
+    const result = await fetchSignedFeed(configured);
+
+    expect(Buffer.from(result.feedBytes)).toEqual(feedBytes);
+    expect(Buffer.from(result.signatureBytes)).toEqual(signatureBytes);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const requested = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(requested).toEqual(expect.arrayContaining([configured, redirectedFeedUrl, signatureUrl]));
   });
 
   it('fetchFeedText caps the body at 5 MiB (content-length pre-rejection)', async () => {
@@ -177,14 +222,11 @@ describe('e5 schema-validation rejection + production loader (PRR-014/PRR-015)',
   });
 
   it('runUpdateCheck reports a NEWER feed schema with an upgrade-guidance error (F-010/PRR-010)', async () => {
-    installFetchMock();
-    fetchMock.mockImplementationOnce(async () =>
-      jsonResponse(JSON.stringify({ schema_version: 2, packs: [] })),
-    );
+    const signed = signFeedText(JSON.stringify({ schema_version: 2, packs: [] }));
     const outcome = await runUpdateCheck(
       { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
       [{ packId: 'a', version: '1.0.0' }],
-      { fetchFeed: (url) => fetchMock(url as string).then((r) => r.text()) },
+      { fetchFeed: async () => signed },
       TRUSTED,
     );
     expect(outcome.skipped).toBe(false);
@@ -214,11 +256,11 @@ describe('e5 schema-validation rejection + production loader (PRR-014/PRR-015)',
         },
       ],
     };
-    fetchMock.mockImplementationOnce(async () => jsonResponse(JSON.stringify(bad)));
+    const signed = signFeedText(JSON.stringify(bad));
     const outcome = await runUpdateCheck(
       { optIn: true, feedUrl: 'https://example.invalid/feed.json' },
       [{ packId: 'a', version: '1.0.0' }],
-      { fetchFeed: (url) => fetchMock(url as string).then((r) => r.text()) },
+      { fetchFeed: async () => signed },
       TRUSTED,
     );
     expect(outcome.skipped).toBe(false);

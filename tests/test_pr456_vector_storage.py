@@ -139,6 +139,7 @@ def _pending_delete_store(*, pack_claim=False, fail_full_read=False):
                 "source_display": "shared-source.txt",
                 "source_path": "shared-source.txt",
                 "chunks": 1,
+                "generation": "44444444-4444-4444-8444-444444444444",
             }
         },
         "pending_user_deletes": {doc_id: marker},
@@ -185,7 +186,8 @@ def test_cr0678_empty_and_failed_lazy_rebuild_clear_stale_index(
 
     monkeypatch.setattr(vector_store, "BM25Index", make_index)
 
-    assert store.delete_user_document("deleted-doc", set()) == "deleted"
+    generation = store.metadata["documents"]["deleted-doc"]["generation"]
+    assert store.delete_user_document("deleted-doc", generation, set()) == "deleted"
     assert store._bm25_needs_rebuild is True
 
     # The next hybrid search lazily calls this rebuild; an empty collection or
@@ -305,7 +307,8 @@ def test_cr8637_malformed_pending_marker_preserves_document(invalid_id):
     marker["chunk_ids"].append(invalid_id)
     previous_rows = store.collection.rows.copy()
 
-    assert store.delete_user_document("deleted-doc", set()) == "ambiguous"
+    generation = store.metadata["documents"]["deleted-doc"]["generation"]
+    assert store.delete_user_document("deleted-doc", generation, set()) == "ambiguous"
     assert store.collection.rows == previous_rows
     assert "deleted-doc" in store.metadata["documents"]
     assert store.metadata["pending_user_deletes"]["deleted-doc"] == marker
@@ -416,7 +419,9 @@ def test_cr0690_delete_reports_protected_for_pack_only_exact_id():
     store.metadata = {"documents": {}}
 
     assert (
-        store.delete_user_document("pack-only-doc", {"pack-only-doc"})
+        store.delete_user_document(
+            "pack-only-doc", "55555555-5555-4555-8555-555555555555", {"pack-only-doc"}
+        )
         == "protected"
     )
 
@@ -446,6 +451,7 @@ def test_cr0690_delete_migrated_source_only_entry_uses_exact_source_rows():
                 "source_display": source,
                 "source_path": source,
                 "chunks": 1,
+                "generation": "66666666-6666-4666-8666-666666666666",
             }
         },
         "pending_user_deletes": {},
@@ -454,7 +460,8 @@ def test_cr0690_delete_migrated_source_only_entry_uses_exact_source_rows():
     }
     store._save_metadata = lambda: None
 
-    assert store.delete_user_document(source, set()) == "deleted"
+    generation = store.metadata["documents"][source]["generation"]
+    assert store.delete_user_document(source, generation, set()) == "deleted"
     assert chunk_id not in store.collection.rows
     assert source not in store.metadata["documents"]
     assert not store.metadata["pending_user_deletes"]
@@ -499,3 +506,106 @@ def test_cr0690_pinned_evidence_deduplicates_retrieved_doc_chunk_identity(questi
     assert result.chunks_retrieved == 1
     assert len(result.retrieved_chunks) == 1
     assert result.retrieved_chunks[0]["doc_id"] == "stable-doc-id"
+
+
+def test_pr456_batch_metadata_prewrite_failure_rolls_back_prior_batch_and_retries(
+    monkeypatch,
+):
+    old_generations = {
+        "doc-a": "77777777-7777-4777-8777-777777777777",
+        "doc-b": "88888888-8888-4888-8888-888888888888",
+    }
+    rows = {
+        f"{doc_id}_0": {
+            "document": f"old {doc_id} text",
+            "embedding": [0.0, 0.0],
+            "metadata": {
+                "source": "shared-source.txt",
+                "source_path": "shared-source.txt",
+                "chunk_index": 0,
+                "doc_id": doc_id,
+            },
+        }
+        for doc_id in old_generations
+    }
+    store = VectorStore.__new__(VectorStore)
+    store._lock = RLock()
+    store.collection = _FakeCollection(rows)
+    store.embedder = _FakeEmbedder()
+    store.bm25_index = _FakeBM25()
+    store._bm25_needs_rebuild = False
+    store.metadata = {
+        "documents": {
+            doc_id: {
+                "doc_id": doc_id,
+                "source_display": "shared-source.txt",
+                "source_path": "shared-source.txt",
+                "chunks": 1,
+                "generation": generation,
+            }
+            for doc_id, generation in old_generations.items()
+        },
+        "pending_user_deletes": {},
+        "document_count": 2,
+        "chunk_count": 2,
+    }
+
+    def snapshot_metadata():
+        return {
+            "documents": {
+                key: dict(entry)
+                for key, entry in store.metadata["documents"].items()
+            },
+            "document_count": store.metadata["document_count"],
+            "chunk_count": store.metadata["chunk_count"],
+        }
+
+    durable = {"metadata": snapshot_metadata()}
+    save_calls = 0
+    fail_second_save_once = True
+
+    def save_with_later_prewrite_failure():
+        nonlocal save_calls, fail_second_save_once
+        save_calls += 1
+        if save_calls == 2 and fail_second_save_once:
+            fail_second_save_once = False
+            raise OSError("injected later generation persistence failure")
+        durable["metadata"] = snapshot_metadata()
+
+    store._save_metadata = save_with_later_prewrite_failure
+    monkeypatch.setattr(vector_store, "BM25Index", _FakeBM25)
+    chunks = [
+        _chunk("doc-a", 1, "new doc-a text"),
+        _chunk("doc-b", 1, "new doc-b text"),
+    ]
+
+    with pytest.raises(OSError, match="later generation persistence failure"):
+        store.add_chunks(chunks, chunk_batch_size=1)
+
+    assert set(store.collection.rows) == {"doc-a_0", "doc-b_0"}
+    assert store.collection.rows["doc-a_0"]["document"] == "old doc-a text"
+    assert store.collection.rows["doc-b_0"]["document"] == "old doc-b text"
+    assert store.metadata["documents"]["doc-a"]["generation"] != old_generations["doc-a"]
+    assert store.metadata["documents"]["doc-b"]["generation"] == old_generations["doc-b"]
+    assert durable["metadata"]["documents"]["doc-a"]["generation"] != old_generations["doc-a"]
+    assert durable["metadata"]["documents"]["doc-b"]["generation"] == old_generations["doc-b"]
+    assert store.metadata["document_count"] == 2
+    assert store.metadata["chunk_count"] == 2
+    assert store._bm25_needs_rebuild is True
+    assert store.bm25_index.chunks == []
+
+    store._rebuild_bm25_if_needed()
+    assert store._bm25_needs_rebuild is False
+    assert len(store.bm25_index.chunks) == 2
+
+    added = store.add_chunks(chunks, chunk_batch_size=1)
+    assert added == 2
+    assert set(store.collection.rows) == {
+        "doc-a_0",
+        "doc-a_1",
+        "doc-b_0",
+        "doc-b_1",
+    }
+    assert store.metadata["document_count"] == 2
+    assert store.metadata["chunk_count"] == 4
+    assert len(store.bm25_index.chunks) == 4

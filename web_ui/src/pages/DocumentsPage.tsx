@@ -21,7 +21,7 @@ import { getUserDocReembedState, retryUserDocReembed, subscribeUserDocReembed, t
 import { isElectron, useDesktopSession } from '../lib/desktop-session';
 import { PacksPanel } from '../components/PacksPanel';
 import { usePackClient } from '../lib/packs/pack-client';
-import type { DocumentInfo, UploadBatchResponse } from '../lib/api';
+import { ApiError, type DocumentInfo, type UploadBatchResponse } from '../lib/api';
 import { Badge, Banner, Button, Icon, IconButton, PageHeader, Skeleton, Tabs } from '../ui';
 import './documents.css';
 
@@ -279,6 +279,7 @@ function serverDocToEntry(doc: DocumentInfo): DocumentEntry {
   return {
     id: doc.id,
     ...(typeof doc.doc_id === 'string' && doc.doc_id.trim() !== '' ? { serverDocId: doc.doc_id } : {}),
+    ...(typeof doc.generation === 'string' && doc.generation ? { serverGeneration: doc.generation } : {}),
     ...(doc.can_delete !== undefined ? { canDelete: doc.can_delete } : {}),
     serverListed: true,
     fileName,
@@ -2196,16 +2197,20 @@ export function DocumentsPage() {
   // F13: cancel any pending debounced save so a stale snapshot can't resurrect
   // the deleted document; the state update below re-arms the debounce with the
   // post-delete list (read from the ref at fire time).
-  const handleDelete = useCallback(async (docId: string) => {
+  const handleDelete = useCallback(async (docId: string, generation?: string) => {
     if (electronMode) {
       if (!desktopSession) return;
+      if (!generation) {
+        showToast('Update the desktop backend before deleting this document.', 'error');
+        return;
+      }
       const matchingEntries = latestDocumentsRef.current.filter(
         (doc) => doc.serverListed && documentEntryIdentity(doc) === docId
       );
-      if (matchingEntries.length !== 1) return;
+      if (matchingEntries.length > 1) return;
       const entry = matchingEntries[0];
-      if (entry.canDelete === false) return;
-      if (!entry.serverDocId) {
+      if (entry?.canDelete === false && entry.serverGeneration === generation) return;
+      if (entry && !entry.serverDocId) {
         const pathKey = canonicalDocumentPath(entry.id);
         const sameServerPath = latestDocumentsRef.current.filter(
           (doc) => doc.serverListed && !doc.serverDocId && canonicalDocumentPath(doc.id) === pathKey
@@ -2214,14 +2219,12 @@ export function DocumentsPage() {
       }
       setDeletingId(docId);
       try {
-        // Keep the source path as the visible row id. Prefer the server's
-        // stable document identity for deletion; older responses fall back to
-        // the exact path id (never a basename guess).
-        await desktopSession.apiClient.deleteDocument(entry.serverDocId ?? entry.id);
+        // The confirmation supplies both the reference and the generation it selected.
+        await desktopSession.apiClient.deleteDocument(docId, generation);
         desktopListingEpochRef.current += 1;
-        setDocuments((previous) => previous.filter(
-          (doc) => !(doc.serverListed && documentEntryIdentity(doc) === docId)
-        ));
+        setDocuments((previous) => previous.filter((doc) => !(
+          doc.serverListed && documentEntryIdentity(doc) === docId && doc.serverGeneration === generation
+        )));
         window.dispatchEvent(new CustomEvent('documents-changed'));
         try {
           await refreshDesktopDocumentListing();
@@ -2231,10 +2234,20 @@ export function DocumentsPage() {
           showToast(`Document deleted, but the desktop library could not refresh: ${message}`, 'error');
         }
       } catch (error) {
-        console.error('Failed to delete desktop document:', error);
-        showToast('Failed to delete document. Please try again.', 'error');
+        if (error instanceof ApiError && error.status === 409 && error.code === 'stale_generation') {
+          try {
+            await refreshDesktopDocumentListing();
+            showToast('This document changed. Select it again before deleting.', 'error');
+          } catch (refreshError) {
+            console.error('Failed to refresh the changed desktop document:', refreshError);
+            showToast('This document changed. Reopen Documents before deleting it.', 'error');
+          }
+        } else {
+          console.error('Failed to delete desktop document:', error);
+          showToast('Failed to delete document. Please try again.', 'error');
+        }
       } finally {
-        setDeletingId(null);
+        setDeletingId((current) => current === docId ? null : current);
       }
       return;
     }

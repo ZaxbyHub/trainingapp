@@ -150,7 +150,10 @@ describe('update channel egress (AC8)', () => {
   }
 
   function controller(overrides: Partial<BrowserUpdatesDeps> = {}): { c: BrowserUpdatesController; fetchFeed: ReturnType<typeof vi.fn> } {
-    const fetchFeed = vi.fn(async (_url: string) => JSON.stringify({ schema_version: 1, packs: [] }));
+    const fetchFeed = vi.fn(async (_url: string) => ({
+      feedBytes: new TextEncoder().encode(JSON.stringify({ schema_version: 1, packs: [] })),
+      signatureBytes: new Uint8Array(),
+    }));
     const storage = memoryStorage();
     const c = new BrowserUpdatesController({
       manager: () => ({ listPacks: async () => [], installPack: async () => { throw new Error('unused'); } }) as never,
@@ -166,7 +169,7 @@ describe('update channel egress (AC8)', () => {
   }
 
   it('UP0 runUpdateCheck itself reads nothing before the opt-in (inner gate, independent of the controller)', async () => {
-    const fetchFeed = vi.fn(async (_url: string) => '{}');
+    const fetchFeed = vi.fn(async (_url: string) => ({ feedBytes: new Uint8Array(), signatureBytes: new Uint8Array() }));
     const outcome = await runUpdateCheck({ optIn: false, feedUrl: 'https://feed.example/pack-feed.json' }, [{ packId: 'p', version: '1.0.0' }], { fetchFeed }, []);
     expect(outcome).toMatchObject({ skipped: true });
     expect(fetchFeed).not.toHaveBeenCalled();

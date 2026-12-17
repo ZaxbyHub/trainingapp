@@ -359,10 +359,19 @@ describe('large pack upload and auto-update streaming (issue #412 AC2)', () => {
       schema_version: 1,
       packs: [{ pack_id: large.packId, versions: [feedEntry] }],
     };
+    const feedBytes = Buffer.from(JSON.stringify(feed), 'utf8');
+    const signatureBytes = Buffer.from(JSON.stringify({
+      algorithm: 'ed25519',
+      key_id: trustedKey.key_id,
+      value: cryptoSign(null, Buffer.concat([
+        Buffer.from('TrainingApp pack feed v1\n', 'ascii'),
+        feedBytes,
+      ]), privateKey).toString('base64'),
+    }), 'utf8');
     const checked = await updateMod.runUpdateCheck(
       { optIn: true, feedUrl: 'https://updates.example.invalid/feed.json' },
       [{ packId: large.packId, version: '0.9.0' }],
-      { fetchFeed: async () => JSON.stringify(feed) },
+      { fetchFeed: async () => ({ feedBytes, signatureBytes }) },
       [trustedKey],
     );
     if (checked.skipped) throw new Error(`large signed update unexpectedly skipped: ${checked.reason}`);

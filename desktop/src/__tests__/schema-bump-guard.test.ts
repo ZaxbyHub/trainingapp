@@ -1,22 +1,9 @@
 // schema-bump-guard.test.ts — the SCHEMA-BUMP-CONTRACT made mechanical
 // (issue #100 item 3; acknowledgment of the same-commit ladder rule: item 4).
 //
-// contracts/store.schema.sql states that ANY DDL change MUST bump the
-// meta.schema_version seed and extend BOTH migrate ladders — previously a
-// comment nobody enforced: a DDL edit with the seed untouched kept the entire
-// suite green (Phase 2 mutation probe), and a python CURRENT_SCHEMA_VERSION
-// drift was compared to nothing. This guard binds the three independent
-// copies of the version (file seed, migrate.ts, migrate.py) AND pins the DDL
-// body to the version it was frozen under, so:
-//   - mutation A (DDL edit, seed untouched)  -> hash mismatch under seed 3;
-//   - mutation B (migrate.py const 3 -> 4)   -> seed 3 != python 4.
-// A legitimate schema change therefore requires: bump the seed, extend
-// migrate.ts AND migrate.py in the same commit (#100), and add the new
-// version's DDL hash below — one conscious, review-visible edit set.
-//
-// The literal SCHEMA-BUMP-CONTRACT also appears in the failure messages, so
-// the frozen check C3's candidate grep (tests referencing the contract) finds
-// this file.
+// Keep the shared bootstrap DDL pinned. Desktop live stores may extend it
+// through matched Node and Python migrations. Embedded pack indexes apply
+// only the bootstrap and preserve their existing artifact version.
 import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -81,20 +68,11 @@ function pythonConst(): number {
   return Number(m[1]);
 }
 
-describe('SCHEMA-BUMP-CONTRACT (issue #100 item 3): version copies agree', () => {
-  it('schema seed == migrate.ts CURRENT_SCHEMA_VERSION == migrate.py CURRENT_SCHEMA_VERSION', () => {
-    const seed = schemaSeed(schemaText());
-    expect(
-      seed,
-      `SCHEMA-BUMP-CONTRACT: contracts/store.schema.sql seed (${seed}) must equal ` +
-        `migrate.ts CURRENT_SCHEMA_VERSION (${CURRENT_SCHEMA_VERSION}) and migrate.py's ` +
-        `(${pythonConst()}) — land both ladders in the same commit (#100)`,
-    ).toBe(CURRENT_SCHEMA_VERSION);
-    expect(
-      pythonConst(),
-      `SCHEMA-BUMP-CONTRACT: migrate.py CURRENT_SCHEMA_VERSION (${pythonConst()}) must equal ` +
-        `the schema seed (${seed}) — land both migrate.ts and migrate.py in the same commit (#100)`,
-    ).toBe(seed);
+describe('SCHEMA-BUMP-CONTRACT (issue #100 item 3)', () => {
+  it('preserves the shared bootstrap and agrees on the current live version', () => {
+    expect(schemaSeed(schemaText())).toBe(6);
+    expect(CURRENT_SCHEMA_VERSION).toBe(7);
+    expect(pythonConst()).toBe(CURRENT_SCHEMA_VERSION);
   });
 
   it('DDL body hash matches the pin frozen for the current seed', () => {
@@ -111,12 +89,12 @@ describe('SCHEMA-BUMP-CONTRACT (issue #100 item 3): version copies agree', () =>
     ).toBe(pinned);
   });
 
-  it('both ladders actually contain a step for the current seed (not just matching constants)', () => {
+  it('both ladders include the current live migration', () => {
     // swarm-pr-review PRR-002: agreeing constants are not enough — a bump to
     // seed 4 in all three files with no `if version < 4` step would leave
     // existing v3 stores silently un-migrated. Pin the step's textual form in
-    // both ladders for the CURRENT seed.
-    const seed = schemaSeed(schemaText());
+    // both ladders for the current live version.
+    const liveVersion = CURRENT_SCHEMA_VERSION;
     const migrateTs = fs.readFileSync(
       path.join(REPO_ROOT, 'desktop', 'main', 'backend', 'store', 'migrate.ts'),
       'utf8',
@@ -124,21 +102,39 @@ describe('SCHEMA-BUMP-CONTRACT (issue #100 item 3): version copies agree', () =>
     const migratePy = fs.readFileSync(MIGRATE_PY_PATH, 'utf8');
     expect(
       migrateTs,
-      `SCHEMA-BUMP-CONTRACT: desktop/main/backend/store/migrate.ts has no ladder step for schema version ${seed} — add the step in the same commit as the bump (#100)`,
-    ).toContain(`if (version < ${seed})`);
+      `SCHEMA-BUMP-CONTRACT: desktop/main/backend/store/migrate.ts has no ladder step for schema version ${liveVersion} — add the step in the same commit as the bump (#100)`,
+    ).toContain(`if (version < ${liveVersion})`);
     expect(
       migratePy,
-      `SCHEMA-BUMP-CONTRACT: contracts/tests/store-interop/migrate.py has no ladder step for schema version ${seed} — add the step in the same commit as the bump (#100)`,
-    ).toContain(`if version < ${seed}:`);
+      `SCHEMA-BUMP-CONTRACT: contracts/tests/store-interop/migrate.py has no ladder step for schema version ${liveVersion} — add the step in the same commit as the bump (#100)`,
+    ).toContain(`if version < ${liveVersion}:`);
   });
 
-  it('both store-interop drivers\' CONTRACT_STAMP name the CURRENT schema version', () => {
+  it('both ladders pin the same v7 document-generation SQL', () => {
+    const node = fs.readFileSync(path.join(REPO_ROOT, 'desktop', 'main', 'backend', 'store', 'migrate.ts'), 'utf8');
+    const python = fs.readFileSync(MIGRATE_PY_PATH, 'utf8');
+    function literalHash(source: string, opening: string, closing: string): string {
+      const expression = source.split(opening);
+      expect(expression).toHaveLength(2);
+      const value = expression[1]?.split(closing)[0]?.replace(/\r\n/g, '\n').trim();
+      expect(value).toBeTruthy();
+      return crypto.createHash('sha256').update(value ?? '', 'utf8').digest('hex');
+    }
+    const uuid4 = 'bd542b69aedd794e04b418bf6a16e36adf86d0d4808b09b9f30eb9eb7caa2c96';
+    const migration = '45b445c17f3126c97280922ad2bd3821d39ae5014bc7151f1c2d9f2a567453cd';
+    expect(literalHash(node, 'const V7_UUID4_SQL = `', '`;')).toBe(uuid4);
+    expect(literalHash(python, '_V7_UUID4_SQL = """', '"""')).toBe(uuid4);
+    expect(literalHash(node, 'const V7_DOCUMENT_GENERATIONS_DDL = `', '`;')).toBe(migration);
+    expect(literalHash(python, '_V7_DOCUMENT_GENERATIONS_DDL = """', '"""')).toBe(migration);
+  });
+
+  it('both bootstrap-only interop drivers stamp the shared seed version', () => {
     // PR #347 swarm-pr-review F2 (CAND-intent-architecture-1 et al.): the
     // interop stamps are hand-maintained literals compared only
     // writer-vs-reader — mutually matching but STALE stamps (both left at
     // store-schema-v4 under seed 5) left every check green (executed
-    // probe). Bind both emitters to the authoritative seed: a legitimate
-    // schema bump must consciously re-touch both stamps in the same commit.
+    // probe). Both drivers apply only the shared bootstrap DDL, so their
+    // stamps are tied to its seed rather than later live-only migrations.
     const seed = schemaSeed(schemaText());
     const expected = `store-schema-v${seed}`;
     const runInterop = fs.readFileSync(

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ZaxbyHub/trainingapp/contracts/pack-feed.schema.json",
   "title": "Trainingapp update feed document (E5, issue #88)",
-  "description": "Signed update feed for knowledge packs and the application binary. Every version entry's artifact sha256 is Ed25519-signed by a key whose public half is baked into the app at build time; entries without a valid signature are refused by the update checker (no unsigned fallback). Authored for issue #88; naming follows the contracts house style (snake_case).",
+  "description": "Update feed for knowledge packs and the application binary. Consumers verify the detached pack-feed.json.sig companion before decoding the feed, then verify each offered artifact's Ed25519 signature over its lowercase SHA-256 digest. The companion uses the detachedFeedSignature definition.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "packs"],
@@ -32,6 +32,23 @@
     }
   },
   "$defs": {
+    "detachedFeedSignature": {
+      "description": "UTF-8 companion JSON of at most 4096 bytes. The signed message is ASCII TrainingApp pack feed v1, one LF byte (0x0A), followed by the exact feed bytes. The key ID must exist in the client's trusted publisher key registry.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "value"],
+      "properties": {
+        "algorithm": { "const": "ed25519" },
+        "key_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "value": {
+          "description": "Canonical padded base64 for a 64-byte Ed25519 signature.",
+          "minLength": 88,
+          "maxLength": 88,
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9+/]{4}){21}[A-Za-z0-9+/][AEIMQUYcgkosw048]==$"
+        }
+      }
+    },
     "semver": {
       "type": "string",
       "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"

@@ -21,7 +21,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { originAllowed, type LoopbackGuard } from '../security/loopback-guard.js';
 import { DEFAULT_ALLOWED_ORIGINS, DEFAULT_TOKEN_HEADER_NAME } from '../security/defaults.js';
 import { RESERVED_PROFILE_HEADER_NAME, ModelNotConfiguredError, type Citation, type CitedChunk, type EngineQueryResult, type EngineSurface, type Grounding, type IngestFileInput, type ModelStatus, type PackSurface, type PinnedSlideEvidence } from './types.js';
-import { deleteDocument } from './store/document-surface.js';
+import { deleteDocument, isCanonicalDocumentGeneration } from './store/document-surface.js';
 import { parsePinnedSlide, PinnedSlideUnavailableError, resolvePinnedSlide, type PinnedSlideRequest } from './pinned-slide.js';
 import { classifyTopic, type SafetyTurnMetadata } from './safety-classifier.js';
 import { SAFETY_REFUSAL_TEXT } from './safety-notice.js';
@@ -1046,11 +1046,23 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             }
             const store = opts.getDocumentStore?.() ?? null;
             if (store === null) throw new StoreUnavailableError();
-            const result = deleteDocument(store, identifier);
+            const generations = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.getAll('generation');
+            if (generations.length === 0) {
+              sendJson(res, 428, { detail: 'Document generation is required' }, cors);
+              return;
+            }
+            const expectedGeneration = generations[0];
+            if (generations.length !== 1 || !isCanonicalDocumentGeneration(expectedGeneration)) {
+              sendJson(res, 422, { detail: 'Invalid document generation' }, cors);
+              return;
+            }
+            const result = deleteDocument(store, identifier, expectedGeneration);
             if (result === 'conflict') {
               sendJson(res, 409, { detail: 'The document has a pack claim or its identifier is ambiguous.' }, cors);
             } else if (result === 'not_found') {
               sendJson(res, 404, { detail: 'Document not found' }, cors);
+            } else if (result === 'stale_generation') {
+              sendJson(res, 409, { code: 'stale_generation', detail: 'The selected document generation no longer matches' }, cors);
             } else {
               sendJson(res, 200, { status: 'deleted' }, cors);
             }
