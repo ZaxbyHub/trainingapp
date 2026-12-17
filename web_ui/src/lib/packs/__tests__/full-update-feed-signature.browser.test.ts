@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import type { InstallPackResult, PackInfo } from '../../api/types';
 import { BrowserUpdatesController, type BrowserUpdatesDeps } from '../pack-update-controller';
 import { signatureUrlForFeed, type PackFeedDocument, type TrustedKey } from '../pack-update-browser';
 import { PACK_UPDATES_STATE_KEY } from '../../storage/persisted-keys';
@@ -49,10 +50,22 @@ function makeController(signed: ReturnType<typeof signedFeed>) {
     feedUrl: 'https://updates.example.test/pack-feed.json',
   })]]);
   const downloadArtifact = vi.fn(async () => new Uint8Array(signed.artifact));
-  const installPack = vi.fn(async () => ({ ok: true }));
+  const installedPack: PackInfo = {
+    packId: 'browser-signed-feed-pack',
+    version: '1.0.0',
+    name: 'Browser signed feed pack',
+    sourceClass: null,
+    publishedAt: null,
+    active: true,
+    supersedes: [],
+  };
+  const installPack = vi.fn(async (): Promise<InstallPackResult> => ({
+    packId: installedPack.packId,
+    version: '2.0.0',
+  }));
   const deps: BrowserUpdatesDeps = {
     manager: () => ({
-      listPacks: async () => [{ packId: 'browser-signed-feed-pack', version: '1.0.0' }],
+      listPacks: async () => [installedPack],
       installPack,
     }),
     fetchFeed: async () => ({ feedBytes: signed.feedBytes, signatureBytes: signed.signatureBytes }),

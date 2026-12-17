@@ -907,6 +907,61 @@ class VectorStore:
                     for key in ("document_count", "chunk_count")
                 }
                 pre_rotated_generations = {}
+
+                def rollback_after_metadata_persistence_failure():
+                    for key, (was_present, old_entry) in previous_document_entries.items():
+                        if was_present:
+                            documents_metadata[key] = old_entry
+                        else:
+                            documents_metadata.pop(key, None)
+                    for key, generation in pre_rotated_generations.items():
+                        entry = documents_metadata.get(key)
+                        if isinstance(entry, dict):
+                            # Keep the already durable token; restoring the old
+                            # token would make changed content deletable by stale UI.
+                            entry["generation"] = generation
+                    for key, (was_present, old_value) in previous_metadata_counts.items():
+                        if was_present:
+                            self.metadata[key] = old_value
+                        else:
+                            self.metadata.pop(key, None)
+                    try:
+                        if added_chunk_ids:
+                            self.collection.delete(ids=added_chunk_ids)
+                            remaining_ids = (
+                                self.collection.get(ids=added_chunk_ids).get("ids") or []
+                            )
+                            if remaining_ids:
+                                raise RuntimeError(
+                                    "new chunks remained after exact rollback"
+                                )
+                            self._bm25_needs_rebuild = True
+                    except Exception as rollback_error:
+                        self._bm25_needs_rebuild = True
+                        added_doc_keys = {
+                            key
+                            for key in (
+                                getattr(chunk, "doc_id", None) or chunk.source
+                                for chunk in added_chunks
+                            )
+                            if isinstance(key, str)
+                        }
+                        for key in added_doc_keys:
+                            entry = documents_metadata.get(key)
+                            if isinstance(entry, dict):
+                                entry.pop("generation", None)
+                        try:
+                            self._save_metadata()
+                        except Exception as unavailable_error:
+                            logger.error(
+                                "add_chunks: could not persist fail-closed generation state: %s",
+                                unavailable_error,
+                            )
+                        logger.error(
+                            "add_chunks: exact Chroma rollback failed after metadata save failure: %s",
+                            rollback_error,
+                        )
+
                 if chunks and all(
                     isinstance(meta_key, str) and meta_key in blocked_doc_keys
                     for meta_key in (
@@ -976,9 +1031,9 @@ class VectorStore:
                                 # new chunk for that existing row can be committed.
                                 self._save_metadata()
                             except Exception as error:
-                                for key, previous_entry in rotation_snapshots.items():
-                                    documents_metadata[key] = previous_entry
+                                for key in rotation_snapshots:
                                     pre_rotated_generations.pop(key, None)
+                                rollback_after_metadata_persistence_failure()
                                 logger.warning(
                                     "add_chunks: could not persist pre-write generations: %s",
                                     error,
@@ -1076,50 +1131,7 @@ class VectorStore:
                     # durable, while both writer locks still exclude readers.
                     self._save_metadata()
                 except Exception as error:
-                    for key, (was_present, old_entry) in previous_document_entries.items():
-                        if was_present:
-                            documents_metadata[key] = old_entry
-                        else:
-                            documents_metadata.pop(key, None)
-                    for key, generation in pre_rotated_generations.items():
-                        entry = documents_metadata.get(key)
-                        if isinstance(entry, dict):
-                            # Keep the already durable token; restoring the old
-                            # token would make changed content deletable by stale UI.
-                            entry["generation"] = generation
-                    for key, (was_present, old_value) in previous_metadata_counts.items():
-                        if was_present:
-                            self.metadata[key] = old_value
-                        else:
-                            self.metadata.pop(key, None)
-                    try:
-                        if added_chunk_ids:
-                            self.collection.delete(ids=added_chunk_ids)
-                            remaining_ids = (
-                                self.collection.get(ids=added_chunk_ids).get("ids") or []
-                            )
-                            if remaining_ids:
-                                raise RuntimeError(
-                                    "new chunks remained after exact rollback"
-                                )
-                            self._bm25_needs_rebuild = True
-                    except Exception as rollback_error:
-                        self._bm25_needs_rebuild = True
-                        for key in added_doc_keys:
-                            entry = documents_metadata.get(key)
-                            if isinstance(entry, dict):
-                                entry.pop("generation", None)
-                        try:
-                            self._save_metadata()
-                        except Exception as unavailable_error:
-                            logger.error(
-                                "add_chunks: could not persist fail-closed generation state: %s",
-                                unavailable_error,
-                            )
-                        logger.error(
-                            "add_chunks: exact Chroma rollback failed after metadata save failure: %s",
-                            rollback_error,
-                        )
+                    rollback_after_metadata_persistence_failure()
                     logger.warning(
                         "add_chunks: could not persist document generations: %s",
                         error,

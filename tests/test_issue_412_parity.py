@@ -162,15 +162,20 @@ def test_encoded_legacy_path_is_one_segment_and_pack_delete_conflicts(
     engine = MagicMock()
     manager = MagicMock()
     manager.delete_user_document.return_value = "protected"
+    generation = "33333333-3333-4333-8333-333333333333"
     monkeypatch.setattr(api_server, "engine", engine)
     monkeypatch.setattr(api_server, "pack_manager", manager)
 
-    response = client.delete("/documents/folder%2Flesson.txt")
+    response = client.delete(
+        f"/documents/folder%2Flesson.txt?generation={generation}"
+    )
 
     assert response.status_code == 409
-    manager.delete_user_document.assert_called_once_with("folder/lesson.txt")
+    manager.delete_user_document.assert_called_once_with("folder/lesson.txt", generation)
 
-    literal_slash = client.delete("/documents/folder/lesson.txt")
+    literal_slash = client.delete(
+        f"/documents/folder/lesson.txt?generation={generation}"
+    )
     assert literal_slash.status_code == 422
     assert manager.delete_user_document.call_count == 1
 
@@ -180,6 +185,7 @@ def test_user_document_delete_preserves_pack_chunks_sharing_source(monkeypatch):
 
     source = "legacy/shared-lesson.txt"
     pack_doc_id = "a" * 64
+    generation = "11111111-1111-4111-8111-111111111111"
 
     class SharedSourceCollection:
         def __init__(self):
@@ -245,6 +251,7 @@ def test_user_document_delete_preserves_pack_chunks_sharing_source(monkeypatch):
                 "source_display": source,
                 "source_path": source,
                 "chunks": 1,
+                "generation": generation,
             }
         },
         "document_count": 1,
@@ -261,7 +268,7 @@ def test_user_document_delete_preserves_pack_chunks_sharing_source(monkeypatch):
 
     monkeypatch.setattr(store, "_save_metadata", save_with_final_write_failure)
 
-    assert store.delete_user_document(source, {pack_doc_id}) == "failed"
+    assert store.delete_user_document(source, generation, {pack_doc_id}) == "failed"
     assert set(store.collection.rows) == {"pack-chunk"}
     assert source in store.metadata["documents"]
     assert source in store.metadata["pending_user_deletes"]
@@ -288,7 +295,7 @@ def test_user_document_delete_preserves_pack_chunks_sharing_source(monkeypatch):
         ),
     )
 
-    assert reopened.delete_user_document(source, {pack_doc_id}) == "deleted"
+    assert reopened.delete_user_document(source, generation, {pack_doc_id}) == "deleted"
     assert set(reopened.collection.rows) == {
         "pack-chunk",
         "unrelated-legacy-chunk",
@@ -300,13 +307,15 @@ def test_user_document_delete_preserves_pack_chunks_sharing_source(monkeypatch):
 
     # A stale stable entry without its durable marker cannot claim another
     # legacy row by reusing the source field.
+    stale_generation = "22222222-2222-4222-8222-222222222222"
     reopened.metadata["documents"][source] = {
         "doc_id": source,
         "source_display": source,
         "source_path": source,
         "chunks": 1,
+        "generation": stale_generation,
     }
-    assert reopened.delete_user_document(source, set()) == "missing"
+    assert reopened.delete_user_document(source, stale_generation, set()) == "missing"
     assert set(reopened.collection.rows) == {
         "pack-chunk",
         "unrelated-legacy-chunk",

@@ -87,6 +87,18 @@ keep the query string and discard the fragment.
    - `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json`
    - `https://github.com/ZaxbyHub/trainingapp/releases/latest/download/pack-feed.json.sig`
 
+### Rotating the publisher key
+
+1. Generate the replacement key offline. Release Desktop and Browser clients that trust
+   both the old and new public keys.
+2. While clients that trust only the old key are still supported, sign
+   `pack-feed.json.sig` and the artifact digests offered to those clients with the old
+   key. Each feed has one detached signature, so clients must share trust in its signer.
+3. After support for old-key-only clients ends, sign the companion and current artifact
+   entries with the new key. Keep the old public key trusted for any entries that still
+   carry an old artifact signature, or re-sign those entries before removing that key.
+   Regenerate the companion after changing any feed entry.
+
 ## Applying updates (user)
 
 - **Packs:** Documents page → Knowledge Packs → **Update** on the badge row. Requires the

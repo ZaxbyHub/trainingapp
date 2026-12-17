@@ -89,8 +89,10 @@ document and the baked-key trust anchor would carry over.
    build machine in a private directory, since moved to the offline release-signing store; the
    host path is deliberately NOT recorded here — review F-017) and it is never committed, never
    emailed, never left under `.agents/` (trace dirs are excluded only by unversioned local
-   config). Rotation = generate a new keypair, ship a build with the new baked key, publish feed
-   entries under the new `key_id` during transition. Signing procedure (offline, one command): see `docs/updates.md`.
+   config). To rotate, ship clients that trust both public keys before changing the signer. Keep
+   signing the feed companion and offered artifact digests with the old key throughout the
+   support window for old-key-only clients. Switch to the new key only after those clients leave
+   support. See the rotation and offline signing procedure in `docs/updates.md`.
 5. **App-binary signing (Authenticode):** **deferred with an explicit risk acceptance.** The
    distributed NSIS installer remains unsigned for now (as at the issue's baseline). Risk
    accepted: an unsigned installer cannot prove publisher identity to Windows SmartScreen, and
