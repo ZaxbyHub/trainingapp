@@ -134,39 +134,33 @@ profile auto-selection.
 
 ### Desktop generator pilot (#462)
 
-Each tier can migrate separately. With a development model directory, the
-engine selects the following files when present. A manifest or explicit
-file override takes precedence. With no candidate for a tier the original
-LFM path remains available. Restart after changing the selected files.
+Fast stays on LFM2-1.2B-RAG. The installer ignores the retired
+`TRAININGAPP_PILOT_FAST` flag. A Voltron directory alone has no effect.
+For an optional Quality pilot place `medgemma-2-e4b-it/model.gguf` under
+the development model root. Manifest and explicit overrides take precedence.
+Set `TRAININGAPP_PILOT_QUALITY=1` before local staging and rebuild the manifest.
+Release bundles default to LFM2.5-2.6B. Keep the pilot local pending asset
+terms and hardware qualification.
 
-| Tier | Model under the model directory | Defaults |
-|---|---|---|
-| Quality | `medgemma-2-e4b-it/model.gguf` | Temperature 1, top-p .95, top-k 64, min-p 0, repeat penalty off |
-| Fast | `voltron-1.4-mini/model.gguf` | Greedy, temperature 0, repeat penalty off |
+Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT vulkan`
+(or `cpu`) to verify the [pinned digest](main/backend/inference/pilot-profiles.ts)
+and exercise synthetic lookups and a quiz. MedGemma uses its embedded template
+with reasoning off, temperature 1, top-p .95, top-k 64, min-p 0 and no repeat
+penalty. Short lookups use greedy decoding and 64 tokens. Only valid numbered
+references survive, with no guarantee of semantic support (#441). Standalone
+four-option letter-only quizzes use constrained decoding without passages.
+When evidence is retrieved the model may abstain. Explicit sampling settings still win. Training use only.
 
-Use the Q4_K_M files pinned in [pilot-profiles.ts](main/backend/inference/pilot-profiles.ts).
-Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT cpu`
-or replace `cpu` with `vulkan`. The check verifies both digests and uses synthetic
-passages with the real desktop generator. Set `TRAININGAPP_INFERENCE_MODEL_DIR`
-to that root for development. For local staging from repo-root models/,
-set `TRAININGAPP_PILOT_QUALITY=1` and/or `TRAININGAPP_PILOT_FAST=1` before
-staging. Unset flags retain the release lineup. Rebuild the manifest when
-changing either. Keep pilots local until asset terms, package size, hardware
-and independent evaluation are reviewed. The existing release license
-summary describes the old lineup.
+Automatic cold selection of MedGemma requires at least 10 GiB free RAM.
+Once loading starts the normal pressure setting applies (default 6 GiB).
+After downgrading and unloading the pilot, recovery reserves an additional
+6 GiB for reloading the model throughout the sustained recovery window.
+Explicit Quality selection still permits the normal sustained-pressure fallback.
 
-Both pilots use the embedded template, reasoning off and zero thought tokens.
-Direct English lookups with retrieved passages use the benchmark citation
-instruction and 64 output tokens. Explicit max-token and temperature settings
-still win. Other answers keep the normal 1,024 Quality or 384 Fast budget.
-Short responses are held until their numbered references can be checked.
-Only referenced sources and Learn rows survive. Missing or invalid references
-return NOT FOUND. This checks reference syntax and range. Semantic support
-remains a separate requirement under #441. No patient-care use is intended.
-
-Auto uses a provisional 10 GiB free-RAM threshold for the named MedGemma
-path or an override matching its size. This is a conservative pilot assumption, pending hardware qualification.
-The Fast GPU probe checks the backend only.
+DOCX imports preserve table positions and blank cells. Word header rows and
+unmarked check matrices can supply column labels. Existing indexes require a
+fresh build from source to gain these labels. Re-uploading identical bytes
+alone is deduplicated. Rebuild any affected prebuilt packs separately.
 
 ### Existing desktop profiles
 

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 const [, , modelDir, device = 'cpu'] = process.argv;
 if (!modelDir || !['cpu', 'vulkan'].includes(device)) throw Error('Supply MODEL_ROOT [cpu|vulkan]');
-for (const profile of ['fast', 'quality']) {
+for (const profile of ['quality']) {
   const policy = PILOT_PROFILES[profile];
   const hash = createHash('sha256');
   for await (const part of createReadStream(join(modelDir, policy.id, 'model.gguf'))) hash.update(part);
@@ -33,6 +33,9 @@ for (const profile of ['fast', 'quality']) {
     });
     assert.equal(missing.answer, 'NOT FOUND');
     assert.deepEqual(missing.sources, []);
+    const quiz = await engine.query('Which number is even?\nA. 1\nB. 2\nC. 3\nD. 5\nReply with exactly one letter.');
+    assert.equal(quiz.answer, 'B');
+    assert.deepEqual(quiz.sources, []);
   } finally {
     await engine.shutdown();
   }

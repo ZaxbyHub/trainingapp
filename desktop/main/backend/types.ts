@@ -558,6 +558,7 @@ export interface EngineSurface {
   captureSettingsState?(): unknown;
   restoreSettingsState?(snapshot: unknown): void;
   readonly profileThresholdGb?: number;
+  readonly recoveryReserveGb?: number;
   responseSettings(): Record<string, unknown>;
   /**
    * universal-provider-settings-overhaul: the non-secret external.* settings

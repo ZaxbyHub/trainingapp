@@ -1,3 +1,4 @@
+import { createPressureMonitor } from '../../main/backend/memory/budget.js';
 import { statSync } from 'node:fs';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -19,6 +20,7 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('node-llama-cpp', () => ({
   getLlama: async () => ({
+    createGrammar: async () => 'grammar',
     loadModel: async () => ({
       fileInfo: { metadata: { general: state.metadata, tokenizer: { chat_template: 'embedded' } } },
       createContext: async () => ({ getSequence: () => ({}), dispose: () => {} }),
@@ -29,6 +31,7 @@ vi.mock('node-llama-cpp', () => ({
   LlamaChatSession: class {
     constructor(options: unknown) { state.sessions(options); }
     resetChatHistory() {}
+    setChatHistory() {}
     async prompt(question: string, opts: {onTextChunk(t: string): void}) {
       state.prompt(question, opts);
       const answer = state.answers.shift()!;
@@ -50,7 +53,8 @@ function fixture(profile: 'quality' | 'fast') {
   fs.mkdirSync(path.join(root, model.id));
   fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
   state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
-  const engine = new LlamaEngine({ modelDir: root, profile, vulkan: false });
+  const engine = new LlamaEngine({ modelDir: root, profile, vulkan: false,
+    models: profile === "fast" ? { fast: path.join(root, model.id, "model.gguf") } : {} });
   engine.attachRetrievalSurface({
     rerankDefault: false,
     search: async () => ['First', 'Second', 'Third'].map(text =>
@@ -74,7 +78,7 @@ describe('desktop generator pilots (#462)', () => {
     );
     const sampler = state.prompt.mock.calls[0]![1];
     expect(sampler).toMatchObject({maxTokens: 64, repeatPenalty: false, budgets: {thoughtTokens: 0},
-      ...(tier === 'quality' ? {temperature: 1, topK: 64, topP: 0.95, minP: 0} : {temperature: 0})});
+      ...(tier === 'quality' ? {temperature: 0, topK: 64, topP: 0.95, minP: 0} : {temperature: 0})});
     expect(sampler).not.toHaveProperty('responsePrefix');
     expect(result).toMatchObject({answer: 'Blue [1]', sources: ['Second'], cited: [{chunkId: 'Second'}]});
     expect(stream).toEqual(['Blue [1]']);
@@ -91,9 +95,95 @@ describe('desktop generator pilots (#462)', () => {
     const file = path.join(os.tmpdir(), 'renamed-quality.gguf');
     vi.mocked(statSync).mockReturnValueOnce({ size: PILOT_PROFILES.quality.bytes } as fs.Stats);
     const engine = new LlamaEngine({models: {quality: file}, gpuVerdict: () => null, freeMemBytes: () => 8 * 1024 ** 3});
-    expect(engine.profileThresholdGb).toBe(10);
+    expect(engine.profileThresholdGb).toBe(6);
+    const monitor = createPressureMonitor({pressureThresholdGb: engine.profileThresholdGb,
+      pressureSustainedMs: 10, recoverySustainedMs: 60, recoveryReserveGb: () => engine.recoveryReserveGb});
+    monitor.observe(5.5 * 1024 ** 3, 0);
+    expect(monitor.evaluate(10).downgraded).toBe(true);
+    monitor.observe(10.5 * 1024 ** 3, 11);
+    expect(monitor.evaluate(75).recoveryEligible).toBe(false);
+    monitor.observe(13 * 1024 ** 3, 76);
+    expect(monitor.evaluate(136).recoveryEligible).toBe(true);
     expect(engine.effectiveProfile()).toBe('fast');
     expect(engine.modelStatus().models.quality.loadedModel).toBeUndefined();
+  });
+
+  it('keeps LFM Fast when an old experimental model is also present', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-'));
+    roots.push(root);
+    for (const id of ['lfm2-1.2b-rag', PILOT_PROFILES.fast.id]) {
+      fs.mkdirSync(path.join(root, id));
+      fs.writeFileSync(path.join(root, id, 'model.gguf'), 'fixture');
+    }
+    expect(new LlamaEngine({ modelDir: root }).modelStatus().models.fast.path).toContain('lfm2-1.2b-rag');
+  });
+
+  it('keeps an admitted quality model at 7 GiB free while respecting genuine pressure', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-'));
+    roots.push(root);
+    const model = PILOT_PROFILES.quality;
+    fs.mkdirSync(path.join(root, model.id));
+    fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
+    state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
+    let gb = 8;
+    const engine = new LlamaEngine({modelDir: root, vulkan: false, gpuVerdict: () => null,
+      freeMemBytes: () => gb * 1024 ** 3});
+    expect(engine.effectiveProfile()).toBe('fast');
+    gb = 11;
+    state.answers = ['Hello'];
+    await engine.query('Hello');
+    gb = 7;
+    expect(engine.effectiveProfile()).toBe('quality');
+    gb = 3;
+    expect(engine.effectiveProfile()).toBe('fast');
+    await engine.shutdown();
+  });
+
+  it('constrains standalone letter-only questions and preserves contextual requests', async () => {
+    const engine = fixture('quality');
+    state.answers = ['B', 'See notes.', 'See notes.'];
+    engine.attachRetrievalSurface({rerankDefault: false, search: async () => []});
+    const q = 'Select one letter only.\nA. Red\nB. Blue\nC. Green\nD. Yellow';
+    const stream: string[] = [];
+    const result = await engine.query(q, {streamCallback: t => stream.push(t)});
+    expect(result).toMatchObject({answer: 'B', grounding: 'general', sources: []});
+    expect(stream).toEqual(['B']);
+    expect(state.prompt.mock.calls[0]![1]).toMatchObject({grammar: 'grammar', temperature: 0});
+    engine.attachRetrievalSurface({rerankDefault: false, search: async () => [
+      {text: 'First', source: 'First', chunkId: '1', similarity: 1, evidenceMode: 'hybrid' as const},
+    ]});
+    state.answers.push('A');
+    await engine.query('According to the manual, choose.\n' + q);
+    await engine.query(q, {history: [{ role: 'user', content: 'Using this guide' }]});
+    for (const [prompt, opts] of state.prompt.mock.calls.slice(1)) {
+      expect(opts).not.toHaveProperty('grammar');
+      expect(prompt).toContain('[1] First');
+    }
+    const grounded = await engine.query('What does SOP 12 require?\n' + q);
+    expect(state.prompt.mock.calls[3]![0]).toContain('[1] First');
+    expect(grounded.sources).toEqual(['First']);
+    expect(state.prompt.mock.calls[3]![1]).not.toHaveProperty('grammar');
+    state.answers.push('NOT FOUND');
+    const missing = await engine.query('What does SOP 18 require?\n' + q);
+    expect(missing).toMatchObject({answer: 'NOT FOUND', grounding: 'general', sources: []});
+    expect(engine.applySettingsPatch({rag_context_truncation: 1})).toEqual({ok: true});
+    const calls = state.prompt.mock.calls.length;
+    expect((await engine.query(q)).answer).toBe('NOT FOUND');
+    expect(state.prompt).toHaveBeenCalledTimes(calls);
+    await engine.shutdown();
+  });
+
+  it('recognizes the shipped LFM Quality header and suppresses its thought prefix', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-'));
+    roots.push(root);
+    fs.mkdirSync(path.join(root, 'lfm2.5-2.6b'));
+    fs.writeFileSync(path.join(root, 'lfm2.5-2.6b', 'model.gguf'), 'fixture');
+    state.metadata = {architecture: 'lfm2', name: 'Ab00687315Bc1298E9D54E9C4B611Dde9867Ccc2'};
+    const engine = new LlamaEngine({profile: 'quality', modelDir: root, vulkan: false});
+    state.answers = ['\n</think>\n\nBlue'];
+    expect((await engine.query('What color?')).answer).toBe('Blue');
+    expect(state.prompt.mock.calls[0]![1]).toMatchObject({budgets: {thoughtTokens: 0}});
+    await engine.shutdown();
   });
 
   it('rejects a mismatched header before prompting', async () => {

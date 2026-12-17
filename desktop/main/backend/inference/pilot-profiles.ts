@@ -2,7 +2,7 @@
 // Keep this module free of runtime dependencies on the native binding.
 export const PILOT_PROFILES = {
   quality: {
-    id: 'medgemma-2-e4b-it', label: 'MedGemma 2 E4B IT', revision: 'medgemma2-e4b-v1',
+    id: 'medgemma-2-e4b-it', label: 'MedGemma 2 E4B IT', revision: 'medgemma2-e4b-v2',
     architecture: 'gemma4', name: 'medgemma-2-E4B-it',
     bytes: 5648984352, sha256: 'dd1faa93f7ad4c163101340870d38a33d16d1006701290d96fc515fe5341da6f',
     generation: { maxTokens: 1024, temperature: 1 },
@@ -31,7 +31,16 @@ export function identifyPilot(metadata: { architecture?: unknown; name?: unknown
   });
 }
 
-export const SHORT_SUFFIX = ' Give only the short answer followed by the supporting passage number(s) in square brackets, e.g. answer [2]. If the excerpts do not establish the answer, reply only NOT FOUND.';
+export const SHORT_SUFFIX = ' Find the exact matching entry. Read each table row separately and match values to their column labels. An em dash in a table represents an empty cell. For comparisons check both rows. Return just the requested value or short answer, then cite the supporting passage numbers, e.g. Blue [2] or 3 [1][2]. If the excerpts do not establish the answer, reply only NOT FOUND.';
+
+// Accept only explicit, standalone four-option quizzes. Context-dependent
+// questions still need the usual document and conversation handling.
+export function letterQuiz(question: string): boolean {
+  return /\b(?:one|single) letter\b/i.test(question) &&
+    /\b(?:only|exactly|nothing else)\b/i.test(question) &&
+    !/\b(?:manual|passage|document|guide|handout|slide|excerpt|table|above|attached|according to|explain|justify|cite|my patient)\b/i.test(question) &&
+    [...question.matchAll(/^[ \t]*([A-Z])[.)][ \t]+\S/gm)].map(m => m[1]).join('') === 'ABCD';
+}
 
 // Scope the benchmark format to direct lookups. Procedural, instructional,
 // conversational and long-form prompts retain the normal answer budget.
@@ -39,7 +48,8 @@ export function isShortLookup(question: string): boolean {
   const q = question.trim();
   if (/^(?:what(?:'s| is) your (?:name|purpose)|who are you)\b/i.test(q)) return false;
   if (q.length > 320 || /\?.*\?/s.test(q)) return false;
-  if (/\b(?:explain|describe|compare|why|steps?|procedures?|instructions?|lessons?|tutorial|summary|summarize|examples?|detail(?:ed)?|walkthrough|training plan|differences?|help|understand|quiz(?:zes)?|exercises?|learn|teach|write|draft|discuss|overview|recommend|ideas?|suggest|outline)\b/i.test(q)) return false;
+  if (/\b(?:explain|describe|compare|why|steps?|procedures?(?!\s+label)|instructions?(?!\?)|lessons?|tutorial|summary|summarize|examples?|detail(?:ed)?|walkthrough|training plan|differences?|help|understand|quiz(?:zes)?|exercises?|learn|teach|write|draft|discuss|overview|recommend|ideas?|suggest|outline)\b/i.test(q)) return false;
+  if (/^for\b[^?]{1,170},\s*(?:is|are|does|what|which)\b/i.test(q)) return true;
   return /^(?:what|which|when|where|who|whose|how (?:many|much|long|often)|is|are|does|do|was|were)\b/i.test(q)
     && !/^(?:what|which) (?:can|could|should|would) (?:i|we|you)\b/i.test(q);
 }

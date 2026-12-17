@@ -77,7 +77,7 @@ import {
 } from './profile-select.js';
 
 import {
-  PILOT_PROFILES, pilotAt, identifyPilot, pilotSampler, isShortLookup, SHORT_SUFFIX,
+  PILOT_PROFILES, pilotAt, identifyPilot, pilotSampler, letterQuiz, isShortLookup, SHORT_SUFFIX,
   checkedLookup, visibleAnswer, type PilotTier,
 } from './pilot-profiles.js';
 
@@ -99,6 +99,7 @@ export interface LlamaEngineBackend {
     opts: {
       history?: unknown[];
       /** Return a smaller prompt, keeping the citation snapshot in sync. */
+      letterOnly?: boolean;
       trimEvidence?: (keepOne: boolean) => string | undefined;
       streamCallback?: (token: string) => void;
       cancellationEvent?: CancellationFlag;
@@ -621,6 +622,7 @@ function makeBackend(
   let lastPromptDelta: number | null = null;
   const general = model.fileInfo?.metadata?.general;
   const pilot = identifyPilot(general ?? {});
+  let quizGrammar: Awaited<ReturnType<typeof llama.createGrammar>> | undefined;
   return {
     pilot,
     async generate(question, genOpts) {
@@ -654,7 +656,7 @@ function makeBackend(
       // out of the stream and off the returned answer (the benchmark harness
       // did this at run.mjs:238-251; the app must do it itself).
       const tierPolicy = INFERENCE_TIER_POLICY[opts.profile];
-      const reasoning = !pilot && (!general || (general.architecture === 'lfm2' && /lfm2[.]5.*2[.]6b/i.test(general.name ?? '')))
+      const reasoning = !pilot && (!general || (general.architecture === 'lfm2' && /(?:lfm2[.]5.*2[.]6b|^ab00687315bc1298e9d54e9c4b611dde9867ccc2$)/i.test(general.name ?? '')))
         ? tierPolicy.reasoningPolicy : null;
       const params = pilot ? pilotSampler(pilot, genOpts) : buildGenerationParams(opts.profile, genOpts);
       if (pilot) console.info('[RAG] generator', { revision: PILOT_PROFILES[pilot].revision, ...params });
@@ -793,7 +795,9 @@ function makeBackend(
         // prompt-token count (template control tokens included). Optional
         // chaining keeps injected doubles without a meter working (null).
         const meterPre = sequence.tokenMeter?.getState?.().usedInputTokens ?? null;
+        if (genOpts.letterOnly) quizGrammar ??= await llama.createGrammar({ grammar: 'root ::= [ABCD]' });
         const rawAnswer = await session.prompt(question, {
+          ...(genOpts.letterOnly ? { grammar: quizGrammar } : {}),
           onTextChunk(chunk: string) {
             surface(chunk);
           },
@@ -1067,7 +1071,7 @@ export class LlamaEngine implements EngineSurface {
     this.modelOverrides = { ...options.models };
     for (const tier of ['quality', 'fast'] as const) {
       const candidate = path.join(this.resolveModelDir(), PILOT_PROFILES[tier].id, 'model.gguf');
-      if (!this.modelOverrides[tier] && existsSync(candidate)) this.modelOverrides[tier] = candidate;
+      if (tier === 'quality' && !this.modelOverrides[tier] && existsSync(candidate)) this.modelOverrides[tier] = candidate;
       // A renamed copy still needs the pilot's headroom before native load.
       // File size is only an admission hint. The loaded header selects the
       // actual sampler and wrapper, never the path or byte count alone.
@@ -1079,8 +1083,9 @@ export class LlamaEngine implements EngineSurface {
         } catch { /* Preflight reports missing or inaccessible files. */ }
       }
     }
-    // Provisional pilot admission headroom. Explicit thresholds still win.
-    this.thresholdGb = options.profileThresholdGb ?? (this.pilotBudget.has('quality') ? 10 : 6);
+    // The live memory monitor follows this pressure setting. Charge the extra
+    // model headroom only on cold admission, never again after allocation.
+    this.thresholdGb = options.profileThresholdGb ?? 6;
     this.external = new ExternalProviderState(options.externalProvider);
   }
 
@@ -1114,7 +1119,10 @@ export class LlamaEngine implements EngineSurface {
       return 'fast';
     }
     const free = this.freeMemBytes();
-    const hi = this.thresholdGb * GIB;
+    const coldPilot = this.pilotBudget.has('quality') && this.resident?.profile !== 'quality' &&
+      this.loadingProfile !== 'quality';
+    const hi = (coldPilot ? Math.max(10, this.thresholdGb) : this.thresholdGb) * GIB;
+    if (coldPilot && free < hi) this.stickyAuto = 'fast';
     const lo = Math.max(0, this.thresholdGb - AUTO_PROFILE_HYSTERESIS_GB) * GIB;
     if (this.stickyAuto === null) {
       this.stickyAuto = free >= hi ? 'quality' : 'fast';
@@ -1429,6 +1437,14 @@ export class LlamaEngine implements EngineSurface {
     backend: GpuBackendName,
   ): string {
     return [profile, modelPath, threads, backend].join('|');
+  }
+
+  get recoveryReserveGb(): number {
+    // A pressure downgrade can free enough RAM to appear recovered solely
+    // because the large model was unloaded. Reserve its rounded-up weights
+    // throughout the recovery window before retrying a cold MedGemma load.
+    return this.pilotBudget.has('quality') && this.profileSetting !== 'fast' &&
+      this.resident?.profile !== 'quality' ? Math.ceil(PILOT_PROFILES.quality.bytes / GIB) : 0;
   }
 
   get profileThresholdGb(): number {
@@ -1838,12 +1854,13 @@ export class LlamaEngine implements EngineSurface {
     // the bare question exactly like the no-retrieval path — assembling the
     // grounded instruction with an empty context block would tell the model
     // to answer from context that is not present.
+    let quizPrompt = '';
     const groundedQuestion = (short: boolean): string =>
       context === null || context.texts.length === 0
         ? question
         : `${GROUNDED_INSTRUCTION}\n\n${context.texts
             .map((text, index) => `[${index + 1}] ${text}`)
-            .join('\n\n')}\n\n\nQuestion: ${question}${short ? SHORT_SUFFIX : ""}`;
+            .join('\n\n')}\n\n\nQuestion: ${question}${short ? SHORT_SUFFIX : quizPrompt}`;
     const run = this.queue.then(async () => {
       // Late-enrollment check (issue #246 AC5): a query that was suspended
       // BEFORE the gpu-test drain captured the queue tail can still reach
@@ -1860,25 +1877,31 @@ export class LlamaEngine implements EngineSurface {
         // One-cap rule: seed the SAME capped history the reservation charged
         // (historyToChatHistory's filter+cap on it is an identity; the
         // turn-cap slice still applies inside).
-        const short = lookup && entry.backend.pilot !== undefined && context !== null;
+        const quiz = entry.backend.pilot === 'quality' && !opts.pinnedSlide &&
+          !seededTurns.length && letterQuiz(question);
+        if (quiz) quizPrompt = ' If the passages do not establish a choice, reply NOT FOUND.';
+        const short = !quiz && lookup && entry.backend.pilot !== undefined && context !== null;
         const abstain = (cancelled = opts.cancellationEvent?.isSet() ?? false): EngineQueryResult => {
           const answer = cancelled ? '' : 'NOT FOUND';
           if (!cancelled) opts.streamCallback?.(answer);
           return { answer, sources: [], cited: [], context_length: 0, grounding: 'general',
             learn: [], inference_time: (Date.now() - started) / 1000, ...(cancelled ? { cancelled } : {}) };
         };
+        if (quiz && context && !context.texts.length) return abstain();
         if (short && (!context?.floorActive || context.cited.length !== context.texts.length)) return abstain();
         const noEvidence = new Error('No passage fits the answer budget.');
         const result = await entry.backend.generate(groundedQuestion(short), {
           trimEvidence: (keepOne) => {
             if (!context || context.texts.length <= (keepOne ? 1 : 0)) return undefined;
             context = context.withoutLastRow();
-            if (short && !context.texts.length) throw noEvidence;
+            if ((short || quiz) && !context.texts.length) throw noEvidence;
             return groundedQuestion(short);
           },
           history: cappedHistory,
           // A citation cannot be validated until the short answer is complete.
-          streamCallback: short ? undefined : opts.streamCallback,
+          streamCallback: short || quiz ? undefined : opts.streamCallback,
+          ...(quiz ? context?.texts.length ? { maxTokens: 16 } : { letterOnly: true, maxTokens: 4 } : {}),
+          ...(quiz || short ? { temperature: 0 } : {}),
           cancellationEvent: opts.cancellationEvent,
           ...(short ? { maxTokens: 64 } : {}),
           ...(overrides.maxTokens !== undefined ? { maxTokens: overrides.maxTokens } : {}),
@@ -1894,6 +1917,11 @@ export class LlamaEngine implements EngineSurface {
           throw error;
         });
         if (!result) return abstain();
+        if (quiz) {
+          if (result.cancelled) return abstain(true);
+          if (!/^[ABCD]$/.test(result.answer)) return abstain();
+          opts.streamCallback?.(result.answer);
+        }
         if (short && context) {
           if (result.cancelled) return abstain(true);
           const refs = checkedLookup(result.answer, context.cited.length);
@@ -1913,7 +1941,7 @@ export class LlamaEngine implements EngineSurface {
         // NUMBERS ONLY — the
         // record never carries prompt text.
         const budgetChannels =
-          SYSTEM_PROMPT + GROUNDED_INSTRUCTION + question + (short ? SHORT_SUFFIX : '') + seededTurns.map((turn) => turn.content).join('\n');
+          SYSTEM_PROMPT + GROUNDED_INSTRUCTION + question + (short ? SHORT_SUFFIX : quizPrompt) + seededTurns.map((turn) => turn.content).join('\n');
         console.info('[RAG] token-budget', {
           profile,
           estimatedPromptTokens: estimateTokens(budgetChannels),

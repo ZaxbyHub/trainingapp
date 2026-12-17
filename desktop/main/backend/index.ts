@@ -764,6 +764,7 @@ export class NodeBackendHost implements BackendHost {
         : this.engine.profileThresholdGb ?? memoryConfig.pressureThresholdGb,
       pressureSustainedMs: memoryConfig.pressureSustainedMs,
       recoverySustainedMs: memoryConfig.recoverySustainedMs,
+      recoveryReserveGb: () => this.engine.recoveryReserveGb ?? 0,
     });
     // Issue #280 (C4): the pressure threshold live-follows an accepted
     // inference.profileThresholdGb settings change (B4's inference knob and

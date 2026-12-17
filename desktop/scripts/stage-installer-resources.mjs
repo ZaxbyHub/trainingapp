@@ -95,7 +95,7 @@ function fail(message) {
 function generator(tier, legacyId, legacyLabel) {
   const candidate = PILOT_PROFILES[tier];
   const key = 'TRAININGAPP_PILOT_' + tier.toUpperCase();
-  const flag = process.env[key] ?? '0';
+  const flag = tier === 'quality' ? process.env[key] ?? '0' : '0';
   if (flag !== '0' && flag !== '1') throw new Error('Expected 0 or 1 for ' + key);
   return {
     group: 'llm-' + tier, files: ['model.gguf'],

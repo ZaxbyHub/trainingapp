@@ -272,7 +272,37 @@ export async function hybridRetrieve(
           .all(ftsMatch, legK) as Array<{ chunk_id: string }>)
   ).map((row) => row.chunk_id);
 
+  // Whole questions rarely match FTS's implicit AND. Give each quoted
+  // phrase its own small window so a comparison can find separate rows.
+  const phrases = new Set<string>();
+  for (const match of boundedQuery.matchAll(/["“]([^"”\n]{2,240})["”]/gu)) {
+    for (const part of match[1]!.split(/_{2,}/)) {
+      const words = normalizeForSearch(part).match(/[\p{L}\p{N}]+/gu);
+      if (words && words.join('').length >= 3) phrases.add('"' + words.join(' ') + '"');
+      if (phrases.size >= 4) break;
+    }
+    if (phrases.size >= 4) break;
+  }
   const fused = rrfFuse(vectorLeg, ftsLeg, rrfK);
+  for (const phrase of phrases) {
+    const matches = options.store.db.prepare(
+      'SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?',
+    ).all(phrase, Math.min(legK, 8)) as Array<{ chunk_id: string }>;
+    for (const [index, { chunk_id }] of matches.entries()) {
+      fused.set(chunk_id, (fused.get(chunk_id) ?? 0) + 1 / (rrfK + index + 1));
+    }
+    // A phrase match is a candidate, never a substitute for the cosine gate.
+    if (gated) {
+      const score = options.store.db.prepare(
+        'SELECT chunk_id, 1 - vec_distance_cosine(embedding, ?) AS cosine FROM embeddings WHERE chunk_id = ?',
+      );
+      for (const { chunk_id } of matches) {
+        if (vectorRows.some(v => v.chunk_id === chunk_id)) continue;
+        const row = score.get(vector, chunk_id) as typeof vectorRows[number] | undefined;
+        if (row) vectorRows.push(row);
+      }
+    }
+  }
   if (fused.size === 0) return [];
   const rows = loadChunkRows(options.store, [...fused.keys()]);
 
@@ -484,7 +514,7 @@ async function runSearch(
   },
   options: { store: StoreHandle; embedder: EmbeddingSurface; assertStoreActive: () => void },
 ): Promise<Array<{ text: string; source: string; similarity: number }>> {
-  const chunks = await hybridRetrieve(query, {
+  const retrieve = (text: string) => hybridRetrieve(text, {
     store: options.store,
     embedder: options.embedder,
     assertStoreActive: options.assertStoreActive,
@@ -501,7 +531,64 @@ async function runSearch(
     packsRecencyFloor: config.packsRecencyFloor,
     packsRecencyFloorMonths: config.packsRecencyFloorMonths,
   });
+  let chunks = await retrieve(query);
   options.assertStoreActive();
+
+  // Split only unqualified row comparisons. Retain the original top
+  // passage and never join on similar column names or filenames alone.
+  if (!reranker && (config.hybridFloor ?? 0) > 0 && (nResults ?? topK) >= 3 &&
+      query.length <= 500 && /\b(?:rows?|columns?)\b/i.test(query) &&
+      /\b(?:both|compare|between|common|shared|versus|vs)\b/i.test(query)) {
+    const quoted = /["“]([^"”\n]{2,120})["”]/gu;
+    const names = [...query.matchAll(quoted)].map(m => m[1]!.trim().toLowerCase());
+    // Never discard a date, form, location or other qualifier by reducing
+    // a scoped request to two names. Unknown vocabulary keeps normal RAG.
+    const comparisonWords = new Set([
+      'a', 'an', 'the', 'these', 'and', 'are', 'is', 'have', 'has', 'do', 'does', 'for', 'of',
+      'how', 'many', 'which', 'what', 'both', 'common', 'shared', 'share', 'between', 'compare',
+      'versus', 'vs', 'row', 'rows', 'column', 'columns', 'count', 'total', 'number', 'list',
+      'x', 'marked', 'unmarked', 'checked', 'empty', 'blank', 'dash', 'means',
+      'give', 'one', 'integer', 'answer', 'only', 'cite', 'sources', 'please', 'return',
+    ]);
+    const words = query.replace(quoted, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    if (names.length === 2 && names[0] !== names[1] && words.every(word => comparisonWords.has(word))) {
+      const rowsFor = async (name: string) => {
+        const hits = await retrieve('Row: "' + name + '"');
+        options.assertStoreActive();
+        return hits.flatMap(hit => hit.text.split('\n').flatMap(line => {
+          const row = /^\(matrix (\d+)\) Row: (.+?) \| (.+)$/.exec(line);
+          if (!row || row[2]!.toLowerCase() !== name) return [];
+          const cells = row[3]!.split(' | ');
+          if (cells.length < 2 || !cells.every(c => /: [xX✓✔—]$/.test(c))) return [];
+          return [{ hit, line, table: row[1], columns: cells.map(c => c.slice(0, -3)) }];
+        }));
+      };
+      const left = await rowsFor(names[0]!);
+      const right = await rowsFor(names[1]!);
+      const document = options.store.db.prepare('SELECT doc_id FROM chunks WHERE id = ?');
+      const docId = (hit: RetrievedChunk) =>
+        (document.get(hit.chunkId) as { doc_id: string } | undefined)?.doc_id;
+      const pairs = new Map<string, { a: typeof left[number]; b: typeof right[number] }>();
+      for (const a of left) {
+        const id = docId(a.hit);
+        if (!id) continue;
+        for (const b of right) {
+          if (a.table !== b.table || JSON.stringify(a.columns) !== JSON.stringify(b.columns) ||
+              docId(b.hit) !== id) continue;
+          // Overlap may repeat an identical pair in adjacent chunks.
+          pairs.set(JSON.stringify([id, a.line, b.line]), { a, b });
+        }
+      }
+      if (pairs.size === 1) {
+        const { a, b } = [...pairs.values()][0]!;
+        const pair = a.hit.chunkId === b.hit.chunkId
+          ? [{ ...a.hit, text: [a.line, b.line].join('\n') }]
+          : [{ ...a.hit, text: a.line }, { ...b.hit, text: b.line }];
+        const rest = chunks.filter(c => !pair.some(r => r.chunkId === c.chunkId));
+        chunks = [...pair, ...rest];
+      }
+    }
+  }
   const evidenceMode = reranker
     ? (config.relevanceFloor ?? 0) > 0 ? 'ettin' : 'unfiltered'
     : (config.hybridFloor ?? 0) > 0 ? 'hybrid' : 'unfiltered';
