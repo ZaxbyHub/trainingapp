@@ -95,7 +95,7 @@ export function capHistoryTokens<T extends HistoryTurn>(history: T[], maxChars: 
  *  under-counts this class ~2-6x, which would defeat the window bound on the
  *  CJK corpora the ingest pipeline deliberately supports (text-chunker's
  *  isCjkDense). */
-const CJK_RANGE = /[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯ｦ-ﾟ]/;
+const CJK_RANGE = /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\ud800-\udfff\uf900-\ufaff\uff66-\uff9f]/;
 
 /**
  * Estimated tokens for a string: CJK code points are charged ONE token each
@@ -238,8 +238,14 @@ export function countRowsWithinBudget(texts: string[], budgetChars: number): num
   for (const text of texts) {
     // '[n] ' prefix (up to two digits in practice) + '\n\n' joiner.
     const overhead = `[${count + 1}] `.length + (count > 0 ? 2 : 0);
-    if (used + overhead + text.length > budgetChars) break;
-    used += overhead + text.length;
+    // Compare in quarter-token units to preserve exact Latin char limits.
+    // Charge each CJK unit a full token, including on mixed-script rows.
+    let cost = overhead + text.length;
+    for (let i = 0; i < text.length; i++) {
+      if (CJK_RANGE.test(text[i]!)) cost += CHARS_PER_TOKEN - 1;
+    }
+    if (used + cost > budgetChars) break;
+    used += cost;
     count += 1;
   }
   return count;

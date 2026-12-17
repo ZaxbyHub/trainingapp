@@ -86,6 +86,24 @@ function fixedSurface(rows: Array<{ text: string; source: string; similarity: nu
 }
 
 describe('C1 grounded prompt must fit the CONTEXT_SIZE budget', () => {
+  it('recomputes citations, sources and length after a loaded-tokenizer trim', async () => {
+    const { engine, backend } = makeEngine();
+    const rows = ['first', 'second'].map(text => ({ text, source: text, chunkId: text, similarity: 1 }));
+    engine.attachRetrievalSurface(fixedSurface(rows));
+    backend.generate = async (_question, opts: Parameters<LlamaEngineBackend['generate']>[1]) => {
+      const smaller = opts.trimEvidence?.(true);
+      expect(smaller).toContain('[1] first');
+      expect(smaller).not.toContain('second');
+      expect(smaller).toMatch(/final question$/);
+      expect(opts.trimEvidence?.(true)).toBeUndefined();
+      return { answer: 'response', cancelled: false };
+    };
+    const result = await engine.query('final question');
+    expect(result.sources).toEqual(['first']);
+    expect(result.cited?.map(row => row.chunkId)).toEqual(['first']);
+    expect(result.context_length).toBe(5);
+  });
+
   it('overflowing retrieved context is trimmed by dropping trailing whole chunks', async () => {
     const { engine, backend } = makeEngine();
     // 10 chunks (rag_n_results max) x 8192 chars (rag_chunk_size max) — every

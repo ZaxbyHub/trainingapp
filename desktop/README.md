@@ -518,26 +518,29 @@ Design decisions are frozen in ADR-0006 (`docs/adr/0006-profile-model.md`).
 
 `POST /search` and the retrieval step inside `/ask` + `/ask/stream` run the
 hybrid pipeline in `main/backend/retrieval/`: sqlite-vec top-K UNION FTS5
-top-K -> Reciprocal Rank Fusion (1/(rrfK + rank + 1), dedup by chunk id) ->
-`recencyWeight()` hook (inert until C4/#71) -> the ettin-reranker-32m-v1
-cross-encoder over the fused window IN A DEDICATED WORKER THREAD (never the
-main/event-loop thread) -> the calibrated relevance floor (ADR-0007) -> topK.
+top-K -> Reciprocal Rank Fusion -> pack precedence and recency -> evidence
+filtering -> topK. Desktop uses hybrid by default. The optional trained
+Ettin scorer runs in a dedicated worker. See ADR-0007 for the split and
+its limitations. The filters measure relevance, not claim support.
 
-- **Config keys** (env-resolved, mirroring the browser `balanced` preset;
-  invalid or out-of-range values fall back per key):
-  `TRAININGAPP_RETRIEVAL_TOPK` (10, max 1000),
-  `TRAININGAPP_RETRIEVAL_CANDIDATE_MULTIPLIER`
-  (3, max 100), `TRAININGAPP_RETRIEVAL_RERANK` (true; 'true'/'1'/'false'/'0'),
-  `TRAININGAPP_RETRIEVAL_RRF_K` (60, max 10000),
-  `TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR`
-  (the calibrated ADR-0007 value; finite float in [0, 1)).
+- **Config keys** (invalid values fall back per key):
+  TRAININGAPP_RETRIEVAL_TOPK (10, max 1000),
+  TRAININGAPP_RETRIEVAL_CANDIDATE_MULTIPLIER (3, max 100),
+  TRAININGAPP_RETRIEVAL_RRF_K (60, max 10000).
+  Leave TRAININGAPP_RETRIEVAL_RERANK unset for hybrid with user opt-in.
+  Set true/1 to prefer Ettin or false/0 to disable it even on explicit requests.
+  TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR controls Ettin sigmoid filtering,
+  TRAININGAPP_RETRIEVAL_HYBRID_FLOOR controls BGE cosine filtering
+  (finite values in [0, 1), zero disables the corresponding gate).
 - **Reranker weights**: staged at `models/ettin-reranker-32m-v1/onnx/`
   (repo, or `<userData>/models`); `TRAININGAPP_RERANKER_MODEL_DIR` overrides.
-  Without weights the pipeline degrades to RRF-only ordering and the
-  relevance floor is NOT applied (it gates reranker-scale sigmoid scores
-  only). A reranker worker failure degrades that single query to the same
-  fused ordering (logged once) — `/search` never fails because of the
-  reranker.
+  Without weights the pipeline falls back to fused ordering, without the
+  sigmoid relevance floor. A scoring failure logs once and disables reranking
+  for the lifetime of that retrieval surface. The shared worker can still
+  embed queries and documents. The desktop stager, manifest tool and scoring
+  worker reject the defective tester.2 ONNX digest tracked in
+  [#413](https://github.com/ZaxbyHub/trainingapp/issues/413).
+  See [rebuilding and testing Ettin](scripts/ettin.md) before changing weights.
 - **Query embedding** reuses the ingest embedder instance (single model load
   per process): `bge-small-en-v1.5` (ADR-0006 pin, pending ADR-0001), or the
   deterministic `TRAININGAPP_DESKTOP_EMBEDDER=hash` fixture in dev/CI.

@@ -92,6 +92,8 @@ export interface LlamaEngineBackend {
     question: string,
     opts: {
       history?: unknown[];
+      /** Return a smaller prompt, keeping the citation snapshot in sync. */
+      trimEvidence?: (keepOne: boolean) => string | undefined;
       streamCallback?: (token: string) => void;
       cancellationEvent?: CancellationFlag;
       /** settings-wiring-honesty: explicit rag_max_tokens (else the profile's). */
@@ -703,7 +705,34 @@ function makeBackend(
         ...(chatWrapper ? { chatWrapper } : {}),
         });
         const seededHistory = historyToChatHistory(genOpts.history);
-        if (seededHistory.length > 0) session.setChatHistory(seededHistory);
+        // setChatHistory replaces the complete history, including the wrapper's
+        // initial system message. Preserve it on follow-ups and every refit.
+        const initialHistory = session.getChatHistory?.() ?? [];
+        if (seededHistory.length > 0) session.setChatHistory([...initialHistory, ...seededHistory]);
+        // Estimates reserve room before the model loads. Check the rendered
+        // prompt with the loaded tokenizer before contextShift can eat the
+        // question. Injected test sessions may not implement the wrapper.
+        if (session.chatWrapper?.generateContextState && model.tokenizer && session.getChatHistory) {
+          const reserve = genOpts.maxTokens ?? tierPolicy.generation.maxTokens;
+          for (;;) {
+            const { contextText } = session.chatWrapper.generateContextState({
+              chatHistory: [...nlc.appendUserMessageToChatHistory(session.getChatHistory(), question),
+                { type: 'model', response: reasoning ? [reasoning.responsePrefix] : [] }],
+            });
+            if (contextText.tokenize(model.tokenizer).length + reserve < CONTEXT_SIZE) break;
+            // Keep the strongest passage while older conversation can be evicted.
+            const shorter = genOpts.trimEvidence?.(seededHistory.length > 0);
+            if (shorter !== undefined) {
+              question = shorter;
+            } else if (seededHistory.length > 0) {
+              seededHistory.shift();
+              while (seededHistory[0]?.type === 'model') seededHistory.shift();
+              session.setChatHistory([...initialHistory, ...seededHistory]);
+            } else {
+              throw new Error('Question and answer exceed the model context. Shorten the question.');
+            }
+          }
+        }
         // #364: meter snapshots around the evaluation; the delta is the REAL
         // prompt-token count (template control tokens included). Optional
         // chaining keeps injected doubles without a meter working (null).
@@ -1701,7 +1730,7 @@ export class LlamaEngine implements EngineSurface {
       cappedHistoryText: seededTurns.map((turn) => turn.content).join('\n'),
       truncationChars: this.stub.contextTruncationChars(),
     });
-    const context = await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling, opts.pinnedSlide);
+    let context = await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling, opts.pinnedSlide);
     // Issue #246 (AC5, rev-4 critic): this query suspended during retrieval —
     // a swap or stop may have begun meanwhile. Re-check before enqueueing so
     // pre-pause work never reaches the backend.
@@ -1711,7 +1740,7 @@ export class LlamaEngine implements EngineSurface {
     // the bare question exactly like the no-retrieval path — assembling the
     // grounded instruction with an empty context block would tell the model
     // to answer from context that is not present.
-    const groundedQuestion =
+    const groundedQuestion = (): string =>
       context === null || context.texts.length === 0
         ? question
         : `${GROUNDED_INSTRUCTION}\n\n${context.texts
@@ -1733,7 +1762,12 @@ export class LlamaEngine implements EngineSurface {
         // One-cap rule: seed the SAME capped history the reservation charged
         // (historyToChatHistory's filter+cap on it is an identity; the
         // turn-cap slice still applies inside).
-        const result = await entry.backend.generate(groundedQuestion, {
+        const result = await entry.backend.generate(groundedQuestion(), {
+          trimEvidence: (keepOne) => {
+            if (!context || context.texts.length <= (keepOne ? 1 : 0)) return undefined;
+            context = context.withoutLastRow();
+            return groundedQuestion();
+          },
           history: cappedHistory,
           streamCallback: opts.streamCallback,
           cancellationEvent: opts.cancellationEvent,
@@ -1748,9 +1782,9 @@ export class LlamaEngine implements EngineSurface {
         });
         // #364 (E10): dual-report the chars-class estimate AND the real
         // evaluated prompt-token count (sequence tokenMeter delta, template
-        // tokens included; null when the backend exposes none). Measure-only:
-        // the estimate above remains the sole budget input — adoption of real
-        // counts is gated on issue #362's hardware A/B. NUMBERS ONLY — the
+        // tokens included; null when the backend exposes none). The meter
+        // remains diagnostic. The preflight uses the wrapper tokenizer.
+        // NUMBERS ONLY — the
         // record never carries prompt text.
         const budgetChannels =
           SYSTEM_PROMPT + GROUNDED_INSTRUCTION + question + seededTurns.map((turn) => turn.content).join('\n');
@@ -1767,11 +1801,7 @@ export class LlamaEngine implements EngineSurface {
           inference_time: (Date.now() - started) / 1000,
         };
         if (result.cancelled) out.cancelled = true;
-        // C5 (issue #72): grounded/general provenance — non-empty
-        // FLOOR-QUALIFIED evidence set on a non-cancelled query. The floor
-        // gates scores only on the reranker path (context.floorActive), so a
-        // fused-path result resolves "general" instead of claiming a
-        // relevance decision the pipeline never made.
+        // Eligibility belongs to this request, including qualified hybrid fallback.
         out.grounding =
           !result.cancelled &&
           context !== null &&

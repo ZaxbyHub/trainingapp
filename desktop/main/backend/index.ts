@@ -1178,7 +1178,7 @@ export class NodeBackendHost implements BackendHost {
             // a deterministic test fixture, never set in production.
             if (this.config.env?.TRAININGAPP_DESKTOP_RERANKER_STUB === '1' && this.reranker === null) {
               this.reranker = {
-                score: async (_query: string, texts: string[]) => texts.map(() => 0.9),
+                score: async (_query: string, texts: string[]) => texts.map(() => 1),
               };
             }
             // B7: attach the hybrid retrieval surface AFTER the document
@@ -1187,7 +1187,10 @@ export class NodeBackendHost implements BackendHost {
               store: () => this.store,
               embedder: this.embedder,
               reranker: this.reranker,
-              config: retrievalConfig,
+              // The deterministic hash fixture has no semantic distance.
+              config: this.embedder.modelId === 'hash'
+                ? { ...retrievalConfig, hybridFloor: 0, rerankDefault: retrievalConfig.rerank }
+                : retrievalConfig,
             });
             if (typeof this.engine.attachRetrievalSurface === 'function') {
               this.engine.attachRetrievalSurface(this.retrieval);

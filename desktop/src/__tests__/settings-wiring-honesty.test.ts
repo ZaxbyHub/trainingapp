@@ -26,6 +26,7 @@ const NLC = vi.hoisted(() => ({
   prompts: [] as Array<Record<string, unknown>>,
   sessions: [] as Array<Record<string, unknown>>,
   historyResets: [] as string[],
+  seeded: [] as unknown[],
   // Failure switches so the production error and cleanup paths are reachable.
   fail: { sessionCtor: false, historySeed: false, reset: false },
   // #364: cumulative evaluated-input tokens on the fake sequence's tokenMeter
@@ -47,7 +48,11 @@ vi.mock('node-llama-cpp', () => {
       if (NLC.fail.sessionCtor) throw new Error('stub: LlamaChatSession constructor failed');
       NLC.sessions.push(options);
     }
-    setChatHistory(): void {
+    getChatHistory(): unknown[] {
+      return [{ type: 'system', text: NLC.sessions.at(-1)?.systemPrompt }];
+    }
+    setChatHistory(items: unknown[]): void {
+      NLC.seeded = items;
       if (NLC.fail.historySeed) throw new Error('stub: setChatHistory failed');
       NLC.historyResets.push('seed');
     }
@@ -340,6 +345,14 @@ describe('issue #154: the desktop local inference path', () => {
     }
     await engine.query('what is the escalation path?', { history: [{ role: 'user', content: 'earlier question' }] });
   }
+
+  it('retains the initial system instruction when a follow-up seeds history', async () => {
+    await queryWith('fast');
+    expect(NLC.seeded).toEqual([
+      { type: 'system', text: expect.any(String) },
+      { type: 'user', text: 'earlier question' },
+    ]);
+  });
 
   // AC1 - the wrapper pin is decided by MODEL IDENTITY, not the profile name.
   // A gemma-4 file must pin reasoning off; anything else must carry no

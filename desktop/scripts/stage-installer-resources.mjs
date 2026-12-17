@@ -43,6 +43,8 @@
  *   node desktop/scripts/stage-installer-resources.mjs [--fixture-models] [--skip-renderer-copy]
  * Exit code non-zero on any failure.
  */
+import { assertRerankerDigest } from '../main/backend/retrieval/reranker-artifact.ts';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -325,7 +327,15 @@ function stageModels() {
       if (!fs.existsSync(src)) {
         continue; // already reported by findMissingSources above
       }
-      copyFileSyncLoud(src, dst);
+      if (model.group === 'reranker' && rel === 'onnx/model_quantized.onnx') {
+        // Stage the bytes we checked, even if the source is replaced mid-copy.
+        const bytes = fs.readFileSync(src);
+        assertRerankerDigest(createHash('sha256').update(bytes).digest('hex'));
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(dst, bytes);
+      } else {
+        copyFileSyncLoud(src, dst);
+      }
       staged += 1;
     }
   }

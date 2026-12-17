@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Desktop retrieval (#413):** Hybrid search is the default. Corrected Ettin scoring is optional. Each path has a separately calibrated relevance threshold. Worker failure keeps embeddings and qualified hybrid results available. Desktop packaging rejects the defective tester.2 scoring artifact. Desktop and browser prompt budgets now account for dense CJK passages.
+
 - **Desktop API parity (#412):** Desktop questions can use the active training slide and linked procedures. API requests receive the clinical refusal before inference when applicable. PDF citations show the source page and supporting excerpt, and Desktop can delete individual user documents while preserving pack-owned content. Pack uploads and signed updates stage archives to disk, including large Storyline packs. Electron uses the signed-in OS user's library and hides the browser profile controls.
 
 - **Pack integrity and cross-runtime parity (#411):** Pack installation now bounds archive extraction, validates prebuilt index digests and embedding identity, and preserves retained documents and links through upgrade and removal. Python, Packtool, Desktop, and browser pack validation agree on manifest, signature, and archive rules. Packtool refreshes an unsigned pack's index digest after linking and refuses to mutate signed packs; directory link writers serialize updates. Versioned training assets resolve from the installed pack, and malformed video metadata is handled safely.

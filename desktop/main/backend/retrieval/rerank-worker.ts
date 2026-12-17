@@ -29,6 +29,10 @@
 // and applies sigmoid(logit) per (query, candidate) pair — the baseline
 // semantics (reranker.ts:7-13, 312-320). ADR-0001 (#55) may re-pin the
 // models; that is a modelDir/config change, not a protocol change.
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import path from 'node:path';
+import { assertRerankerDigest } from './reranker-artifact.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import {
   embedSessionOptions,
@@ -82,6 +86,13 @@ function sigmoid(logit: number): number {
 async function loadRerank(modelDir: string): Promise<{ tokenizer: Tokenizer; model: RerankModel }> {
   if (rerankPromise === null) {
     rerankPromise = (async () => {
+      // Check once per scoring session, off the main thread. On failure the
+      // host latches fused search. The same worker can still serve embed jobs.
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(path.join(modelDir, 'onnx', 'model_quantized.onnx'))) {
+        hash.update(chunk);
+      }
+      assertRerankerDigest(hash.digest('hex'));
       const transformers = await import('@huggingface/transformers');
       // Determinism seam (issue #170 D1): TRAININGAPP_DESKTOP_EMBED_THREADS
       // pins this session too — read from the injected workerData env record

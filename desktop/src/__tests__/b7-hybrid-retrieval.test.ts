@@ -324,6 +324,28 @@ describe('b7 C1 (AC1): hybridRetrieve — store-backed pipeline over vec0 + chun
     }
   });
 
+  itReal('gates prebuilt vectors by actual cosine even with normalize=false', async () => {
+    const dir = makeTempDir('b7-cosine-');
+    const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: 2, repoRoot: REPO_ROOT });
+    try {
+      const embedder: EmbeddingSurface = {
+        modelId: 'test',
+        embed: async texts => texts.map(text => {
+          if (text === 'parallel') return [0.1, 0];
+          if (text === 'distractor') return [0.55 ** 2, 0.55 * Math.sqrt(1 - 0.55 ** 2)];
+          return [1, 0];
+        }),
+      };
+      await seedStore(store, [{ docId: 'doc', path: 'file.md', chunks: [
+        { chunkId: 'a', text: 'parallel' }, { chunkId: 'b', text: 'distractor' },
+      ] }], embedder);
+      const rows = await hybridRetrieve('query', { store, embedder, hybridFloor: 0.643 });
+      expect(rows.map(row => row.chunkId)).toEqual(['a']);
+    } finally {
+      store.close();
+    }
+  });
+
   itReal('an empty store returns [] and never calls the reranker', async () => {
     const dir = makeTempDir('b7-c1-empty-');
     const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: DIMS, repoRoot: REPO_ROOT });
