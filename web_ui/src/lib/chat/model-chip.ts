@@ -159,10 +159,12 @@ export function describeChatModel(input: DescribeChatModelInput): ChatModelDescr
     const profile = input.residentProfile ?? input.desktopModels.profile;
     // The stub and external engines were handled above, so only a real engine reaches here.
     const notReady = desktopGateBlocks(input.desktopModels);
+    const loaded = profile === 'quality' || profile === 'fast'
+      ? input.desktopModels.models?.[profile].loadedModel : undefined;
     return {
       kind: 'desktop',
       source: 'Desktop',
-      model: profile ? `${capitalize(profile)} profile` : null,
+      model: profile ? `${capitalize(profile)} ${loaded ?? 'profile'}` : null,
       host: null,
       detail:
         (profile

@@ -277,8 +277,8 @@ export interface ModelStatus {
   engine: 'stub' | 'llama.cpp' | 'external';
   profile: string;
   models: {
-    quality: { present: boolean; path?: string };
-    fast: { present: boolean; path?: string };
+    quality: { present: boolean; path?: string; loadedModel?: string };
+    fast: { present: boolean; path?: string; loadedModel?: string };
   };
   /** #133: resident-model load state ('loading' => chat disabled with a
    *  notice; optional because older/backends may omit it). */

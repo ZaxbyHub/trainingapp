@@ -780,6 +780,9 @@ components:
                   type: boolean
                 path:
                   type: string
+                loadedModel:
+                  type: string
+                  description: Display name of the verified resident pilot, omitted for unloaded or legacy tiers.
             fast:
               type: object
               required: [present]
@@ -788,6 +791,9 @@ components:
                   type: boolean
                 path:
                   type: string
+                loadedModel:
+                  type: string
+                  description: Display name of the verified resident pilot, omitted for unloaded or legacy tiers.
     HealthResponse:
       type: object
       required: [status, engine_ready]

@@ -132,6 +132,44 @@ The node-mode default engine is `LlamaEngine`
 choice is recorded as an assumption, confirmed by ADR-0003), with Quality/Fast
 profile auto-selection.
 
+### Desktop generator pilot (#462)
+
+Each tier can migrate separately. With a development model directory, the
+engine selects the following files when present. A manifest or explicit
+file override takes precedence. With no candidate for a tier the original
+LFM path remains available. Restart after changing the selected files.
+
+| Tier | Model under the model directory | Defaults |
+|---|---|---|
+| Quality | `medgemma-2-e4b-it/model.gguf` | Temperature 1, top-p .95, top-k 64, min-p 0, repeat penalty off |
+| Fast | `voltron-1.4-mini/model.gguf` | Greedy, temperature 0, repeat penalty off |
+
+Use the Q4_K_M files pinned in [pilot-profiles.ts](main/backend/inference/pilot-profiles.ts).
+Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT cpu`
+or replace `cpu` with `vulkan`. The check verifies both digests and uses synthetic
+passages with the real desktop generator. Set `TRAININGAPP_INFERENCE_MODEL_DIR`
+to that root for development. For local staging from repo-root models/,
+set `TRAININGAPP_PILOT_QUALITY=1` and/or `TRAININGAPP_PILOT_FAST=1` before
+staging. Unset flags retain the release lineup. Rebuild the manifest when
+changing either. Keep pilots local until asset terms, package size, hardware
+and independent evaluation are reviewed. The existing release license
+summary describes the old lineup.
+
+Both pilots use the embedded template, reasoning off and zero thought tokens.
+Direct English lookups with retrieved passages use the benchmark citation
+instruction and 64 output tokens. Explicit max-token and temperature settings
+still win. Other answers keep the normal 1,024 Quality or 384 Fast budget.
+Short responses are held until their numbered references can be checked.
+Only referenced sources and Learn rows survive. Missing or invalid references
+return NOT FOUND. This checks reference syntax and range. Semantic support
+remains a separate requirement under #441. No patient-care use is intended.
+
+Auto uses a provisional 10 GiB free-RAM threshold for the named MedGemma
+path or an override matching its size. This is a conservative pilot assumption, pending hardware qualification.
+The Fast GPU probe checks the backend only.
+
+### Existing desktop profiles
+
 - **Profiles**: `auto` (default) picks Quality when free RAM >=
   `inference.profileThresholdGb` (default 6 GiB, inclusive) and the GPU probe finds a
   working device; CPU-only machines select Fast (#156). Quality model:

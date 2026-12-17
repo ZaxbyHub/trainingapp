@@ -10,13 +10,8 @@
 // interpreted by the parent as "no usable GPU", which is the safe direction.
 // stdout is NOT part of the contract (native logging there is harmless).
 //
-// It loads the model handed to it on argv (the host passes the FAST profile's
-// GGUF): the probe validates the BACKEND, the backend behaves identically for
-// both profiles, and loading the 1,674,455,040-byte quality GGUF (lfm2.5-2.6b,
-// #156) to answer a question the 730,894,048-byte fast GGUF (lfm2-1.2b-rag)
-// answers identically would make first boot needlessly slow. Each LFM profile
-// ships exactly one file (model.gguf; no image adapter), so the fast GGUF
-// figure IS the profile total.
+// Use the active Fast GGUF to probe the backend. This small-context
+// probe does not establish that the larger Quality model fits.
 //
 // Issue #246 (AC2): the load is admitted by the REAL allocation for this
 // child's 512-token context, not node-llama-cpp's default-context VRAM

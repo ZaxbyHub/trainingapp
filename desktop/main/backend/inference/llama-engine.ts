@@ -21,7 +21,7 @@
 // imported DYNAMICALLY so that merely constructing the engine — or running
 // the CI suite without touching real inference — never loads native code.
 // Model ids are recorded as assumption A2 pending ADR-0002 (#56).
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -76,6 +76,11 @@ import {
   type ProfileSetting,
 } from './profile-select.js';
 
+import {
+  PILOT_PROFILES, pilotAt, identifyPilot, pilotSampler, isShortLookup, SHORT_SUFFIX,
+  checkedLookup, visibleAnswer, type PilotTier,
+} from './pilot-profiles.js';
+
 /** Quality-profile GGUF, relative to the model dir (ADR-0002 as amended by #156). */
 export const QUALITY_MODEL_SUBPATH = 'lfm2.5-2.6b/model.gguf';
 /** Fast-profile GGUF, relative to the model dir (ADR-0002 as amended by #156). */
@@ -88,6 +93,7 @@ export { ModelNotConfiguredError };
 
 /** The loaded-model surface LlamaEngine drives; the injectable test seam. */
 export interface LlamaEngineBackend {
+  readonly pilot?: PilotTier;
   generate(
     question: string,
     opts: {
@@ -406,6 +412,8 @@ export function buildGenerationParams(
   };
 }
 
+class PilotConfigurationError extends Error {}
+
 /**
  * Issue #154: resolve the chat wrapper to pin from the LOADED MODEL's identity,
  * not from the profile name.
@@ -429,7 +437,29 @@ export function buildGenerationParams(
 async function resolveReasoningSuppressedWrapper(
   nlc: typeof import('node-llama-cpp'),
   modelPath: string,
-): Promise<InstanceType<typeof nlc.Gemma4ChatWrapper> | undefined> {
+  model: NlcModel,
+  profile: InferenceProfileName,
+): Promise<import('node-llama-cpp').ChatWrapper | undefined> {
+  const metadata = model.fileInfo?.metadata;
+  const pilot = identifyPilot(metadata?.general ?? {});
+  const expected = pilotAt(modelPath);
+  if ((expected && expected !== pilot) || (pilot && pilot !== profile)) {
+    throw new PilotConfigurationError('GGUF identity does not match the requested desktop profile.');
+  }
+  if (pilot) {
+    const template = metadata?.tokenizer?.chat_template;
+    if (typeof template !== 'string' || !template.trim()) throw new PilotConfigurationError('Missing pilot GGUF chat template.');
+    try {
+      return new nlc.JinjaTemplateChatWrapper({
+        template, reasoning: false,
+        // The native wrapper supplies the closed thought block for past
+        // assistant turns. Avoid Voltron adding a second closing marker.
+        ...(pilot === 'fast' ? { additionalRenderParameters: { preserve_thinking: true } } : {}),
+      });
+    } catch {
+      throw new PilotConfigurationError('Unable to render the pilot chat template.');
+    }
+  }
   try {
     const info = await nlc.readGgufFileInfo(modelPath, { sourceType: 'filesystem' });
     const isGemma4 =
@@ -506,7 +536,14 @@ export async function defaultLlamaFactory(opts: LlamaEngineFactoryOptions): Prom
     try {
       // resolveReasoningSuppressedWrapper is internally fully-tolerant, but it
       // sits between two acquisitions — a throw here must dispose them too.
-      chatWrapper = await resolveReasoningSuppressedWrapper(nlc, opts.modelPath);
+      chatWrapper = await resolveReasoningSuppressedWrapper(nlc, opts.modelPath, model, opts.profile);
+      if (identifyPilot(model.fileInfo?.metadata.general ?? {})) {
+        const gpu = llama.gpu || 'cpu';
+        if (gpu !== opts.backend || (gpu === 'vulkan' && !(model.gpuLayers > 0))) {
+          throw new Error('Pilot backend did not match the requested device.');
+        }
+        console.info('[RAG] pilot device', { gpu, gpuLayers: model.gpuLayers });
+      }
       context = await model.createContext({
         threads: opts.threads,
         contextSize: CONTEXT_SIZE,
@@ -582,7 +619,10 @@ function makeBackend(
   // snapshots for its per-evaluation tokenUsage). Reset per request so a
   // cancelled/failed call can never reuse the previous request's count.
   let lastPromptDelta: number | null = null;
+  const general = model.fileInfo?.metadata?.general;
+  const pilot = identifyPilot(general ?? {});
   return {
+    pilot,
     async generate(question, genOpts) {
       lastPromptDelta = null;
       // #154 AC2: exactly one metrics line per request, including the two
@@ -614,7 +654,10 @@ function makeBackend(
       // out of the stream and off the returned answer (the benchmark harness
       // did this at run.mjs:238-251; the app must do it itself).
       const tierPolicy = INFERENCE_TIER_POLICY[opts.profile];
-      const reasoning = tierPolicy.reasoningPolicy;
+      const reasoning = !pilot && (!general || (general.architecture === 'lfm2' && /lfm2[.]5.*2[.]6b/i.test(general.name ?? '')))
+        ? tierPolicy.reasoningPolicy : null;
+      const params = pilot ? pilotSampler(pilot, genOpts) : buildGenerationParams(opts.profile, genOpts);
+      if (pilot) console.info('[RAG] generator', { revision: PILOT_PROFILES[pilot].revision, ...params });
       let echoLeft = reasoning ? reasoning.responsePrefix.length : 0;
       // #156 decline filter: the 1.2B models append trained-in "did you forget
       // to include the document?" sentences when declining. The filter is
@@ -660,12 +703,18 @@ function makeBackend(
           if (text.length === 0) return;
         }
         accumulated += text;
+        if (pilot) {
+          const visible = visibleAnswer(accumulated);
+          const boundary = visible.search(/[.!?](?=[^.!?]*$)/);
+          if (boundary >= 0) emitThrough(visible.slice(0, boundary + 1));
+          return;
+        }
         const settled = /[.!?](?=[^.!?\n]*$)/.exec(accumulated);
         if (settled === null) return;
         emitThrough(filterDeclineSentences(accumulated.slice(0, settled.index + 1)));
       };
       const flushSurface = (): void => {
-        const finalText = filterDeclineSentences(accumulated);
+        const finalText = pilot ? visibleAnswer(accumulated) : filterDeclineSentences(accumulated);
         // The content guard applies at the flush too (review round 2): if
         // divergence is only detectable HERE — e.g. the stream ended with the
         // marker sentence unterminated, so no in-loop candidate ever revealed
@@ -705,6 +754,13 @@ function makeBackend(
         ...(chatWrapper ? { chatWrapper } : {}),
         });
         const seededHistory = historyToChatHistory(genOpts.history);
+        if (pilot) {
+          for (const item of seededHistory) {
+            if (item.type === 'model') {
+              item.response = item.response.map(part => typeof part === 'string' ? visibleAnswer(part) : part);
+            }
+          }
+        }
         // setChatHistory replaces the complete history, including the wrapper's
         // initial system message. Preserve it on follow-ups and every refit.
         const initialHistory = session.getChatHistory?.() ?? [];
@@ -751,10 +807,8 @@ function makeBackend(
           ...(reasoning
             ? { responsePrefix: reasoning.responsePrefix, budgets: reasoning.budgets }
             : {}),
-          ...buildGenerationParams(opts.profile, {
-            maxTokens: genOpts.maxTokens,
-            temperature: genOpts.temperature,
-          }),
+          ...(pilot ? { budgets: { thoughtTokens: 0 } } : {}),
+          ...params,
         });
         const meterPost = sequence.tokenMeter?.getState?.().usedInputTokens ?? null;
         lastPromptDelta =
@@ -768,7 +822,7 @@ function makeBackend(
         if (reasoning && answer.startsWith(reasoning.responsePrefix)) {
           answer = answer.slice(reasoning.responsePrefix.length);
         }
-        answer = filterDeclineSentences(answer);
+        answer = pilot ? visibleAnswer(answer) : filterDeclineSentences(answer);
         // Complete the stream invariant: everything decided-but-unsettled at
         // generation end (the final sentence, typically without a trailing
         // terminator) is emitted now, so joined emissions == the filtered
@@ -798,7 +852,7 @@ function makeBackend(
           // same way the success path filters (the reasoning echo was already
           // stripped from `accumulated` as it streamed).
           flushSurface();
-          return { answer: filterDeclineSentences(accumulated), cancelled: true };
+          return { answer: pilot ? visibleAnswer(accumulated) : filterDeclineSentences(accumulated), cancelled: true };
         }
         outcome = genOpts.cancellationEvent?.isSet() ? 'cancelled' : 'error';
         // PRR-108: a mid-generation error must still deliver whatever the
@@ -929,6 +983,7 @@ export class LlamaEngine implements EngineSurface {
   private readonly onGpuLoadFailure: ((verdict: GpuProbeVerdict) => void) | undefined;
   private readonly modelDirOption: string | undefined;
   private readonly userDataPath: string | undefined;
+  private readonly pilotBudget = new Set<InferenceProfileName>();
   private readonly modelOverrides: { quality?: string; fast?: string };
   private resident: ResidentEntry | null = null;
   /** issue #155 review PRR-009: set when a GPU load failed after the probe
@@ -1000,7 +1055,7 @@ export class LlamaEngine implements EngineSurface {
     this.cpuCount = options.cpuCount ?? (() => os.cpus().length);
     this.llamaFactoryFn = options.llamaFactory ?? defaultLlamaFactory;
     this.profileSetting = options.profile ?? 'auto';
-    this.thresholdGb = options.profileThresholdGb ?? 6;
+
     this.vulkanSetting = options.vulkan;
     this.threadsSetting = options.threads;
     this.gpuVerdictFn = options.gpuVerdict ?? activeGpuVerdict;
@@ -1009,7 +1064,23 @@ export class LlamaEngine implements EngineSurface {
     this.modelDirOption = options.modelDir;
     this.userDataPath = options.userDataPath;
     this.gpuVerdictDir = options.gpuVerdictDir;
-    this.modelOverrides = options.models ?? {};
+    this.modelOverrides = { ...options.models };
+    for (const tier of ['quality', 'fast'] as const) {
+      const candidate = path.join(this.resolveModelDir(), PILOT_PROFILES[tier].id, 'model.gguf');
+      if (!this.modelOverrides[tier] && existsSync(candidate)) this.modelOverrides[tier] = candidate;
+      // A renamed copy still needs the pilot's headroom before native load.
+      // File size is only an admission hint. The loaded header selects the
+      // actual sampler and wrapper, never the path or byte count alone.
+      const file = this.modelPathFor(tier);
+      if (pilotAt(file) === tier) this.pilotBudget.add(tier);
+      else if (this.modelOverrides[tier]) {
+        try {
+          if (statSync(file).size === PILOT_PROFILES[tier].bytes) this.pilotBudget.add(tier);
+        } catch { /* Preflight reports missing or inaccessible files. */ }
+      }
+    }
+    // Provisional pilot admission headroom. Explicit thresholds still win.
+    this.thresholdGb = options.profileThresholdGb ?? (this.pilotBudget.has('quality') ? 10 : 6);
     this.external = new ExternalProviderState(options.externalProvider);
   }
 
@@ -1360,6 +1431,16 @@ export class LlamaEngine implements EngineSurface {
     return [profile, modelPath, threads, backend].join('|');
   }
 
+  get profileThresholdGb(): number {
+    return this.thresholdGb;
+  }
+
+  private activeGeneration() {
+    const tier = this.effectiveProfile();
+    const pilot = this.resident?.profile === tier ? this.resident.backend.pilot : pilotAt(this.modelPathFor(tier));
+    return pilot ? PILOT_PROFILES[pilot].generation : profileGeneration(tier);
+  }
+
   private modelPathFor(profile: InferenceProfileName): string {
     const override = profile === 'quality' ? this.modelOverrides.quality : this.modelOverrides.fast;
     if (override !== undefined && override.length > 0) return override;
@@ -1414,7 +1495,10 @@ export class LlamaEngine implements EngineSurface {
   modelStatus(): ModelStatus {
     const statusFor = (profile: InferenceProfileName) => {
       const modelPath = this.modelPathFor(profile);
-      return existsSync(modelPath) ? { present: true, path: modelPath } : { present: false };
+      const loaded = !external && this.resident?.profile === profile ? this.resident.backend.pilot : undefined;
+      return existsSync(modelPath)
+        ? { present: true, path: modelPath, ...(loaded ? { loadedModel: PILOT_PROFILES[loaded].label } : {}) }
+        : { present: false };
     };
     const external = this.external.active();
     return {
@@ -1474,9 +1558,17 @@ export class LlamaEngine implements EngineSurface {
     this.loadState = 'loading';
     this.loadStartedAt = Date.now();
     this.loadingProfile = profile;
+    const checkModelFailure = (error: unknown) => {
+      // A bad template or wrong GGUF cannot be repaired by changing devices.
+      if (error instanceof PilotConfigurationError) {
+        this.markLoadFailed();
+        throw new ModelNotConfiguredError(error.message);
+      }
+    };
     try {
       backend = await this.constructBackend(profile, modelPath, threads, backendName);
     } catch (err) {
+      checkModelFailure(err);
       // issue #155: load-time CPU retry, AUTOMATIC PATH ONLY. The probe
       // validated the DEVICE with the fast model; nothing else proves the
       // quality GGUF fits on it, so a GPU load failure here is real evidence
@@ -1499,6 +1591,7 @@ export class LlamaEngine implements EngineSurface {
               ignoreMemorySafetyChecks: true,
             });
           } catch (retryErr) {
+            checkModelFailure(retryErr);
             failure = retryErr;
             entirelyEstimate = isAdmissionEstimate(retryErr);
           }
@@ -1718,14 +1811,19 @@ export class LlamaEngine implements EngineSurface {
     // assembled prompt is byte-identical to pre-#157.
     const cappedHistory = capContractHistory(opts.history);
     const seededTurns = cappedHistory.slice(-MAX_HISTORY_TURNS);
+    const lookup = isShortLookup(question);
+    const plannedLookup = lookup && (this.resident?.profile === profile
+      ? this.resident.backend.pilot !== undefined : this.pilotBudget.has(profile));
     const contextCharCeiling = groundedContextBudgetChars({
       // Issue #223 AC4: a per-call budget (bench driver) sizes the reservation
       // when no settings override exists; settings still win, and the profile
       // default applies when neither is set. Product callers never pass the
       // option, so their reservation is unchanged.
-      answerTokens: overrides.maxTokens ?? opts.maxTokens ?? PROFILE_GENERATION[profile].maxTokens,
+      answerTokens: plannedLookup
+        ? overrides.maxTokens ?? opts.maxTokens ?? 64
+        : overrides.maxTokens ?? opts.maxTokens ?? PROFILE_GENERATION[profile].maxTokens,
       systemPrompt: SYSTEM_PROMPT,
-      groundedInstruction: GROUNDED_INSTRUCTION,
+      groundedInstruction: GROUNDED_INSTRUCTION + (plannedLookup ? SHORT_SUFFIX : ''),
       question,
       cappedHistoryText: seededTurns.map((turn) => turn.content).join('\n'),
       truncationChars: this.stub.contextTruncationChars(),
@@ -1740,12 +1838,12 @@ export class LlamaEngine implements EngineSurface {
     // the bare question exactly like the no-retrieval path — assembling the
     // grounded instruction with an empty context block would tell the model
     // to answer from context that is not present.
-    const groundedQuestion = (): string =>
+    const groundedQuestion = (short: boolean): string =>
       context === null || context.texts.length === 0
         ? question
         : `${GROUNDED_INSTRUCTION}\n\n${context.texts
             .map((text, index) => `[${index + 1}] ${text}`)
-            .join('\n\n')}\n\n\nQuestion: ${question}`;
+            .join('\n\n')}\n\n\nQuestion: ${question}${short ? SHORT_SUFFIX : ""}`;
     const run = this.queue.then(async () => {
       // Late-enrollment check (issue #246 AC5): a query that was suspended
       // BEFORE the gpu-test drain captured the queue tail can still reach
@@ -1762,15 +1860,27 @@ export class LlamaEngine implements EngineSurface {
         // One-cap rule: seed the SAME capped history the reservation charged
         // (historyToChatHistory's filter+cap on it is an identity; the
         // turn-cap slice still applies inside).
-        const result = await entry.backend.generate(groundedQuestion(), {
+        const short = lookup && entry.backend.pilot !== undefined && context !== null;
+        const abstain = (cancelled = opts.cancellationEvent?.isSet() ?? false): EngineQueryResult => {
+          const answer = cancelled ? '' : 'NOT FOUND';
+          if (!cancelled) opts.streamCallback?.(answer);
+          return { answer, sources: [], cited: [], context_length: 0, grounding: 'general',
+            learn: [], inference_time: (Date.now() - started) / 1000, ...(cancelled ? { cancelled } : {}) };
+        };
+        if (short && (!context?.floorActive || context.cited.length !== context.texts.length)) return abstain();
+        const noEvidence = new Error('No passage fits the answer budget.');
+        const result = await entry.backend.generate(groundedQuestion(short), {
           trimEvidence: (keepOne) => {
             if (!context || context.texts.length <= (keepOne ? 1 : 0)) return undefined;
             context = context.withoutLastRow();
-            return groundedQuestion();
+            if (short && !context.texts.length) throw noEvidence;
+            return groundedQuestion(short);
           },
           history: cappedHistory,
-          streamCallback: opts.streamCallback,
+          // A citation cannot be validated until the short answer is complete.
+          streamCallback: short ? undefined : opts.streamCallback,
           cancellationEvent: opts.cancellationEvent,
+          ...(short ? { maxTokens: 64 } : {}),
           ...(overrides.maxTokens !== undefined ? { maxTokens: overrides.maxTokens } : {}),
           // Issue #223 AC4: per-call budget reaches the real sampler when no
           // settings override exists (absent-shape preserved — the key stays
@@ -1779,7 +1889,23 @@ export class LlamaEngine implements EngineSurface {
             ? { maxTokens: opts.maxTokens }
             : {}),
           ...(overrides.temperature !== undefined ? { temperature: overrides.temperature } : {}),
+        }).catch(error => {
+          if (error === noEvidence) return null;
+          throw error;
         });
+        if (!result) return abstain();
+        if (short && context) {
+          if (result.cancelled) return abstain(true);
+          const refs = checkedLookup(result.answer, context.cited.length);
+          if (!refs) return abstain();
+          // Reindex against the compact citation array returned on the wire.
+          const cited = context.cited;
+          context.cited = refs.map(n => cited[n - 1]!);
+          context.sources = [...new Set(context.cited.map(row => row.source ?? ''))];
+          result.answer = result.answer.replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, list: string) =>
+            '[' + list.split(',').map(n => refs.indexOf(Number(n)) + 1).join(', ') + ']');
+          opts.streamCallback?.(result.answer);
+        }
         // #364 (E10): dual-report the chars-class estimate AND the real
         // evaluated prompt-token count (sequence tokenMeter delta, template
         // tokens included; null when the backend exposes none). The meter
@@ -1787,7 +1913,7 @@ export class LlamaEngine implements EngineSurface {
         // NUMBERS ONLY — the
         // record never carries prompt text.
         const budgetChannels =
-          SYSTEM_PROMPT + GROUNDED_INSTRUCTION + question + seededTurns.map((turn) => turn.content).join('\n');
+          SYSTEM_PROMPT + GROUNDED_INSTRUCTION + question + (short ? SHORT_SUFFIX : '') + seededTurns.map((turn) => turn.content).join('\n');
         console.info('[RAG] token-budget', {
           profile,
           estimatedPromptTokens: estimateTokens(budgetChannels),
@@ -1994,7 +2120,7 @@ export class LlamaEngine implements EngineSurface {
       configured_embedding_model: configured,
       llm_backend: this.external.active()
         ? this.external.describe()
-        : `llama.cpp (node-llama-cpp) profile=${profile} model=${path.basename(this.modelPathFor(profile))}`,
+        : `llama.cpp (node-llama-cpp) profile=${profile} model=${this.resident?.profile === profile && this.resident.backend.pilot ? PILOT_PROFILES[this.resident.backend.pilot].label : path.basename(this.modelPathFor(profile))}`,
     };
   }
 
@@ -2181,7 +2307,7 @@ export class LlamaEngine implements EngineSurface {
       // Effective generation values follow the profile the NEXT query uses
       // (effectiveProfile() may advance the sticky AUTO latch exactly as
       // modelStatus() does — see the PRR-240 note there).
-      ...this.stub.responseSettings(profileGeneration(this.effectiveProfile())),
+      ...this.stub.responseSettings(this.activeGeneration()),
       'inference.profile': this.profileSetting,
       'inference.profileThresholdGb': this.thresholdGb,
       'inference.threads': this.effectiveThreads(),

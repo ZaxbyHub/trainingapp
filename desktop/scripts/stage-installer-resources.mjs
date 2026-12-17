@@ -43,6 +43,7 @@
  *   node desktop/scripts/stage-installer-resources.mjs [--fixture-models] [--skip-renderer-copy]
  * Exit code non-zero on any failure.
  */
+import { PILOT_PROFILES } from '../main/backend/inference/pilot-profiles.ts';
 import { assertRerankerDigest } from '../main/backend/retrieval/reranker-artifact.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -89,6 +90,21 @@ function fail(message) {
  * sizeBytes is the authority). Exported so the committed specs can pin the
  * consumer contract (root tokenizer files etc.) without executing the script.
  */
+// Select each pilot independently at build time. Existing bundles retain
+// their manifest-selected model IDs until a qualified replacement is staged.
+function generator(tier, legacyId, legacyLabel) {
+  const candidate = PILOT_PROFILES[tier];
+  const key = 'TRAININGAPP_PILOT_' + tier.toUpperCase();
+  const flag = process.env[key] ?? '0';
+  if (flag !== '0' && flag !== '1') throw new Error('Expected 0 or 1 for ' + key);
+  return {
+    group: 'llm-' + tier, files: ['model.gguf'],
+    ...(flag === '1'
+      ? { id: candidate.id, label: candidate.label + ' Q4_K_M', sha256: candidate.sha256 }
+      : { id: legacyId, label: legacyLabel }),
+  };
+}
+
 export const STAGED_MODELS = [
   {
     group: 'embedding',
@@ -121,21 +137,8 @@ export const STAGED_MODELS = [
       'onnx/tokenizer_config.json',
     ],
   },
-  {
-    group: 'llm-quality',
-    id: 'lfm2.5-2.6b',
-    label: 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)',
-    // No image adapter ships: node-llama-cpp has no image support, so only the
-    // text GGUF is staged (#156; 1,674,455,040 bytes).
-    files: ['model.gguf'],
-  },
-  {
-    group: 'llm-fast',
-    id: 'lfm2-1.2b-rag',
-    label: 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)',
-    // Text GGUF only (#156; 730,894,048 bytes).
-    files: ['model.gguf'],
-  },
+  generator('quality', 'lfm2.5-2.6b', 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)'),
+  generator('fast', 'lfm2-1.2b-rag', 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)'),
 ];
 
 /** Renderer-copy exclusion key: model-id directories whose weights must not
@@ -335,6 +338,22 @@ function stageModels() {
         fs.writeFileSync(dst, bytes);
       } else {
         copyFileSyncLoud(src, dst);
+        if (model.sha256) {
+          // A MedGemma GGUF exceeds the single-Buffer limit.
+          const fd = fs.openSync(dst, 'r');
+          const hash = createHash('sha256');
+          const chunk = Buffer.alloc(4 * 1024 * 1024);
+          try {
+            for (;;) {
+              const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+              if (!n) break;
+              hash.update(chunk.subarray(0, n));
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+          if (hash.digest('hex') !== model.sha256) fail('Unexpected pilot GGUF: ' + model.id);
+        }
       }
       staged += 1;
     }
