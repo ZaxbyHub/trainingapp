@@ -221,11 +221,45 @@ describe('desktop generator pilots (#462)', () => {
       onGpuLoadFailure,
       llamaFactory: vi.fn().mockResolvedValueOnce({dispose, generate: vi.fn()}).mockRejectedValue(new Error('allocation')),
     });
-    await expect(engine.startMedical('one')).rejects.toThrow();
+    await expect(engine.startMedical('one')).rejects.toMatchObject({
+      name: 'ModelNotConfiguredError', message: 'Medical training requires MedGemma 2 E4B.',
+    });
     expect(dispose).toHaveBeenCalledOnce();
     expect(engine.residentLoadStatus().state).toBe('idle');
-    await expect(engine.startMedical('two')).rejects.toThrow();
+    await expect(engine.startMedical('two')).rejects.toMatchObject({
+      name: 'ModelNotConfiguredError', message: 'Unable to load the local medical model.',
+    });
     expect(onGpuLoadFailure).not.toHaveBeenCalled();
+    await engine.shutdown();
+  });
+
+  it('invalidates a failed medical swap and reloads Chat after releasing the resident model', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swap-'));
+    roots.push(root);
+    const quality = path.join(root, 'chat.gguf');
+    const medical = path.join(root, 'medical.gguf');
+    for (const file of [quality, medical]) fs.writeFileSync(file, 'fixture');
+    const dispose = vi.fn(async () => {});
+    const llamaFactory = vi.fn()
+      .mockResolvedValueOnce({dispose, generate: async () => ({answer: 'before', cancelled: false})})
+      .mockRejectedValueOnce(new Error('allocation'))
+      .mockResolvedValueOnce({dispose: async () => {}, generate: async () => ({answer: 'after', cancelled: false})});
+    const engine = new LlamaEngine({
+      profile: 'quality', models: {quality, medical}, vulkan: false,
+      freeMemBytes: () => 16 * 1024 ** 3, llamaFactory,
+    });
+    expect((await engine.query('Hello')).answer).toBe('before');
+    expect(engine.residentLoadStatus().state).toBe('ready');
+    await expect(engine.startMedical('study')).rejects.toMatchObject({
+      name: 'ModelNotConfiguredError', message: 'Unable to load the local medical model.',
+    });
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(engine.residentLoadStatus().state).toBe('idle');
+    await expect(engine.query('Hello', {medical: {session: 'study', retrieval: false}})).rejects.toMatchObject({
+      name: 'ModelNotConfiguredError', message: 'Open Medical Training and accept the agreement again.',
+    });
+    expect((await engine.query('Hello')).answer).toBe('after');
+    expect(engine.residentLoadStatus().state).toBe('ready');
     await engine.shutdown();
   });
 

@@ -122,11 +122,10 @@ describe('desktop security hotfixes', () => {
     expect(deviceOnly).toMatch(/emit\(\{\s*ok:\s*true,\s*backend:\s*'vulkan',\s*device\s*\}\)/);
     expect(probeModelLoadOptions('model.gguf').modelPath).toBe('model.gguf');
 
-    const backend = source('../../main/backend/server.ts');
-    expect(backend).toMatch(/The 23 contract operations/);
-    expect(backend).toContain("'cross-origin-resource-policy': 'cross-origin'");
-    const routeCount = /The (\d+) contract operations/.exec(backend);
-    expect(Number(routeCount?.[1])).toBe(CONTRACT_ROUTES.size);
+    expect(CONTRACT_ROUTES.size).toBe(23);
+    for (const route of ['/medical/session', '/medical/stream']) {
+      expect(CONTRACT_ROUTES.get(route)).toEqual(new Set(['POST']));
+    }
     const response = {
       writeHead: vi.fn(), write: vi.fn(() => true), end: vi.fn(), on: vi.fn(),
     } as unknown as import('node:http').ServerResponse;

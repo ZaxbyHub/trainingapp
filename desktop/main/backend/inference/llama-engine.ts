@@ -1794,6 +1794,12 @@ export class LlamaEngine implements EngineSurface {
     }
   }
 
+  private assertLocalChatAvailable(): void {
+    if (this.medicalSession !== null) {
+      throw new ModelNotConfiguredError('End Medical Training before using local Chat.');
+    }
+  }
+
   private medicalPath(session: string): string {
     if (!session || session !== this.medicalSession) {
       throw new ModelNotConfiguredError('Open Medical Training and accept the agreement again.');
@@ -1829,6 +1835,10 @@ export class LlamaEngine implements EngineSurface {
     }
   }
 
+  isMedicalActive(session: string): boolean {
+    return this.medicalSession === session;
+  }
+
   async endMedical(session: string): Promise<void> {
     if (session !== this.medicalSession) return;
     this.medicalSession = null;
@@ -1848,6 +1858,7 @@ export class LlamaEngine implements EngineSurface {
     // inference never waits on local GPU admission or local lifecycle state).
     const medical = opts.medical;
     if (!medical && this.external.active()) return this.queryExternal(question, opts);
+    if (!medical) this.assertLocalChatAvailable();
     // Issue #246 (AC5/AC6): fail fast when paused/stopped, then hold admission
     // until boot validation settles — profile, model and backend identity all
     // resolve POST-verdict so an early /ask and the warmup land in the same
@@ -1944,6 +1955,7 @@ export class LlamaEngine implements EngineSurface {
       this.assertGenerationAlive(generation);
       this.assertQueriesAllowed();
       if (medical) this.medicalPath(medical.session);
+      else this.assertLocalChatAvailable();
       const entry = await this.ensureResident(profile, modelPath, !!medical);
       if (medical) {
         this.medicalPath(medical.session);

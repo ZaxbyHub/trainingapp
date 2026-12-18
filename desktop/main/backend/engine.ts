@@ -469,7 +469,7 @@ export class StubEngine implements EngineSurface {
     if (this.explicitKeys.has('rag_reranking_enabled')) return this.settings.rag_reranking_enabled === true;
     const surfaceDefault = this.retrievalSurface?.rerankDefault;
     if (typeof surfaceDefault === 'boolean') return surfaceDefault;
-    return this.retrievalSurface !== null || DEFAULT_RETRIEVAL_CONFIG.rerankDefault;
+    return DEFAULT_RETRIEVAL_CONFIG.rerankDefault;
   }
 
   /**

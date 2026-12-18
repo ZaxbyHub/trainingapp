@@ -138,6 +138,7 @@ describe('C15 leg 2: the b4 stub engine query path keeps the retrieved row under
     const { engine, backend } = makeEngine();
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [{ text: 'RETRIEVED-EVIDENCE-ROW marker', source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
     } as never);
     const result = await engine.query('q'.repeat(200), { history: sixCjkTurns() });

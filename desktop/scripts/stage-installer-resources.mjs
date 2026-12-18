@@ -409,6 +409,7 @@ function stageDocs() {
   // #156 adds the full verbatim LFM Open License v1.0 text (both bundled LLM
   // tiers are LFM-licensed; the summary alone is not the license).
   const docsFiles = ['docs/licenses.md', 'docs/licenses/LFM-OPEN-LICENSE-v1.0.txt'];
+  if (includeMedical === '1') docsFiles.push('docs/licenses/MedGemma/Notice.txt');
   for (const rel of docsFiles) {
     const src = path.join(repoRoot, ...rel.split('/'));
     if (!fs.existsSync(src)) {

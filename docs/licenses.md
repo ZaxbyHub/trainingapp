@@ -10,11 +10,16 @@ show the wizard's "unavailable" fallback.
 
 ### Optional local evaluation model
 
-Medical Training uses MedGemma 2 E4B IT Q4_K_M when installed. The default
-installer excludes these weights. The optional local staging flag and the
-in-app training acknowledgment do not grant redistribution rights. Review
-the source artifact terms and include all applicable notices before distributing
-a build containing this model.
+Medical Training optionally loads [MedGemma 2 E4B IT Q4_K_M](https://huggingface.co/ggml-org/medgemma-2-E4B-it-GGUF/tree/4f44cb925ca052cb7152d759c0edfcfea68a6116).
+The default installer excludes these weights. Optional builds stage
+`docs/licenses/MedGemma/Notice.txt`. Review the [Health AI Developer
+Foundations Terms of Use](https://developers.google.com/health-ai-developer-foundations/terms)
+before distributing any such build, including the agreement, use restrictions
+and notice requirements. The training acknowledgment covers classroom use only.
+
+[Voltron 1.4 Mini](https://huggingface.co/Akahsizrr/voltron-1.4-mini-GGUF/tree/4b4c07641a69f1dd5de409a91bb488f66a86cd32)
+was an evaluation candidate. The pinned model metadata labels its license
+`other`. Neither the standard nor the medical build stages Voltron weights.
 
 Model-selection decisions live in the ADRs: ADR-0001
 (embedding + reranker) and ADR-0002 (LLM Quality/Fast

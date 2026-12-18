@@ -500,6 +500,7 @@ export interface EngineSurface {
    */
   preflight?(): Promise<void>;
   startMedical?(session: string): Promise<void>;
+  isMedicalActive?(session: string): boolean;
   endMedical?(session: string): Promise<void>;
   /**
    * B9 (issue #67): launch-time model presence for GET /status/models.

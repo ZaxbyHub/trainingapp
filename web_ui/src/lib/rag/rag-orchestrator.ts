@@ -933,12 +933,15 @@ export class RAGOrchestrator {
 
 // Reserve the UTF-8 byte fallback for dense scripts. The browser has no
 // shared loaded tokenizer and rare Han may cost three tokens per character.
-const CJK_RANGE = /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\ud800-\udfff\uf900-\ufaff\uff66-\uff9f]/;
+const CJK_RANGE = /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]/;
+const REPLACEMENT_OR_SURROGATE = /[\ud800-\udfff\ufffd]/;
 
 function budgetUnits(text: string): number {
   let units = 0;
   for (const char of text) {
-    units += CJK_RANGE.test(char) ? (char.length === 2 ? 4 : 3) * CHARS_PER_TOKEN : 1;
+    if (char.length === 2) units += 4 * CHARS_PER_TOKEN;
+    else if (REPLACEMENT_OR_SURROGATE.test(char)) units += 3 * CHARS_PER_TOKEN;
+    else units += CJK_RANGE.test(char) ? 3 * CHARS_PER_TOKEN : 1;
   }
   return units;
 }
@@ -964,7 +967,7 @@ function fitPrefix(text: string, limit: number): string {
     if (units > limit) break;
     end += char.length;
   }
-  return text.slice(0, end);
+  return text.slice(0, end).replace(/[\ud800-\udfff]/gu, '\ufffd');
 }
 
 function estimateTokens(text: string, charsPerToken: number): number {

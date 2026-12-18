@@ -24,6 +24,7 @@
 import { StoreUnavailableError, type StoreHandle } from '../store/sqlite-store.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import { applyRecencyPrior, precedenceWinner, type PackClaim } from './recency.js';
+import { DEFAULT_RETRIEVAL_CONFIG } from './config.js';
 import { normalizeForSearch } from '../ingest/normalize.js';
 
 /** One retrieved chunk with its final score (fused RRF*recency, or reranker). */
@@ -107,7 +108,7 @@ export interface RetrievalSurface {
    * settings-wiring-honesty: the rerank choice this surface was configured
    * with (desktop default hybrid, explicit env true opts in) — the value a query
    * follows when the user has not explicitly set rag_reranking_enabled.
-   * Optional: engines treat a custom surface without it as rerank-on.
+   * Optional. Custom surfaces inherit the shared hybrid default.
    */
   readonly rerankDefault?: boolean;
 }
@@ -426,7 +427,7 @@ export function createRetrievalSurface(options: {
   };
 }): RetrievalSurface {
   const config = options.config ?? {};
-  const rerankDefault = config.rerank !== false && (config.rerankDefault ?? true);
+  const rerankDefault = config.rerank !== false && (config.rerankDefault ?? DEFAULT_RETRIEVAL_CONFIG.rerankDefault);
   const effectiveReranker =
     config.rerank === false ? null : (options.reranker ?? null);
   let rerankerWarned = false;

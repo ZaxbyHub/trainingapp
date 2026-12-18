@@ -17,7 +17,7 @@ node scripts/build-installer-manifest.mjs --stage-dir installer-resources --out 
 npx electron-builder --win dir --x64
 ```
 
-The renderer preparation flag skips a browser asset. Desktop staging includes the desktop reranker. Confirm all three GGUF groups in the manifest before continuing.
+This internal desktop test used `--no-reranker` to skip the browser reranker weights. Desktop staging independently supplies Ettin to the desktop backend. Omit this flag when preparing a standalone production web build. Confirm all three GGUF groups in the manifest before continuing.
 
 For this build, save the following as internal.iss in a separate empty working directory. Pass the absolute win-unpacked directory as SourceRoot to the Inno Setup 7 compiler, for example from desktop using `ISCC.exe "/DSourceRoot=$PWD\desktop-release\win-unpacked" C:\temp\internal.iss`. The identifiers below belong to this exact test build. Change them before testing other revisions.
 

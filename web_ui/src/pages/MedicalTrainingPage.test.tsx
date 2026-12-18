@@ -22,6 +22,8 @@ it('waits for agreement, isolates history and resets search and consent on re-en
   expect(fetcher).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('I agree and understand'));
   const box = await screen.findByRole('textbox');
+  expect(fetcher.mock.calls[0]![1].method).toBe('POST');
+  expect(JSON.parse(String(fetcher.mock.calls[0]![1].body))).toEqual({action: 'start', agreed: true});
   const search = screen.getByRole('checkbox');
   expect(search).not.toBeChecked();
   for (const retrieval of [false, true]) {

@@ -8,8 +8,10 @@ import { join } from 'node:path';
 
 const [, , modelDir, device = 'cpu'] = process.argv;
 if (!modelDir || !['cpu', 'vulkan'].includes(device)) throw Error('Supply MODEL_ROOT [cpu|vulkan]');
-for (const profile of ['quality']) {
-  const policy = PILOT_PROFILES[profile];
+// Only the dedicated MedGemma workflow ships as an optional pilot.
+{
+  const profile = 'quality';
+  const policy = PILOT_PROFILES.quality;
   const hash = createHash('sha256');
   for await (const part of createReadStream(join(modelDir, policy.id, 'model.gguf'))) hash.update(part);
   assert.equal(hash.digest('hex'), policy.sha256);

@@ -12,6 +12,15 @@ describe('CJK prompt reservations (#413)', () => {
     expect(turns[0]!.content.length).toBeLessThanOrEqual(101);
     expect(turns[0]!.content).not.toMatch(/[\ud800-\udbff]$/);
   });
+  it.each(['𠀋', '😀', '\ud800', '\udfff'])('reserves byte fallback for %j without splitting history', glyph => {
+    const cost = new TextEncoder().encode(glyph).length;
+    const expected = glyph.length === 2 ? glyph : '\ufffd';
+    const turns = [{ role: 'user' as const, content: glyph + glyph }];
+    expect(capHistoryToBudget(turns, cost + 1)[0]!.content).toBe(expected);
+    expect(capHistoryToBudget(turns, cost - 1)[0]!.content).toBe('');
+    expect(fitContextRows([{text:glyph}], 6 + cost * 4)).toHaveLength(1);
+    expect(fitContextRows([{text:glyph}], 5 + cost * 4)).toHaveLength(0);
+  });
   it('includes labels and separators and drops whole oversized rows', () => {
     const rows = [{text:'漢'.repeat(2000)}, {text:'next'}];
     expect(fitContextRows(rows, 24005)).toEqual([rows[1]]);

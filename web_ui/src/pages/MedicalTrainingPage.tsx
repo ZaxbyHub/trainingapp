@@ -136,7 +136,7 @@ export function MedicalTrainingPage({ onExit }: { onExit: () => void }) {
           <li>Never enter patient identifiers, personal health information or real patient records.</li>
           <li>For a real medical concern, consult a qualified clinician. For an emergency, contact emergency services.</li>
         </ul>
-        <p>Starting a session replaces the current local model. Document search starts off. Messages stay in this tab and are cleared when you leave.</p>
+        <p>Starting a session replaces the current local model. Document search starts off. After 15 minutes without a request, reopen Medical Training and agree again. Messages stay in this tab and are cleared when you leave.</p>
         {error && <p role="alert">{error}</p>}
         <Button variant="primary" disabled={!session} loading={loading} onClick={agree}>
           {loading ? 'Loading MedGemma…' : 'I agree and understand'}

@@ -123,6 +123,10 @@ export interface BackendServerOptions {
   onSettingsSectionEntry?: (section: { patch: Record<string, unknown> }) => void;
 }
 
+export const MEDICAL_IDLE_MS = 15 * 60_000;
+
+class MedicalSessionConflict extends Error {}
+
 function medicalRules(question: string): string[] {
   const rules = classifyTopic(question).matchedRules;
   if (/\b(?:real|actual|my|our) patient\b|\bmy (?:child|baby|son|daughter|spouse|wife|husband|parent)\b|\b(?:go to|take .{1,30} to) (?:the )?(?:er|emergency room|hospital)\b/i.test(question)) {
@@ -729,8 +733,29 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
   const allowedOrigins = opts.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS;
   const settingsCommitMutex = opts.settingsCommitMutex ?? (opts.engine === undefined ? createSettingsCommitMutex() : settingsCommitMutexFor(opts.engine));
 
-  let trainingSession: string | undefined;
-  return http.createServer((req, res) => {
+  type TrainingSession = { id: string; streams: number; timer?: NodeJS.Timeout };
+  let trainingSession: TrainingSession | undefined;
+  let closed = false;
+  const forgetSession = () => {
+    clearTimeout(trainingSession?.timer);
+    trainingSession = undefined;
+  };
+  const releaseSession = async (id: string) => {
+    if (trainingSession?.id === id) forgetSession();
+    await opts.engine?.endMedical?.(id);
+  };
+  const reconcileSession = () => {
+    // Memory pressure can end a session independently of an HTTP request.
+    if (trainingSession && opts.engine?.isMedicalActive?.(trainingSession.id) === false) forgetSession();
+  };
+  const armExpiry = (session: TrainingSession) => {
+    if (session !== trainingSession || session.streams > 0) return;
+    session.timer = setTimeout(() => {
+      if (session === trainingSession && !session.streams) void releaseSession(session.id).catch(() => {});
+    }, MEDICAL_IDLE_MS);
+    session.timer.unref();
+  };
+  const server = http.createServer((req, res) => {
     // Guard adapter: the guard REQUIRES an absolute url (a bare path fails
     // closed) and case-insensitive header lookup (Headers folds case).
     const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : '127.0.0.1';
@@ -801,6 +826,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
     }
 
     void (async () => {
+      let activeStream: TrainingSession | undefined;
       try {
         switch (`${req.method} ${routePath}`) {
           case 'GET /health':
@@ -829,8 +855,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
             let input: { action?: unknown; agreed?: unknown; session?: unknown } | null = null;
             try { input = JSON.parse(body?.toString('utf8') ?? ''); } catch { /* reject below */ }
             if (input?.action === 'end' && typeof input.session === 'string') {
-              if (trainingSession === input.session) trainingSession = undefined;
-              await engine.endMedical(input.session);
+              await releaseSession(input.session);
               sendJson(res, 200, { ended: true }, cors);
               return;
             }
@@ -839,20 +864,20 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               return;
             }
             const id = randomUUID();
-            const release = async () => {
-              if (trainingSession === id) trainingSession = undefined;
-              await engine.endMedical?.(id);
-            };
+            const release = () => releaseSession(id);
             res.once('close', () => { if (!res.writableEnded) void release().catch(() => {}); });
             try {
               await runGeneration(async () => {
                 // A cancelled queued request must not revoke a live session.
-                if (res.destroyed) return;
-                trainingSession = undefined;
+                if (closed || res.destroyed) return;
+                forgetSession();
                 await engine.startMedical!(id);
-                if (!res.destroyed) trainingSession = id;
+                if (!closed && !res.destroyed) {
+                  trainingSession = { id, streams: 0 };
+                  armExpiry(trainingSession);
+                }
               });
-              if (res.destroyed || trainingSession !== id) {
+              if (res.destroyed || trainingSession?.id !== id) {
                 await release();
                 if (!res.destroyed) sendJson(res, 409, { detail: 'Training session replaced.' }, cors);
                 return;
@@ -879,13 +904,17 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               return;
             }
             let medical: { session: string; retrieval: boolean } | undefined;
+            reconcileSession();
             if (path === '/medical/stream') {
               const input = JSON.parse(body.toString('utf8'));
-              if (!trainingSession || input.session !== trainingSession || parsed.value.pinned_slide !== undefined) {
+              if (!trainingSession || input.session !== trainingSession.id || parsed.value.pinned_slide !== undefined) {
                 sendJson(res, 403, { detail: 'Reopen Medical Training and agree before continuing.' }, cors);
                 return;
               }
-              medical = { session: trainingSession, retrieval: input.retrieval === true };
+              activeStream = trainingSession;
+              activeStream.streams++;
+              clearTimeout(activeStream.timer);
+              medical = { session: trainingSession.id, retrieval: input.retrieval === true };
             }
             const classification = classifyTopic(parsed.value.question);
             if (medical) {
@@ -908,6 +937,13 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               }
               return;
             }
+            const checkChatAdmission = () => {
+              reconcileSession();
+              if (!medical && trainingSession && engine.externalSnapshot?.()['external.enabled'] !== true) {
+                throw new MedicalSessionConflict('End Medical Training before using local Chat.');
+              }
+            };
+            checkChatAdmission();
             const pinnedOptions = (): { pinnedSlide?: PinnedSlideEvidence } => {
               const pin = parsed.value.pinned_slide;
               if (pin === undefined) return {};
@@ -928,13 +964,14 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               }
               let result;
               try {
-                result = await runGeneration(() =>
-                  engine.query(parsed.value.question, {
+                result = await runGeneration(() => {
+                  checkChatAdmission();
+                  return engine.query(parsed.value.question, {
                     nResults: parsed.value.n_results,
                     history: parsed.value.history,
                     ...pinnedOptions(),
-                  }),
-                );
+                  });
+                });
               } catch (err) {
                 // B4 (issue #62): no staged model is the contract's 503
                 // "engine not initialized" response with a load diagnostic.
@@ -988,8 +1025,9 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                 const hasPin = parsed.value.pinned_slide !== undefined;
                 if (!hasPin && !medical) await engine.preflight?.();
                 await runGeneration(async () => {
+                  checkChatAdmission();
                   if (medical && res.destroyed) return;
-                  if (medical && trainingSession !== medical.session) {
+                  if (medical && trainingSession?.id !== medical.session) {
                     sendJson(res, 403, { detail: 'Training session ended.' }, cors);
                     return;
                   }
@@ -1494,7 +1532,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
         if (!res.headersSent) {
           if (err instanceof StoreUnavailableError) {
             sendJson(res, 503, { detail: err.message }, cors);
-          } else if (err instanceof PinnedSlideUnavailableError) {
+          } else if (err instanceof PinnedSlideUnavailableError || err instanceof MedicalSessionConflict) {
             sendJson(res, 409, { detail: err.message }, cors);
           } else {
             sendJson(res, 500, { detail: 'An internal error occurred' }, cors);
@@ -1502,9 +1540,19 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
         } else {
           res.destroy();
         }
+      } finally {
+        if (activeStream) {
+          activeStream.streams--;
+          armExpiry(activeStream);
+        }
       }
     })();
   });
+  server.once('close', () => {
+    closed = true;
+    if (trainingSession) void releaseSession(trainingSession.id).catch(() => {});
+  });
+  return server;
 }
 
 /** Bind a server to 127.0.0.1 on an OS-assigned random free port. */

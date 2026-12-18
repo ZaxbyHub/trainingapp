@@ -137,9 +137,20 @@ profile auto-selection.
 Standard desktop Fast uses LFM2-1.2B-RAG and Quality uses LFM2.5-2.6B.
 Medical Training is a separate desktop tab backed by local MedGemma 2 E4B.
 Each visit requires accepting a training-only agreement. Never enter patient
-records or use answers for patient care. Clinical refusal rules remain active.
-The session is temporary. Leaving clears the conversation and unloads MedGemma.
-Standard Chat loads its configured model on its next request.
+records or use answers for patient care. The token-protected start route
+requires the client to send `agreed: true`. This acknowledgment is temporary.
+It creates no durable consent record and cannot prove who clicked the button.
+
+Standard Chat and Medical Training share the clinical refusal classifier.
+Only `/medical/stream` adds the real-case rules for patient, family and ER
+questions and filters history with those rules. These checks are heuristic.
+
+Leaving clears the conversation and unloads MedGemma. The server also ends
+the session after 15 idle minutes, including when a start response was lost.
+The clock pauses during medical streams. Reopen the tab and agree again
+after expiry. While the session is open, local Chat generation returns HTTP
+409 with instructions to end Medical Training first. External Chat can
+continue. Standard Chat loads its local model on its next local request.
 
 Document search starts off. Enabling it searches all indexed local uploads
 and packs. Switching it resets context. External providers, pinned slides
@@ -154,7 +165,9 @@ Only distribute assets after reviewing the applicable terms and notices.
 
 Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT vulkan`
 (or `cpu`) to verify the [pinned digest](main/backend/inference/pilot-profiles.ts)
-and exercise synthetic lookups and a quiz. MedGemma uses its embedded template
+and exercise synthetic lookups and a quiz. This smoke test covers only
+MedGemma. It does not exercise Voltron or either standard LFM profile.
+MedGemma uses its embedded template
 with reasoning off, temperature 1, top-p .95, top-k 64, min-p 0 and no repeat
 penalty. Short lookups use greedy decoding and 64 tokens. Only valid numbered
 references survive, with no guarantee of semantic support (#441). Standalone
