@@ -31,6 +31,16 @@ type DoneCallback = (data: {
   abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
   /** True when retrieval ran keyword-only (F4). */
   retrievalDegraded?: boolean;
+  /** #440: actual retrieval mode for this answer. */
+  retrievalMode?: 'hybrid' | 'keyword-only';
+  /** #440: first degradation cause (null when healthy). */
+  degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
+  /** #440: true iff degraded and retryable. */
+  retryAvailable?: boolean;
+  /** #440: bounded synthetic per-answer request id. */
+  requestId?: string;
+  /** #440: per-stage readiness/timing; `total` is the finite total. */
+  stageTimings?: { total?: number };
   /** Number of context chunks dropped to fit the token budget (F11). */
   contextTrimmed?: number;
   /** Issue #365 (WI4): set when the answer is a safety-branch refusal. */
@@ -194,6 +204,16 @@ export class TokenStreamManager {
     abstain?: boolean;
     abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
     retrievalDegraded?: boolean;
+    /** #440: actual retrieval mode for this answer. */
+    retrievalMode?: 'hybrid' | 'keyword-only';
+    /** #440: first degradation cause (null when healthy). */
+    degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
+    /** #440: true iff degraded and retryable. */
+    retryAvailable?: boolean;
+    /** #440: bounded synthetic per-answer request id. */
+    requestId?: string;
+    /** #440: per-stage readiness/timing; `total` is the finite total. */
+    stageTimings?: { total?: number };
     contextTrimmed?: number;
     /** Issue #365 (WI4): safety-branch refusal metadata (see DoneCallback). */
     safety?: SafetyTurnMetadata;

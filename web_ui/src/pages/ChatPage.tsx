@@ -713,6 +713,11 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
           abstain: data.abstain,
           abstainReason: data.abstainReason,
           retrievalDegraded: data.retrievalDegraded,
+          retrievalMode: data.retrievalMode,
+          degradationCause: data.degradationCause,
+          retryAvailable: data.retryAvailable,
+          requestId: data.requestId,
+          stageTimings: data.stageTimings,
           // #365 (WI4): safety-branch metadata - persisted so a reload still
           // renders the safety notice (and suppresses badge/copy/citations).
           safety: data.safety,
@@ -983,6 +988,11 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
                   abstain: event.data.abstain,
                   abstainReason: event.data.abstainReason,
                   retrievalDegraded: event.data.retrievalDegraded,
+                  retrievalMode: event.data.retrievalMode,
+                  degradationCause: event.data.degradationCause,
+                  retryAvailable: event.data.retryAvailable,
+                  requestId: event.data.requestId,
+                  stageTimings: event.data.stageTimings,
                   contextTrimmed: event.data.contextTrimmed,
                   contextLength: fullAnswer.length,
                   inferenceTime: Date.now() - startTime,
