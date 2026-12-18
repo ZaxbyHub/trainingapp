@@ -124,6 +124,74 @@ paths:
             "network" | "auth" | "model" | "timeout" | "server" | "other"}.
         "503":
           description: Engine not initialized / no LLM backend (detail carries the model-load diagnostic when available)
+  /medical/session:
+    x-desktop-only: true
+    post:
+      tags: [ask]
+      operationId: medicalTrainingSession
+      summary: Start or end an ephemeral desktop-only local training session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [action, agreed]
+                  properties:
+                    action: { type: string, enum: [start] }
+                    agreed: { type: boolean, enum: [true] }
+                - type: object
+                  required: [action, session]
+                  properties:
+                    action: { type: string, enum: [end] }
+                    session: { type: string }
+      responses:
+        "200":
+          description: Session identifier after model admission or end confirmation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session: { type: string }
+                  ended: { type: boolean }
+        "403":
+          description: Explicit agreement required
+        "409":
+          description: Session superseded
+        "503":
+          description: Local medical model unavailable
+  /medical/stream:
+    x-desktop-only: true
+    post:
+      tags: [ask]
+      operationId: medicalTrainingStream
+      summary: Stream a local MedGemma answer in an agreed desktop session
+      description: Same SSE events as /ask/stream. Pinned slides are not accepted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/QuestionRequest"
+                - type: object
+                  required: [session]
+                  properties:
+                    session: { type: string }
+                    retrieval: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Training SSE events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/StreamEvent"
+        "403":
+          description: Invalid or expired agreement, or pinned slide supplied
+        "503":
+          description: Desktop model unavailable
   /ask/stream:
     post:
       tags: [ask]
@@ -780,6 +848,9 @@ components:
                   type: boolean
                 path:
                   type: string
+                loadedModel:
+                  type: string
+                  description: Display name of the verified resident pilot, omitted for unloaded or legacy tiers.
             fast:
               type: object
               required: [present]
@@ -788,6 +859,9 @@ components:
                   type: boolean
                 path:
                   type: string
+                loadedModel:
+                  type: string
+                  description: Display name of the verified resident pilot, omitted for unloaded or legacy tiers.
     HealthResponse:
       type: object
       required: [status, engine_ready]

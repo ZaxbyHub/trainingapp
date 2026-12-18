@@ -19,7 +19,7 @@ import { createLoopbackGuard } from '../../main/security/loopback-guard';
 import { openStore, type StoreHandle } from '../../main/backend/store/sqlite-store';
 import { HashEmbedder } from '../../main/backend/ingest/embedder';
 import { createRetrievalSurface } from '../../main/backend/retrieval/hybrid';
-import { CALIBRATED_RELEVANCE_FLOOR } from '../../main/backend/retrieval/config';
+import { CALIBRATED_RELEVANCE_FLOOR, CALIBRATED_HYBRID_FLOOR } from '../../main/backend/retrieval/config';
 import { assembleLearnResults } from '../../main/backend/learn';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -64,7 +64,7 @@ interface Fixture {
   dbPath: string;
 }
 
-async function startServer(withAssembler: boolean): Promise<Fixture> {
+async function startServer(withAssembler: boolean, mode: 'ettin' | 'hybrid' | 'failure' = 'ettin'): Promise<Fixture> {
   const dir = makeTempDir('d6-learn-server-');
   const dbPath = path.join(dir, 'store.db');
   const store = openStore({ dbPath, dims: DIMS, repoRoot: REPO_ROOT });
@@ -87,6 +87,13 @@ async function startServer(withAssembler: boolean): Promise<Fixture> {
 
   // Hybrid retrieval needs both legs: vec0 embeddings AND the FTS index rows.
   const vectors = await embedder.embed([SLIDE_TEXT, `${MARKER_TOKEN} unrelated body`, POLICY_TEXT]);
+  if (mode !== 'ettin') {
+    // Controlled unit vectors: both supporting rows match the query.
+    const [query] = await embedder.embed([MARKER_TOKEN]);
+    vectors[0] = query!;
+    vectors[1] = query!.map(v => -v);
+    vectors[2] = query!;
+  }
   seed('INSERT INTO embeddings (chunk_id, embedding) VALUES (?, ?)', 'ch-slide', JSON.stringify(vectors[0]));
   seed('INSERT INTO embeddings (chunk_id, embedding) VALUES (?, ?)', 'ch-slide-b', JSON.stringify(vectors[1]));
   seed('INSERT INTO embeddings (chunk_id, embedding) VALUES (?, ?)', 'ch-policy', JSON.stringify(vectors[2]));
@@ -94,10 +101,6 @@ async function startServer(withAssembler: boolean): Promise<Fixture> {
   seed("INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)", 'ch-slide-b', `${MARKER_TOKEN} unrelated body`);
   seed("INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)", 'ch-policy', POLICY_TEXT);
 
-  // C5 (issue #72): attach a floor-passing reranker so the surface is on
-// the calibrated-floor (rerank) path — the production default — keeping
-// the evidence floor-qualified (grounding 'grounded') and the D6 learn
-// flow unsuppressed.
   const surface = createRetrievalSurface({
     store,
     embedder,
@@ -107,14 +110,16 @@ async function startServer(withAssembler: boolean): Promise<Fixture> {
     // the "unrelated body" slide chunk scores below the floor and drops,
     // exactly the ranking the fused-only pipeline produced pre-C5.
     reranker: {
-      score: async (_q: string, texts: string[]) =>
-        texts.map((t, i) =>
+      score: async (_q: string, texts: string[]) => {
+        if (mode === 'failure') throw new Error('scorer unavailable');
+        return texts.map((t) =>
           t.includes('unrelated body')
             ? 0.1
-            : (t.includes('policy') ? 0.9 : 0.8) - i * 0.001,
-        ),
+            : t.includes('policy') ? 1 : CALIBRATED_RELEVANCE_FLOOR,
+        );
+      },
     },
-    config: { relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
+    config: { rerankDefault: mode !== 'hybrid', hybridFloor: CALIBRATED_HYBRID_FLOOR, relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
   });
 
   const engine = new StubEngine();
@@ -160,12 +165,13 @@ afterEach(() => {
 });
 
 describe('d6 /ask learn emission (issue #82)', () => {
-  it('emits learn[] on /ask from the attached assembler and never serializes cited', async () => {
-    const fixture = await startServer(true);
+  it.each(['ettin','hybrid','failure'] as const)('%s emits learn[] on /ask from the attached assembler and never serializes cited', async (mode) => {
+    const fixture = await startServer(true, mode);
     servers.push(fixture.server);
     const { status, body } = await postJson(fixture.port, '/ask', { question: MARKER_TOKEN });
     expect(status).toBe(200);
     const payload = body as Record<string, unknown>;
+    expect(payload.grounding).toBe('grounded');
     expect(Array.isArray(payload.learn)).toBe(true);
     const learn = payload.learn as Array<{ slide_id: string; reason: string }>;
     expect(learn.length).toBeGreaterThan(0);
@@ -178,8 +184,8 @@ describe('d6 /ask learn emission (issue #82)', () => {
     expect(payload.cited).toBeUndefined();
   }, 30000);
 
-  it('emits learn[] on the /ask/stream terminal done event', async () => {
-    const fixture = await startServer(true);
+  it.each(['ettin','hybrid','failure'] as const)('%s emits learn[] on the /ask/stream terminal done event', async (mode) => {
+    const fixture = await startServer(true, mode);
     servers.push(fixture.server);
     const response = await fetch(`http://127.0.0.1:${fixture.port}/ask/stream`, {
       method: 'POST',
@@ -194,7 +200,7 @@ describe('d6 /ask learn emission (issue #82)', () => {
       .filter((frame) => frame.startsWith('data:'));
     const payloads = frames.map((frame) => JSON.parse(frame.slice(5).trim()) as Record<string, unknown>);
     const done = payloads.find((p) => p.done === true);
-    expect(done).toBeDefined();
+    expect(done?.grounding).toBe('grounded');
     const learn = done?.learn as Array<{ slide_id: string }>;
     expect(Array.isArray(learn)).toBe(true);
     expect(learn.map((entry) => entry.slide_id)).toContain('5rN4PvXJM5d');

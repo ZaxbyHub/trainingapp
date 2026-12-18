@@ -611,18 +611,7 @@ export class NodeBackendHost implements BackendHost {
   };
 
   /**
-   * issue #155: which model the probe loads. The FAST profile's GGUF: the probe
-   * validates the BACKEND, the backend behaves identically for both profiles,
-   * and loading the 1,674,455,040-byte quality GGUF (lfm2.5-2.6b, #156) to
-   * answer a question the 730,894,048-byte fast GGUF (lfm2-1.2b-rag) answers
-   * identically would make first boot needlessly slow.
-   *
-   * PR #159 review PRR-029 (figures re-based by #156): each LFM profile ships
-   * exactly ONE file — the text model.gguf; no image adapter is staged because
-   * node-llama-cpp has no image support — so there is no profile-total vs
-   * single-file distinction any more. The probe loads the GGUF alone
-   * (`process.argv[2]` is a single path), matching the sibling comment in
-   * gpu-probe-child.ts.
+   * Probe the configured Fast model. Quality needs separate memory admission.
    */
   /**
    * issue #155: OWN PROPERTY, not a prototype method. TypeScript's `private` is
@@ -770,9 +759,12 @@ export class NodeBackendHost implements BackendHost {
     this.rssBaselineBytes = process.memoryUsage().rss;
     this.telemetry = createMemoryTelemetry({ rssProvider: this.rssFor });
     this.monitor = createPressureMonitor({
-      pressureThresholdGb: memoryConfig.pressureThresholdGb,
+      pressureThresholdGb: envOverrideInForce(env.TRAININGAPP_MEMORY_PRESSURE_THRESHOLD_GB)
+        ? memoryConfig.pressureThresholdGb
+        : this.engine.profileThresholdGb ?? memoryConfig.pressureThresholdGb,
       pressureSustainedMs: memoryConfig.pressureSustainedMs,
       recoverySustainedMs: memoryConfig.recoverySustainedMs,
+      recoveryReserveGb: () => this.engine.recoveryReserveGb ?? 0,
     });
     // Issue #280 (C4): the pressure threshold live-follows an accepted
     // inference.profileThresholdGb settings change (B4's inference knob and
@@ -1178,7 +1170,7 @@ export class NodeBackendHost implements BackendHost {
             // a deterministic test fixture, never set in production.
             if (this.config.env?.TRAININGAPP_DESKTOP_RERANKER_STUB === '1' && this.reranker === null) {
               this.reranker = {
-                score: async (_query: string, texts: string[]) => texts.map(() => 0.9),
+                score: async (_query: string, texts: string[]) => texts.map(() => 1),
               };
             }
             // B7: attach the hybrid retrieval surface AFTER the document
@@ -1187,7 +1179,10 @@ export class NodeBackendHost implements BackendHost {
               store: () => this.store,
               embedder: this.embedder,
               reranker: this.reranker,
-              config: retrievalConfig,
+              // The deterministic hash fixture has no semantic distance.
+              config: this.embedder.modelId === 'hash'
+                ? { ...retrievalConfig, hybridFloor: 0, rerankDefault: retrievalConfig.rerank }
+                : retrievalConfig,
             });
             if (typeof this.engine.attachRetrievalSurface === 'function') {
               this.engine.attachRetrievalSurface(this.retrieval);

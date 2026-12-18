@@ -132,6 +132,58 @@ The node-mode default engine is `LlamaEngine`
 choice is recorded as an assumption, confirmed by ADR-0003), with Quality/Fast
 profile auto-selection.
 
+### Medical Training (#462)
+
+Standard desktop Fast uses LFM2-1.2B-RAG and Quality uses LFM2.5-2.6B.
+Medical Training is a separate desktop tab backed by local MedGemma 2 E4B.
+Each visit requires accepting a training-only agreement. Never enter patient
+records or use answers for patient care. The token-protected start route
+requires the client to send `agreed: true`. This acknowledgment is temporary.
+It creates no durable consent record and cannot prove who clicked the button.
+
+Standard Chat and Medical Training share the clinical refusal classifier.
+Only `/medical/stream` adds the real-case rules for patient, family and ER
+questions and filters history with those rules. These checks are heuristic.
+
+Leaving clears the conversation and unloads MedGemma. The server also ends
+the session after 15 idle minutes, including when a start response was lost.
+The clock pauses during medical streams. Reopen the tab and agree again
+after expiry. While the session is open, local Chat generation returns HTTP
+409 with instructions to end Medical Training first. External Chat can
+continue. Standard Chat loads its local model on its next local request.
+
+Document search starts off. Enabling it searches all indexed local uploads
+and packs. Switching it resets context. External providers, pinned slides
+and standard chat history are excluded from medical sessions.
+
+Place `medgemma-2-e4b-it/model.gguf` under the development model root alongside
+both LFM folders. To stage all three from repo-root models for local evaluation,
+set `TRAININGAPP_INCLUDE_MEDICAL=1` and rebuild the installer manifest.
+The optional group is `llm-medical`. The two old pilot flags are retired.
+Rebuild legacy Quality-pilot bundles to restore the absent LFM Quality file.
+Only distribute assets after reviewing the applicable terms and notices.
+
+Run `npm run compile` then `node scripts/check-generator-pilots.mjs MODEL_ROOT vulkan`
+(or `cpu`) to verify the [pinned digest](main/backend/inference/pilot-profiles.ts)
+and exercise synthetic lookups and a quiz. This smoke test covers only
+MedGemma. It does not exercise Voltron or either standard LFM profile.
+MedGemma uses its embedded template
+with reasoning off, temperature 1, top-p .95, top-k 64, min-p 0 and no repeat
+penalty. Short lookups use greedy decoding and 64 tokens. Only valid numbered
+references survive, with no guarantee of semantic support (#441). Standalone
+four-option letter-only quizzes use constrained decoding without passages.
+When evidence is retrieved the model may abstain. Explicit sampling settings still win. Training use only.
+
+Medical cold loading requires at least 10 GiB free RAM. Sustained memory
+pressure ends the session. Reopen and agree again when memory is available.
+
+DOCX imports preserve table positions and blank cells. Word header rows and
+unmarked check matrices can supply column labels. Existing indexes require a
+fresh build from source to gain these labels. Re-uploading identical bytes
+alone is deduplicated. Rebuild any affected prebuilt packs separately.
+
+### Existing desktop profiles
+
 - **Profiles**: `auto` (default) picks Quality when free RAM >=
   `inference.profileThresholdGb` (default 6 GiB, inclusive) and the GPU probe finds a
   working device; CPU-only machines select Fast (#156). Quality model:
@@ -518,26 +570,29 @@ Design decisions are frozen in ADR-0006 (`docs/adr/0006-profile-model.md`).
 
 `POST /search` and the retrieval step inside `/ask` + `/ask/stream` run the
 hybrid pipeline in `main/backend/retrieval/`: sqlite-vec top-K UNION FTS5
-top-K -> Reciprocal Rank Fusion (1/(rrfK + rank + 1), dedup by chunk id) ->
-`recencyWeight()` hook (inert until C4/#71) -> the ettin-reranker-32m-v1
-cross-encoder over the fused window IN A DEDICATED WORKER THREAD (never the
-main/event-loop thread) -> the calibrated relevance floor (ADR-0007) -> topK.
+top-K -> Reciprocal Rank Fusion -> pack precedence and recency -> evidence
+filtering -> topK. Desktop uses hybrid by default. The optional trained
+Ettin scorer runs in a dedicated worker. See ADR-0007 for the split and
+its limitations. The filters measure relevance, not claim support.
 
-- **Config keys** (env-resolved, mirroring the browser `balanced` preset;
-  invalid or out-of-range values fall back per key):
-  `TRAININGAPP_RETRIEVAL_TOPK` (10, max 1000),
-  `TRAININGAPP_RETRIEVAL_CANDIDATE_MULTIPLIER`
-  (3, max 100), `TRAININGAPP_RETRIEVAL_RERANK` (true; 'true'/'1'/'false'/'0'),
-  `TRAININGAPP_RETRIEVAL_RRF_K` (60, max 10000),
-  `TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR`
-  (the calibrated ADR-0007 value; finite float in [0, 1)).
+- **Config keys** (invalid values fall back per key):
+  TRAININGAPP_RETRIEVAL_TOPK (10, max 1000),
+  TRAININGAPP_RETRIEVAL_CANDIDATE_MULTIPLIER (3, max 100),
+  TRAININGAPP_RETRIEVAL_RRF_K (60, max 10000).
+  Leave TRAININGAPP_RETRIEVAL_RERANK unset for hybrid with user opt-in.
+  Set true/1 to prefer Ettin or false/0 to disable it even on explicit requests.
+  TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR controls Ettin sigmoid filtering,
+  TRAININGAPP_RETRIEVAL_HYBRID_FLOOR controls BGE cosine filtering
+  (finite values in [0, 1), zero disables the corresponding gate).
 - **Reranker weights**: staged at `models/ettin-reranker-32m-v1/onnx/`
   (repo, or `<userData>/models`); `TRAININGAPP_RERANKER_MODEL_DIR` overrides.
-  Without weights the pipeline degrades to RRF-only ordering and the
-  relevance floor is NOT applied (it gates reranker-scale sigmoid scores
-  only). A reranker worker failure degrades that single query to the same
-  fused ordering (logged once) — `/search` never fails because of the
-  reranker.
+  Without weights the pipeline falls back to fused ordering, without the
+  sigmoid relevance floor. A scoring failure logs once and disables reranking
+  for the lifetime of that retrieval surface. The shared worker can still
+  embed queries and documents. The desktop stager, manifest tool and scoring
+  worker reject the defective tester.2 ONNX digest tracked in
+  [#413](https://github.com/ZaxbyHub/trainingapp/issues/413).
+  See [rebuilding and testing Ettin](scripts/ettin.md) before changing weights.
 - **Query embedding** reuses the ingest embedder instance (single model load
   per process): `bge-small-en-v1.5` (ADR-0006 pin, pending ADR-0001), or the
   deterministic `TRAININGAPP_DESKTOP_EMBEDDER=hash` fixture in dev/CI.

@@ -43,6 +43,9 @@
  *   node desktop/scripts/stage-installer-resources.mjs [--fixture-models] [--skip-renderer-copy]
  * Exit code non-zero on any failure.
  */
+import { PILOT_PROFILES } from '../main/backend/inference/pilot-profiles.ts';
+import { assertRerankerDigest } from '../main/backend/retrieval/reranker-artifact.ts';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,6 +90,17 @@ function fail(message) {
  * sizeBytes is the authority). Exported so the committed specs can pin the
  * consumer contract (root tokenizer files etc.) without executing the script.
  */
+// Medical training is an additional local asset, never a tier replacement.
+const includeMedical = process.env.TRAININGAPP_INCLUDE_MEDICAL ?? '0';
+if (!['0', '1'].includes(includeMedical)) throw new Error('Expected 0 or 1 for TRAININGAPP_INCLUDE_MEDICAL');
+const medicalModel = {
+  group: 'llm-medical',
+  id: PILOT_PROFILES.quality.id,
+  label: PILOT_PROFILES.quality.label + ' Q4_K_M',
+  files: ['model.gguf'],
+  sha256: PILOT_PROFILES.quality.sha256,
+};
+
 export const STAGED_MODELS = [
   {
     group: 'embedding',
@@ -119,19 +133,17 @@ export const STAGED_MODELS = [
       'onnx/tokenizer_config.json',
     ],
   },
+  ...(includeMedical === '1' ? [medicalModel] : []),
   {
     group: 'llm-quality',
     id: 'lfm2.5-2.6b',
     label: 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)',
-    // No image adapter ships: node-llama-cpp has no image support, so only the
-    // text GGUF is staged (#156; 1,674,455,040 bytes).
     files: ['model.gguf'],
   },
   {
     group: 'llm-fast',
     id: 'lfm2-1.2b-rag',
     label: 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)',
-    // Text GGUF only (#156; 730,894,048 bytes).
     files: ['model.gguf'],
   },
 ];
@@ -325,7 +337,31 @@ function stageModels() {
       if (!fs.existsSync(src)) {
         continue; // already reported by findMissingSources above
       }
-      copyFileSyncLoud(src, dst);
+      if (model.group === 'reranker' && rel === 'onnx/model_quantized.onnx') {
+        // Stage the bytes we checked, even if the source is replaced mid-copy.
+        const bytes = fs.readFileSync(src);
+        assertRerankerDigest(createHash('sha256').update(bytes).digest('hex'));
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(dst, bytes);
+      } else {
+        copyFileSyncLoud(src, dst);
+        if (model.sha256) {
+          // A MedGemma GGUF exceeds the single-Buffer limit.
+          const fd = fs.openSync(dst, 'r');
+          const hash = createHash('sha256');
+          const chunk = Buffer.alloc(4 * 1024 * 1024);
+          try {
+            for (;;) {
+              const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+              if (!n) break;
+              hash.update(chunk.subarray(0, n));
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+          if (hash.digest('hex') !== model.sha256) fail('Unexpected pilot GGUF: ' + model.id);
+        }
+      }
       staged += 1;
     }
   }
@@ -373,6 +409,7 @@ function stageDocs() {
   // #156 adds the full verbatim LFM Open License v1.0 text (both bundled LLM
   // tiers are LFM-licensed; the summary alone is not the license).
   const docsFiles = ['docs/licenses.md', 'docs/licenses/LFM-OPEN-LICENSE-v1.0.txt'];
+  if (includeMedical === '1') docsFiles.push('docs/licenses/MedGemma/Notice.txt');
   for (const rel of docsFiles) {
     const src = path.join(repoRoot, ...rel.split('/'));
     if (!fs.existsSync(src)) {

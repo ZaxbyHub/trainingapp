@@ -26,6 +26,7 @@ const NLC = vi.hoisted(() => ({
   prompts: [] as Array<Record<string, unknown>>,
   sessions: [] as Array<Record<string, unknown>>,
   historyResets: [] as string[],
+  seeded: [] as unknown[],
   // Failure switches so the production error and cleanup paths are reachable.
   fail: { sessionCtor: false, historySeed: false, reset: false },
   // #364: cumulative evaluated-input tokens on the fake sequence's tokenMeter
@@ -47,7 +48,11 @@ vi.mock('node-llama-cpp', () => {
       if (NLC.fail.sessionCtor) throw new Error('stub: LlamaChatSession constructor failed');
       NLC.sessions.push(options);
     }
-    setChatHistory(): void {
+    getChatHistory(): unknown[] {
+      return [{ type: 'system', text: NLC.sessions.at(-1)?.systemPrompt }];
+    }
+    setChatHistory(items: unknown[]): void {
+      NLC.seeded = items;
       if (NLC.fail.historySeed) throw new Error('stub: setChatHistory failed');
       NLC.historyResets.push('seed');
     }
@@ -176,7 +181,7 @@ function engineWithRecorder(profile: 'quality' | 'fast' = 'quality') {
 }
 
 describe('settings-wiring-honesty: explicit-set precedence (desktop LlamaEngine)', () => {
-  it('PRESERVING: quality profile with nothing explicit generates with 1024/0.2 and keeps reranking on (real sampler seam)', async () => {
+  it('quality profile with no surface default generates with 1024/0.2 and uses hybrid retrieval (real sampler seam)', async () => {
     // No llamaFactory: the production defaultLlamaFactory runs against the
     // mocked node-llama-cpp, so this pins what actually reaches prompt().
     const engine = new LlamaEngine({ profile: 'quality', freeMemBytes: () => 8 * GB, cpuCount: () => 8, models: modelFiles() });
@@ -187,14 +192,14 @@ describe('settings-wiring-honesty: explicit-set precedence (desktop LlamaEngine)
 
     expect(NLC.prompts).toHaveLength(1);
     expect(NLC.prompts[0]).toMatchObject({ maxTokens: 1024, temperature: 0.2, topP: 0.9 });
-    expect(searches[0].options).toEqual({ rerank: true });
-    expect(result.grounding).toBe('grounded');
+    expect(searches[0].options).toEqual({ rerank: false });
+    expect(result.grounding).toBe('general');
     const settings = engine.responseSettings();
     expect(settings.explicit_keys).toEqual([]);
     expect(settings.requested).toEqual({ n_results: null, reranking_enabled: null, max_tokens: null, temperature: null });
-    expect(settings.effective).toEqual({ n_results: 4, reranking_enabled: true, max_tokens: 1024, temperature: 0.2 });
+    expect(settings.effective).toEqual({ n_results: 4, reranking_enabled: false, max_tokens: 1024, temperature: 0.2 });
     // Flat keys carry the effective values (backward-compatible names).
-    expect(settings).toMatchObject({ n_results: 4, reranking_enabled: true, max_tokens: 1024, temperature: 0.2 });
+    expect(settings).toMatchObject({ n_results: 4, reranking_enabled: false, max_tokens: 1024, temperature: 0.2 });
     expect(settings.reranking_available).toBe(true);
   });
 
@@ -340,6 +345,14 @@ describe('issue #154: the desktop local inference path', () => {
     }
     await engine.query('what is the escalation path?', { history: [{ role: 'user', content: 'earlier question' }] });
   }
+
+  it('retains the initial system instruction when a follow-up seeds history', async () => {
+    await queryWith('fast');
+    expect(NLC.seeded).toEqual([
+      { type: 'system', text: expect.any(String) },
+      { type: 'user', text: 'earlier question' },
+    ]);
+  });
 
   // AC1 - the wrapper pin is decided by MODEL IDENTITY, not the profile name.
   // A gemma-4 file must pin reasoning off; anything else must carry no
@@ -580,7 +593,7 @@ type Bounds = { min?: number; max?: number; type: string };
 /** Observable query-time behavior of a fresh engine after an optional patch. */
 async function observe(patch: Record<string, unknown> | null) {
   const { engine, backend } = engineWithRecorder('quality');
-  const { surface, searches } = recordingSurface();
+  const { surface, searches } = recordingSurface({ rerankDefault: true });
   engine.attachRetrievalSurface(surface);
   if (patch !== null) expect(engine.applySettingsPatch(patch)).toEqual({ ok: true });
   const result = await engine.query('guardrail question', {});

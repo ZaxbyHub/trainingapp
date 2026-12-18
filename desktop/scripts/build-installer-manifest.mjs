@@ -40,6 +40,7 @@
  *  passed positionally. --out defaults to <stage>/manifest.json.)
  * Exit code non-zero on any failure.
  */
+import { assertRerankerDigest } from '../main/backend/retrieval/reranker-artifact.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -150,7 +151,7 @@ async function walkFiles(root, relDir = '') {
   return out;
 }
 
-const MODEL_GROUPS = new Set(['embedding', 'reranker', 'llm-quality', 'llm-fast']);
+const MODEL_GROUPS = new Set(['embedding', 'reranker', 'llm-quality', 'llm-fast', 'llm-medical']);
 const CLASS_SOURCE_CLASS = new Map([
   ['bundled-docs', 'bundled'],
   ['training', 'training'],
@@ -215,10 +216,12 @@ async function buildManifest(stageRoot, outPath, note, airgap = false) {
           files: [],
         });
       }
+      const sha256 = await sha256File(path.join(stageRoot, rel));
+      if (group === 'reranker') assertRerankerDigest(sha256);
       modelEntries.get(key).files.push({
         path: rel,
         required: true,
-        sha256: await sha256File(path.join(stageRoot, rel)),
+        sha256,
         sizeBytes: (await fs.stat(path.join(stageRoot, rel))).size,
       });
     } else if (parts[0] === 'packs') {
@@ -334,9 +337,11 @@ async function verify(stageRoot, outPath) {
     if (typeof file.sizeBytes === 'number' && actualSize !== file.sizeBytes) {
       fail(`size mismatch: ${rel} (manifest ${file.sizeBytes} vs staged ${actualSize} bytes)`);
     }
-    if (typeof file.sha256 === 'string' && file.sha256.length > 0) {
+    const isReranker = rel.startsWith('models/reranker/');
+    if (isReranker || (typeof file.sha256 === 'string' && file.sha256.length > 0)) {
       const actualHash = await sha256File(abs);
-      if (actualHash !== file.sha256.toLowerCase()) {
+      if (isReranker) assertRerankerDigest(actualHash);
+      if (typeof file.sha256 !== 'string' || actualHash !== file.sha256.toLowerCase()) {
         fail(`sha256 mismatch: ${rel} (manifest ${file.sha256} vs staged ${actualHash})`);
       }
     }

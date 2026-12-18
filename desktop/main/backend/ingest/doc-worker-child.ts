@@ -139,12 +139,68 @@ async function extractPdfFile(filePath: string): Promise<ExtractionResultNode> {
 
 // ---- .docx ------------------------------------------------------------------
 
+// Mammoth's transformDocument tree, used only by the isolated document worker.
+interface Element {
+  type: string;
+  value?: string;
+  isHeader?: boolean;
+  children?: Element[];
+  rowSpan?: number;
+  colSpan?: number;
+}
+
+function docxText(node: Element, sequence = { table: 0 }): string {
+  if (node.type === 'text') return node.value ?? '';
+  if (node.type === 'tab') return '\t';
+  const children = node.children ?? [];
+  if (node.type === 'table') {
+    const table = ++sequence.table;
+    const rows = children.map(row => (row.children ?? []).map(cell =>
+      docxText(cell, sequence).replace(/\s+/g, ' ').trim()));
+    // Prefer Word's explicit header, including after a merged title. For
+    // unmarked matrices only infer labels from an empty corner, distinct
+    // column headings and at least two rows of marks. Ordinary first rows
+    // can be data and must never be projected onto the following records.
+    const marked = children.findIndex(row => row.isHeader && (row.children?.length ?? 0) > 1 &&
+      row.children?.every(cell => (cell.colSpan ?? 1) === 1 && (cell.rowSpan ?? 1) === 1));
+    const headerIndex = Math.max(0, marked);
+    const header = rows[headerIndex] ?? [];
+    // Never project labels across merged cells or irregular layouts. Limit
+    // repeated text from a potentially hostile first row.
+    const regular = (row: Element) => row.type === 'tableRow' &&
+      row.children?.length === header.length && row.children.every(cell =>
+        cell.type === 'tableCell' && (cell.colSpan ?? 1) === 1 && (cell.rowSpan ?? 1) === 1);
+    const matrix = header[0] === '' && header.length >= 3 &&
+      header.slice(1).every(Boolean) && rows.slice(1).filter(cells =>
+        cells.length === header.length && cells[0] && cells.slice(1).some(Boolean) &&
+        cells.slice(1).every(v => /^[xX✓✔]?$/.test(v))).length >= 2;
+    const label = (marked >= 0 || matrix) && header.length >= 2 && header.length <= 32 &&
+      header.every(h => h.length <= 80) && header.join('').length <= 320 &&
+      new Set(header).size === header.length && regular(children[headerIndex]!);
+    return rows.map((cells, i) => {
+      // A merged section title must not disable labels in later full rows.
+      const labeled = label && i > headerIndex && !children[i]?.isHeader && regular(children[i]!);
+      const prefix = labeled && matrix ? '(matrix ' + table + ') ' : '';
+      return prefix + cells.map((value, j) =>
+        (labeled ? (header[j] || (j === 0 ? 'Row' : 'Column ' + (j + 1))) + ': ' : '') +
+        (value || '—')
+      ).join(' | ');
+    }).join('\n\n') + '\n\n';
+  }
+  return children.map(child => docxText(child, sequence)).join('') + (node.type === 'paragraph' ? '\n\n' : '');
+}
+
 async function extractDocxFile(filePath: string): Promise<ExtractionResultNode> {
-  const mammoth = (await import('mammoth')) as unknown as {
-    extractRawText(input: { buffer: Buffer }): Promise<{ value: string }>;
-  };
-  const { value } = await mammoth.extractRawText({ buffer: fs.readFileSync(filePath) });
-  return { text: value };
+  const mammoth = await import('mammoth');
+  let text = '';
+  await mammoth.convertToHtml({ buffer: fs.readFileSync(filePath) }, {
+    transformDocument(document) {
+      text = docxText(document);
+      // No HTML or images need rendering after the text walk.
+      return { ...document, children: [] };
+    },
+  });
+  return { text };
 }
 
 // ---- .pptx ------------------------------------------------------------------

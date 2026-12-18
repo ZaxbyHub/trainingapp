@@ -16,6 +16,7 @@
 // mode) or a transparent HTTP proxy to the spawned sidecar (sidecar mode).
 // Electron-free: runs under plain node (CI conformance + acceptance checks).
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { originAllowed, type LoopbackGuard } from '../security/loopback-guard.js';
@@ -122,7 +123,19 @@ export interface BackendServerOptions {
   onSettingsSectionEntry?: (section: { patch: Record<string, unknown> }) => void;
 }
 
-// The 21 contract operations (contracts/api.openapi.yaml). Unknown paths get
+export const MEDICAL_IDLE_MS = 15 * 60_000;
+
+class MedicalSessionConflict extends Error {}
+
+function medicalRules(question: string): string[] {
+  const rules = classifyTopic(question).matchedRules;
+  if (/\b(?:real|actual|my|our) patient\b|\bmy (?:child|baby|son|daughter|spouse|wife|husband|parent)\b|\b(?:go to|take .{1,30} to) (?:the )?(?:er|emergency room|hospital)\b/i.test(question)) {
+    return [...rules, 'medical-real-case'];
+  }
+  return rules;
+}
+
+// The 23 contract operations (contracts/api.openapi.yaml). Unknown paths get
 // 404, known paths with a wrong method get 405 — the route TABLE is the
 // conformance surface. (/telemetry/memory arrives with B8, issue #66: it is
 // token-guarded like every route — it reveals process memory — and degrades
@@ -135,6 +148,8 @@ export const CONTRACT_ROUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['/auth/token', new Set(['POST'])],
   ['/ask', new Set(['POST'])],
   ['/ask/stream', new Set(['POST'])],
+  ['/medical/session', new Set(['POST'])],
+  ['/medical/stream', new Set(['POST'])],
   ['/ingest', new Set(['POST'])],
   ['/ingest/file', new Set(['POST'])],
   ['/ingest/batch', new Set(['POST'])],
@@ -567,7 +582,7 @@ export async function runAskStream(
   res: ServerResponse,
   engine: EngineSurface,
   question: string,
-  opts: { n_results?: number; history?: unknown[]; pinnedSlide?: PinnedSlideEvidence; refusal?: SafetyTurnMetadata },
+  opts: { medical?: { session: string; retrieval: boolean }; n_results?: number; history?: unknown[]; pinnedSlide?: PinnedSlideEvidence; refusal?: SafetyTurnMetadata },
   cors?: CorsContext,
 ): Promise<void> {
   let streamOpen = true;
@@ -612,6 +627,7 @@ export async function runAskStream(
       return;
     }
     const result = await engine.query(question, {
+      ...(opts.medical ? { medical: opts.medical } : {}),
       nResults: opts.n_results,
       history: opts.history,
       ...(opts.pinnedSlide === undefined ? {} : { pinnedSlide: opts.pinnedSlide }),
@@ -717,7 +733,29 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
   const allowedOrigins = opts.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS;
   const settingsCommitMutex = opts.settingsCommitMutex ?? (opts.engine === undefined ? createSettingsCommitMutex() : settingsCommitMutexFor(opts.engine));
 
-  return http.createServer((req, res) => {
+  type TrainingSession = { id: string; streams: number; timer?: NodeJS.Timeout };
+  let trainingSession: TrainingSession | undefined;
+  let closed = false;
+  const forgetSession = () => {
+    clearTimeout(trainingSession?.timer);
+    trainingSession = undefined;
+  };
+  const releaseSession = async (id: string) => {
+    if (trainingSession?.id === id) forgetSession();
+    await opts.engine?.endMedical?.(id);
+  };
+  const reconcileSession = () => {
+    // Memory pressure can end a session independently of an HTTP request.
+    if (trainingSession && opts.engine?.isMedicalActive?.(trainingSession.id) === false) forgetSession();
+  };
+  const armExpiry = (session: TrainingSession) => {
+    if (session !== trainingSession || session.streams > 0) return;
+    session.timer = setTimeout(() => {
+      if (session === trainingSession && !session.streams) void releaseSession(session.id).catch(() => {});
+    }, MEDICAL_IDLE_MS);
+    session.timer.unref();
+  };
+  const server = http.createServer((req, res) => {
     // Guard adapter: the guard REQUIRES an absolute url (a bare path fails
     // closed) and case-insensitive header lookup (Headers folds case).
     const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : '127.0.0.1';
@@ -753,6 +791,10 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
 
     // Sidecar mode: the guarded listener fronts the spawned backend; forward
     // everything (the upstream owns contract conformance).
+    if (opts.upstreamPort !== undefined && req.url?.startsWith('/medical/')) {
+      sendJson(res, 503, { detail: 'Medical Training requires the local desktop engine.' }, cors);
+      return;
+    }
     if (opts.upstreamPort !== undefined) {
       proxyToUpstream(req, res, opts.upstreamPort, tokenHeaderName, cors);
       return;
@@ -784,6 +826,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
     }
 
     void (async () => {
+      let activeStream: TrainingSession | undefined;
       try {
         switch (`${req.method} ${routePath}`) {
           case 'GET /health':
@@ -803,6 +846,51 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               cors,
             );
             return;
+          case 'POST /medical/session': {
+            if (!engine.startMedical || !engine.endMedical) {
+              sendJson(res, 503, { detail: 'Medical Training requires the local desktop engine.' }, cors);
+              return;
+            }
+            const body = await readBody(req, JSON_BODY_CAP_BYTES);
+            let input: { action?: unknown; agreed?: unknown; session?: unknown } | null = null;
+            try { input = JSON.parse(body?.toString('utf8') ?? ''); } catch { /* reject below */ }
+            if (input?.action === 'end' && typeof input.session === 'string') {
+              await releaseSession(input.session);
+              sendJson(res, 200, { ended: true }, cors);
+              return;
+            }
+            if (input?.action !== 'start' || input.agreed !== true) {
+              sendJson(res, 403, { detail: 'Accept the training-only agreement first.' }, cors);
+              return;
+            }
+            const id = randomUUID();
+            const release = () => releaseSession(id);
+            res.once('close', () => { if (!res.writableEnded) void release().catch(() => {}); });
+            try {
+              await runGeneration(async () => {
+                // A cancelled queued request must not revoke a live session.
+                if (closed || res.destroyed) return;
+                forgetSession();
+                await engine.startMedical!(id);
+                if (!closed && !res.destroyed) {
+                  trainingSession = { id, streams: 0 };
+                  armExpiry(trainingSession);
+                }
+              });
+              if (res.destroyed || trainingSession?.id !== id) {
+                await release();
+                if (!res.destroyed) sendJson(res, 409, { detail: 'Training session replaced.' }, cors);
+                return;
+              }
+              sendJson(res, 200, { session: id }, cors);
+            } catch (err) {
+              await release();
+              sendJson(res, 503, { detail: err instanceof ModelNotConfiguredError && err.detail.startsWith('Insufficient')
+                ? err.detail : 'MedGemma could not load. Check that the medical model is installed and try again.' }, cors);
+            }
+            return;
+          }
+          case 'POST /medical/stream':
           case 'POST /ask':
           case 'POST /ask/stream': {
             const body = await readBody(req, JSON_BODY_CAP_BYTES);
@@ -815,17 +903,47 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               validationError(res, parsed.errors, cors);
               return;
             }
+            let medical: { session: string; retrieval: boolean } | undefined;
+            reconcileSession();
+            if (path === '/medical/stream') {
+              const input = JSON.parse(body.toString('utf8'));
+              if (!trainingSession || input.session !== trainingSession.id || parsed.value.pinned_slide !== undefined) {
+                sendJson(res, 403, { detail: 'Reopen Medical Training and agree before continuing.' }, cors);
+                return;
+              }
+              activeStream = trainingSession;
+              activeStream.streams++;
+              clearTimeout(activeStream.timer);
+              medical = { session: trainingSession.id, retrieval: input.retrieval === true };
+            }
             const classification = classifyTopic(parsed.value.question);
+            if (medical) {
+              classification.matchedRules = medicalRules(parsed.value.question);
+              classification.outOfScope = classification.matchedRules.length > 0;
+              // Treat client history as untrusted. Refused turns must never
+              // reach the model via the next otherwise innocuous question.
+              if (parsed.value.history?.some(turn => {
+                const content = (turn as {content?: unknown} | null)?.content;
+                return typeof content === 'string' && medicalRules(content).length > 0;
+              })) parsed.value.history = [];
+            }
             if (classification.outOfScope) {
               const safety: SafetyTurnMetadata = { category: 'clinical', matchedRules: classification.matchedRules };
               console.info('[trainingapp-audit]', { event: 'clinical_refusal', ...safety });
-              if (path === '/ask/stream') {
+              if (path === '/ask/stream' || medical) {
                 await runAskStream(res, engine, parsed.value.question, { refusal: safety }, cors);
               } else {
                 sendJson(res, 200, { question: parsed.value.question, answer: SAFETY_REFUSAL_TEXT, sources: [], context_length: 0, inference_time: 0, grounding: 'general', learn: [], citations: [], safety }, cors);
               }
               return;
             }
+            const checkChatAdmission = () => {
+              reconcileSession();
+              if (!medical && trainingSession && engine.externalSnapshot?.()['external.enabled'] !== true) {
+                throw new MedicalSessionConflict('End Medical Training before using local Chat.');
+              }
+            };
+            checkChatAdmission();
             const pinnedOptions = (): { pinnedSlide?: PinnedSlideEvidence } => {
               const pin = parsed.value.pinned_slide;
               if (pin === undefined) return {};
@@ -846,13 +964,14 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               }
               let result;
               try {
-                result = await runGeneration(() =>
-                  engine.query(parsed.value.question, {
+                result = await runGeneration(() => {
+                  checkChatAdmission();
+                  return engine.query(parsed.value.question, {
                     nResults: parsed.value.n_results,
                     history: parsed.value.history,
                     ...pinnedOptions(),
-                  }),
-                );
+                  });
+                });
               } catch (err) {
                 // B4 (issue #62): no staged model is the contract's 503
                 // "engine not initialized" response with a load diagnostic.
@@ -904,12 +1023,19 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               }
               try {
                 const hasPin = parsed.value.pinned_slide !== undefined;
-                if (!hasPin) await engine.preflight?.();
+                if (!hasPin && !medical) await engine.preflight?.();
                 await runGeneration(async () => {
+                  checkChatAdmission();
+                  if (medical && res.destroyed) return;
+                  if (medical && trainingSession?.id !== medical.session) {
+                    sendJson(res, 403, { detail: 'Training session ended.' }, cors);
+                    return;
+                  }
                   // Resolve after queued pack updates and before model readiness checks.
                   const pin = pinnedOptions();
                   if (hasPin) await engine.preflight?.();
                   await runAskStream(res, engine, parsed.value.question, {
+                    ...(medical ? { medical } : {}),
                     n_results: parsed.value.n_results,
                     history: parsed.value.history,
                     ...pin,
@@ -1406,7 +1532,7 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
         if (!res.headersSent) {
           if (err instanceof StoreUnavailableError) {
             sendJson(res, 503, { detail: err.message }, cors);
-          } else if (err instanceof PinnedSlideUnavailableError) {
+          } else if (err instanceof PinnedSlideUnavailableError || err instanceof MedicalSessionConflict) {
             sendJson(res, 409, { detail: err.message }, cors);
           } else {
             sendJson(res, 500, { detail: 'An internal error occurred' }, cors);
@@ -1414,9 +1540,19 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
         } else {
           res.destroy();
         }
+      } finally {
+        if (activeStream) {
+          activeStream.streams--;
+          armExpiry(activeStream);
+        }
       }
     })();
   });
+  server.once('close', () => {
+    closed = true;
+    if (trainingSession) void releaseSession(trainingSession.id).catch(() => {});
+  });
+  return server;
 }
 
 /** Bind a server to 127.0.0.1 on an OS-assigned random free port. */

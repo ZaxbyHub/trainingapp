@@ -121,6 +121,16 @@ describe('describeChatModel', () => {
     expect(d.model).toBeNull();
   });
 
+  it('names the verified resident desktop pilot without inferring a model from its path', () => {
+    const d = describeChatModel({
+      ...base, mode: 'api', hasDesktopSession: true, residentProfile: 'quality',
+      desktopModels: { engine: 'llama.cpp', profile: 'fast', models: {
+        quality: { present: true, loadedModel: 'MedGemma 2 E4B IT' }, fast: { present: true },
+      } },
+    });
+    expect(chatModelText(d)).toBe('Desktop · Quality MedGemma 2 E4B IT');
+  });
+
   it('desktop api mode, llama.cpp: the resident profile wins over the boot-time profile', () => {
     const d = describeChatModel({
       ...base,

@@ -165,7 +165,7 @@ describe('c5 /ask grounding (issue #72)', () => {
     const { port } = await startServerWith(engine, {
       seed: true,
       reranker,
-      surfaceConfig: { relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
+      surfaceConfig: { rerankDefault: true, relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
     });
     const body = await askJson(port, SEEDED_TEXT);
     expect(body['grounding']).toBe('grounded');
@@ -212,7 +212,7 @@ describe('c5 /ask grounding (issue #72)', () => {
       // Production wiring (NodeBackendHost) resolves the frozen defaults into
       // the surface config; a bare surface carries no floor. Pin the floor
       // explicitly so this test exercises the calibrated-floor interaction.
-      surfaceConfig: { relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
+      surfaceConfig: { rerankDefault: true, relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
     });
     const body = await askJson(port, SEEDED_TEXT);
     expect(body['grounding']).toBe('general');
@@ -226,7 +226,7 @@ describe('c5 /ask grounding (issue #72)', () => {
     const { port } = await startServerWith(engine, {
       seed: true,
       reranker,
-      surfaceConfig: { relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
+      surfaceConfig: { rerankDefault: true, relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
     });
     const body = await askJson(port, SEEDED_TEXT);
     expect(body['grounding']).toBe('grounded');

@@ -434,6 +434,7 @@ export class SSEStreamConsumer {
         // Check if this is a done event
         if (data.sources !== undefined && data.context_length !== undefined) {
           const doneEvent: StreamDoneEvent = {
+            ...(data.safety?.category === 'clinical' ? {safety: {category: 'clinical' as const}} : {}),
             sources: data.sources,
             context_length: data.context_length,
             inference_time: data.inference_time || 0,

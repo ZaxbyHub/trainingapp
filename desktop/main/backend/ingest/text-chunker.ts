@@ -163,8 +163,14 @@ export class TextChunker {
     let currentChunkSentences: string[] = [];
     let currentChunkUnitCount = 0;
 
+    const assemble = () => currentChunkSentences.map((sentence, i, all) =>
+      (i === 0 ? '' : sentence.includes(' | ') || all[i - 1]!.includes(' | ') ? '\n' : ' ') +
+      sentence).join('');
+
     for (const paragraph of paragraphs) {
-      const sentences = this.splitSentences(paragraph);
+      // Keep ordinary-sized serialized table rows intact, even with punctuation.
+      const sentences = paragraph.includes(' | ') && this.countUnits(paragraph) <= this.chunkSize
+        ? [paragraph] : this.splitSentences(paragraph);
 
       for (let sentence of sentences) {
         sentence = sentence.trim();
@@ -174,6 +180,11 @@ export class TextChunker {
 
         // A single sentence longer than a whole chunk: split it into unit
         // pieces (words for ASCII, characters for CJK-dense).
+        if (sentenceUnitCount > this.chunkSize && sentence.includes(' | ') && currentChunkSentences.length) {
+          chunks.push({ text: assemble(), chunkIndex: chunkIndex++ });
+          currentChunkSentences = [];
+          currentChunkUnitCount = 0;
+        }
         if (sentenceUnitCount > this.chunkSize && currentChunkSentences.length === 0) {
           const cjk = this.isCjkDense(sentence);
           let remaining = sentence;
@@ -214,7 +225,7 @@ export class TextChunker {
           currentChunkSentences.length > 0 &&
           currentChunkUnitCount + sentenceUnitCount > this.chunkSize
         ) {
-          chunks.push({ text: currentChunkSentences.join(' '), chunkIndex });
+          chunks.push({ text: assemble(), chunkIndex });
           chunkIndex += 1;
           const [overlapSentences, overlapUnitCount] = this.calculateOverlap(
             currentChunkSentences,
@@ -222,6 +233,11 @@ export class TextChunker {
           );
           currentChunkSentences = overlapSentences;
           currentChunkUnitCount = overlapUnitCount;
+          if (currentChunkUnitCount + sentenceUnitCount > this.chunkSize &&
+              (sentence.includes(' | ') || overlapSentences.some(s => s.includes(' | ')))) {
+            currentChunkSentences = [];
+            currentChunkUnitCount = 0;
+          }
         }
 
         currentChunkSentences.push(sentence);
@@ -230,7 +246,7 @@ export class TextChunker {
     }
 
     if (currentChunkSentences.length > 0) {
-      chunks.push({ text: currentChunkSentences.join(' '), chunkIndex });
+      chunks.push({ text: assemble(), chunkIndex });
     }
 
     this.assignOffsetsAndPages(chunks, cleanedText, pages);

@@ -113,6 +113,7 @@ describe('t157 supplementary: one-cap reservation keeps evidence under an over-c
     const { engine, backend } = makeEngine();
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [
         { text: 'evidence chunk one', source: 'doc.md', similarity: 0.9, chunkId: 'c1' },
         { text: 'evidence chunk two', source: 'doc.md', similarity: 0.88, chunkId: 'c2' },
@@ -140,6 +141,7 @@ describe('t157 supplementary: one-cap reservation keeps evidence under an over-c
     expect(engine.applySettingsPatch({ rag_max_tokens: 4096 })).toEqual({ ok: true });
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [{ text: `${'k'.repeat(1000)} chunk`, source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
     } as never);
     const result = await engine.query('q', {});
@@ -154,6 +156,7 @@ describe('t157 supplementary: one-cap reservation keeps evidence under an over-c
     const { engine, backend } = makeEngine();
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [{ text: 'chunk', source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
     } as never);
     const history = Array.from({ length: 6 }, (_, i) => ({
@@ -200,6 +203,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
     const { engine, backend } = makeEngine();
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [{ text: 'w'.repeat(19_000), source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
     } as never);
     const history = Array.from({ length: 20 }, (_, i) => ({
@@ -251,6 +255,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
       }
       engine.attachRetrievalSurface({
         floorActive: true,
+        rerankDefault: true,
         search: async () => [{ text: 'k'.repeat(16_000), source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
       } as never);
       return engine.query('q?', {});
@@ -344,6 +349,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
     expect(engine.applySettingsPatch({ rag_context_truncation: 500 })).toEqual({ ok: true });
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [
         { text: 's'.repeat(100), source: 'small.md', similarity: 0.9, chunkId: 'c1' },
         { text: 'h'.repeat(25_000), source: 'huge.md', similarity: 0.8, chunkId: 'c2' },
@@ -361,6 +367,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
     expect(engine.applySettingsPatch({ rag_context_truncation: 10 })).toEqual({ ok: true });
     engine.attachRetrievalSurface({
       floorActive: true,
+      rerankDefault: true,
       search: async () => [{ text: 'chunk for the question', source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
     } as never);
     const result = await engine.query('bare?', {});
@@ -397,6 +404,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
       expect(engine.applySettingsPatch({ rag_context_truncation: 500 })).toEqual({ ok: true });
       engine.attachRetrievalSurface({
         floorActive: true,
+        rerankDefault: true,
         search: async () => [
           { text: 's'.repeat(100), source: 'small.md', similarity: 0.9, chunkId: 'c1' },
           { text: 'h'.repeat(25_000), source: 'huge.md', similarity: 0.8, chunkId: 'c2' },
@@ -411,6 +419,7 @@ describe('t157 supplementary: PR-review feedback pins (round pr162-20261012)', (
       const { engine: clean } = makeEngine();
       clean.attachRetrievalSurface({
         floorActive: true,
+        rerankDefault: true,
         search: async () => [{ text: 'tiny', source: 'doc.md', similarity: 0.9, chunkId: 'c1' }],
       } as never);
       await clean.query('q?', {});

@@ -532,15 +532,23 @@ write).
 
 **Precedence.** For `rag_reranking_enabled`, `rag_max_tokens` and `rag_temperature` an
 **explicitly set** value wins. Otherwise reranking follows the retrieval environment default
-(`TRAININGAPP_RETRIEVAL_RERANK`, default on — `desktop/main/backend/retrieval/config.ts`) and
+(`TRAININGAPP_RETRIEVAL_RERANK`, default off — `desktop/main/backend/retrieval/config.ts`) and
 answer length/temperature follow the inference profile (Quality 1024 / 0.2, Fast 384 / 0.3 —
-`desktop/main/backend/inference/llama-engine.ts`). A fresh install sets nothing explicitly, so
-it behaves exactly as before. An explicit preset value keeps winning over the inference
+`desktop/main/backend/inference/llama-engine.ts`). Fresh installs and existing profiles without an override
+use hybrid retrieval. The cosine floor can reject every candidate. In ADR-0007 calibration
+it missed 27 of 71 relevant pairs and reduced first hits from 40/50 to 31/50. An explicit preset value keeps winning over the inference
 profile until it is reset. Reranking can only run when a reranker was built at startup; when
 none was, the preset cards say "Reranking unavailable on this installation" and reranking is
 effectively off. In particular, with `TRAININGAPP_RETRIEVAL_RERANK=false` no reranker is built at
 startup, so an explicit `rag_reranking_enabled: true` has no effect and the UI shows "Reranking
 unavailable on this installation".
+
+**Prompt budgets.** Desktop estimates one token per common BMP CJK character to retain
+more history and evidence. This can underestimate rare characters. The browser has no
+shared loaded tokenizer and reserves three tokens per BMP CJK character for UTF-8 byte
+fallback, which can shorten context. Both reserve four tokens per supplementary code
+point (including rare Han and emoji) and three per unpaired surrogate or replacement
+character. These are estimates, not exact model token counts.
 
 **Reset.** "Reset to defaults" sends `PUT /settings {"reset": ["rag_n_results",
 "rag_reranking_enabled", "rag_max_tokens", "rag_temperature"]}`. `reset` is a request

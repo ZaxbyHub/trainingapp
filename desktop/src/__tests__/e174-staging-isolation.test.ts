@@ -182,6 +182,12 @@ describe('real stager against a temporary replica (issue #174 AC1)', () => {
     // stage tree, its sibling lock, and dist/contracts all land in the replica.
     fs.copyFileSync(path.join(SCRIPTS, 'stage-installer-resources.mjs'), path.join(root, 'desktop', 'scripts', 'stage-installer-resources.mjs'));
     fs.copyFileSync(path.join(SCRIPTS, 'staging-lock.mjs'), path.join(root, 'desktop', 'scripts', 'staging-lock.mjs'));
+    const profiles = 'desktop/main/backend/inference/pilot-profiles.ts';
+    fs.mkdirSync(path.dirname(path.join(root, profiles)), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, profiles), path.join(root, profiles));
+    const artifactGuard = 'desktop/main/backend/retrieval/reranker-artifact.ts';
+    fs.mkdirSync(path.dirname(path.join(root, artifactGuard)), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, artifactGuard), path.join(root, artifactGuard));
     // Fresh renderer; web_ui/dist ABSENT → renderer freshness takes its pinned
     // deterministic no-dist pass path (i173-renderer-freshness.test.ts:145-161).
     fs.mkdirSync(path.join(root, 'desktop', 'renderer'), { recursive: true });

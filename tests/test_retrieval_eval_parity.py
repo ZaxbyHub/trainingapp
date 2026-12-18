@@ -175,7 +175,7 @@ _SKIP_GATES = [
     pytest.mark.skipif(
         not _has_reranker_weights(),
         reason=(
-            "ettin reranker ONNX weights not staged (rerank defaults on; the "
+            "ettin reranker ONNX weights not staged (hybrid is default; the "
             "recorded baseline is a rerank-era measurement): "
             "models/ettin-reranker-32m-v1/onnx - " + _STAGING_HINT
         ),
@@ -207,6 +207,7 @@ _SKEWING_OVERRIDES = (
     "TRAININGAPP_RETRIEVAL_RERANK",
     "TRAININGAPP_RETRIEVAL_RRF_K",
     "TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR",
+    "TRAININGAPP_RETRIEVAL_HYBRID_FLOOR",
     "TRAININGAPP_PACKS_RECENCY_FLOOR",
     "TRAININGAPP_PACKS_RECENCY_FLOOR_MONTHS",
     "TRAININGAPP_PACKS_RECENCY_HALF_LIFE_MONTHS",
@@ -261,11 +262,14 @@ RETRIEVAL_CONFIG_TS = (
 _PINNED_RETRIEVAL_DEFAULTS = {
     "topK": "10",
     "candidateMultiplier": "3",
-    "rerank": "true",
+    "rerank": "true",  # capability, separate from the per-query default
+    "rerankDefault": "false",
+    "hybridFloor": "CALIBRATED_HYBRID_FLOOR",
     "rrfK": "60",
 }
 _PINNED_RELEVANCE_FLOOR_EXPR = "CALIBRATED_RELEVANCE_FLOOR"
-_PINNED_CALIBRATED_RELEVANCE_FLOOR = 0.569387  # ADR-0007 `floor:` line
+_PINNED_CALIBRATED_RELEVANCE_FLOOR = 0.999070998058581
+_PINNED_HYBRID_FLOOR = 0.6431916803121567
 
 
 def _config_drift_message(key: str, got: object, pinned: object) -> str:
@@ -315,7 +319,15 @@ def _parse_retrieval_config_defaults() -> dict:
     for match in re.finditer(r"(\w+)\s*:\s*([^,\n]+)", rest[:close]):
         fields[match.group(1)] = match.group(2).strip()
     assert fields, "DEFAULT_RETRIEVAL_CONFIG parsed to an empty object literal"
-    return {"calibrated_floor": float(floor_decl.group(1)), "fields": fields}
+    hybrid_decl = re.search(
+        r"export const CALIBRATED_HYBRID_FLOOR\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*;", text
+    )
+    assert hybrid_decl, "CALIBRATED_HYBRID_FLOOR export not found in retrieval/config.ts"
+    return {
+        "calibrated_floor": float(floor_decl.group(1)),
+        "hybrid_floor": float(hybrid_decl.group(1)),
+        "fields": fields,
+    }
 
 
 def test_retrieval_config_pinned() -> None:
@@ -334,6 +346,9 @@ def test_retrieval_config_pinned() -> None:
     floor_expr = fields.get("relevanceFloor")
     assert floor_expr == _PINNED_RELEVANCE_FLOOR_EXPR, _config_drift_message(
         "relevanceFloor", floor_expr, _PINNED_RELEVANCE_FLOOR_EXPR
+    )
+    assert parsed["hybrid_floor"] == pytest.approx(_PINNED_HYBRID_FLOOR, rel=1e-9), (
+        _config_drift_message("CALIBRATED_HYBRID_FLOOR", parsed["hybrid_floor"], _PINNED_HYBRID_FLOOR)
     )
     floor = parsed["calibrated_floor"]
     assert floor == pytest.approx(
@@ -884,7 +899,7 @@ def test_desktop_retrieval_eval_parity() -> None:
     # ordering host could satisfy the floors unnoticed.
     assert "reranker unavailable" not in _PARITY_RUN["host_err"], (
         "host logged a rerank degrade during a passing run — "
-        f"the floors were measured without the reranker:\n{_PARITY_RUN['host_err']}"
+        f"unexpected reranker failure:\n{_PARITY_RUN['host_err']}"
     )
     metrics = report["metrics"]
     recall5 = float(metrics["recall_at_k"]["5"])

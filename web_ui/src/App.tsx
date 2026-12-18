@@ -22,6 +22,7 @@ import { AppLayout } from './layouts/AppLayout';
 import { FirstRunGate } from './components/FirstRunWizard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Banner, Button, Dialog, IconButton, ProgressBar } from './ui';
+import { MedicalTrainingPage } from './pages/MedicalTrainingPage';
 import { ChatPage } from './pages/ChatPage';
 import { BundledPacksBoot } from './components/BundledPacksBoot';
 import { DocumentsPage } from './pages/DocumentsPage';
@@ -358,7 +359,10 @@ function AppContent() {
   // only after boot replay settles. Starting it earlier holds this tab's shared
   // session-active lock and blocks the exclusive pending-clear replay until idle.
   const [inactivityClearedNotice, setInactivityClearedNotice] = useState(false);
-  useInactivityAutoClear(conversationsHistoryReady, () => setInactivityClearedNotice(true));
+  useInactivityAutoClear(conversationsHistoryReady, () => {
+    setInactivityClearedNotice(true);
+    setCurrentPage(page => page === 'medical' ? 'chat' : page);
+  });
 
   const { isInitialized, initError, currentStep } = useServiceInitialization({
     setModelReady,
@@ -507,6 +511,10 @@ function AppContent() {
 
   const renderPage = () => {
     switch (currentPage) {
+      case 'medical':
+        return isElectron() ? <ErrorBoundary resetKeys={[currentPage]}>
+          <MedicalTrainingPage onExit={() => handleNavigate('chat')} />
+        </ErrorBoundary> : chatPage;
       case 'chat':
         return chatPage;
       case 'documents':
@@ -545,8 +553,8 @@ function AppContent() {
       onNavigate={handleNavigate}
       conversations={conversations}
       currentConversationId={currentConversationId}
-      onNewChat={newChat}
-      onSelectConversation={selectConversation}
+      onNewChat={() => { if (currentPage === 'medical') handleNavigate('chat'); newChat(); }}
+      onSelectConversation={id => { if (currentPage === 'medical') handleNavigate('chat'); selectConversation(id); }}
       onRenameConversation={renameConversation}
       onDeleteConversation={removeConversation}
       hasMore={hasMore}

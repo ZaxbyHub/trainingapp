@@ -324,6 +324,79 @@ describe('b7 C1 (AC1): hybridRetrieve — store-backed pipeline over vec0 + chun
     }
   });
 
+  itReal('finds quoted rows outside KNN only when their own cosine passes', async () => {
+    const dir = makeTempDir('b7-phrase-');
+    const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: 2, repoRoot: REPO_ROOT });
+    try {
+      const embedder: EmbeddingSurface = { modelId: 'test', embed: async texts => texts.map(text =>
+        text === 'blue table' ? [0.1, 0] : text === 'red table' ? [0, 1] :
+        text === 'distractor' ? [0.5, 0.6] : [1, 0]) };
+      await seedStore(store, [{docId: 'doc', path: 'table.docx', chunks: [
+        {chunkId: 'a', text: 'blue table'}, {chunkId: 'b', text: 'red table'},
+        {chunkId: 'c', text: 'nearby'}, {chunkId: 'd', text: 'distractor'},
+      ]}], embedder);
+      const query = 'Choose "blue table" or "red table"';
+      expect(knnLeg(store, (await embedder.embed([query]))[0], 2)).toEqual(['c', 'd']);
+      const rows = await hybridRetrieve(query,
+        {store, embedder, topK: 2, candidateMultiplier: 1, hybridFloor: 0.643});
+      expect(rows.map(row => row.chunkId).sort()).toEqual(['a', 'c']);
+    } finally {
+      store.close();
+    }
+  });
+
+  itReal('promotes only a complete pair of exact rows under the same cosine floor', async () => {
+    const dir = makeTempDir('b7-table-');
+    const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: 2, repoRoot: REPO_ROOT });
+    try {
+      let blueRowVector = [1, 0];
+      const embedder: EmbeddingSurface = { modelId: 'test', embed: async texts => texts.map(text =>
+        text.startsWith('Compare') ? [0, 1] : text === 'Row: "blue"' ? blueRowVector : [1, 0]) };
+      await seedStore(store, [{docId: 'doc', path: 'table.docx', chunks: [
+        {chunkId: 'a', text: '(matrix 1) Row: Red | A: X | B: —\n(matrix 1) Row: Grey | A: — | B: X'},
+        {chunkId: 'b', text: '(matrix 1) Row: Blue | A: X | B: X'},
+      ]}], embedder);
+      const surface = createRetrievalSurface({store, embedder, config: {hybridFloor: 0.643}});
+      const query = 'Compare rows "Red" and "Blue"';
+      expect((await surface.search(query, 4)).map(r => r.text)).toEqual([
+        '(matrix 1) Row: Red | A: X | B: —', '(matrix 1) Row: Blue | A: X | B: X',
+      ]);
+      expect(await surface.search(query + ' during 2025', 4)).toEqual([]);
+      expect(await surface.search(query + ' on the Fall form', 4)).toEqual([]);
+      expect(await surface.search(query + ' for Table X', 4)).toEqual([]);
+      store.db.prepare('UPDATE chunks SET text = ? WHERE id = ?').run('(matrix 2) Row: Blue | A: X | B: X', 'b');
+      expect(await surface.search(query, 4)).toEqual([]);
+      store.db.prepare('UPDATE chunks SET text = ? WHERE id = ?').run('(matrix 1) Row: Blue | A: X | B: X', 'b');
+      expect(await surface.search(query, 4)).toHaveLength(2);
+      blueRowVector = [0, 1]; // Change only the Blue subquery, leaving stored vectors and full query fixed.
+      expect(await surface.search(query, 4)).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  itReal('gates prebuilt vectors by actual cosine when their lengths differ', async () => {
+    const dir = makeTempDir('b7-cosine-');
+    const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: 2, repoRoot: REPO_ROOT });
+    try {
+      const embedder: EmbeddingSurface = {
+        modelId: 'test',
+        embed: async texts => texts.map(text => {
+          if (text === 'parallel') return [0.1, 0];
+          if (text === 'distractor') return [0.55 ** 2, 0.55 * Math.sqrt(1 - 0.55 ** 2)];
+          return [1, 0];
+        }),
+      };
+      await seedStore(store, [{ docId: 'doc', path: 'file.md', chunks: [
+        { chunkId: 'a', text: 'parallel' }, { chunkId: 'b', text: 'distractor' },
+      ] }], embedder);
+      const rows = await hybridRetrieve('query', { store, embedder, hybridFloor: 0.643 });
+      expect(rows.map(row => row.chunkId)).toEqual(['a']);
+    } finally {
+      store.close();
+    }
+  });
+
   itReal('an empty store returns [] and never calls the reranker', async () => {
     const dir = makeTempDir('b7-c1-empty-');
     const store = openStore({ dbPath: path.join(dir, 'store.sqlite'), dims: DIMS, repoRoot: REPO_ROOT });

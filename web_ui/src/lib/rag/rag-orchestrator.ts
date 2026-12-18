@@ -90,9 +90,9 @@ export function capHistoryToBudget(
   budgetTokens: number = HISTORY_BUDGET_TOKENS
 ): RAGHistoryTurn[] {
   if (!Array.isArray(history) || history.length === 0) return [];
-  const estimate = (content: string): number => Math.ceil((content?.length ?? 0) / CHARS_PER_TOKEN);
+  const estimate = (content: string): number => estimateTokens(content, CHARS_PER_TOKEN);
   const joinedLength = (window: RAGHistoryTurn[]): number =>
-    window.reduce((sum, turn) => sum + turn.content.length + 1, 0);
+    window.reduce((sum, turn) => sum + budgetUnits(turn.content) + 1, 0);
 
   // 1. Newest-fit walk; the newest turn is tail-truncated to the budget.
   // (Local named `windowed`, not `window` — the persisted-keys guardrail
@@ -104,7 +104,7 @@ export function capHistoryToBudget(
     if (newestFirst.length === 0) {
       const content =
         estimate(turn.content) > budgetTokens
-          ? turn.content.slice(0, budgetTokens * CHARS_PER_TOKEN)
+          ? fitPrefix(turn.content, budgetTokens * CHARS_PER_TOKEN)
           : turn.content;
       newestFirst.push({ role: turn.role, content });
       used = estimate(content);
@@ -136,7 +136,7 @@ export function capHistoryToBudget(
       const reserve = Math.min(estimate(newestUser.content), Math.floor(budgetTokens / 2));
       const userTurn: RAGHistoryTurn = {
         role: 'user',
-        content: newestUser.content.slice(0, reserve * CHARS_PER_TOKEN),
+        content: fitPrefix(newestUser.content, reserve * CHARS_PER_TOKEN),
       };
       // Rebuild around the newest exchange: pair the forced user turn with
       // the NEWEST kept turn (the latest answer), not the oldest — dropping
@@ -145,7 +145,7 @@ export function capHistoryToBudget(
       const answerReserve = Math.max(1, budgetTokens - reserve);
       windowed = [
         userTurn,
-        { role: answer.role, content: answer.content.slice(0, answerReserve * CHARS_PER_TOKEN) },
+        { role: answer.role, content: fitPrefix(answer.content, answerReserve * CHARS_PER_TOKEN) },
       ];
     }
   }
@@ -159,8 +159,8 @@ export function capHistoryToBudget(
   while (windowed.length > 0 && Math.ceil(joinedLength(windowed) / CHARS_PER_TOKEN) > budgetTokens) {
     const last = windowed[windowed.length - 1]!;
     const excess = joinedLength(windowed) - budgetTokens * CHARS_PER_TOKEN;
-    if (last.content.length > excess) {
-      last.content = last.content.slice(0, last.content.length - excess);
+    if (budgetUnits(last.content) > excess) {
+      last.content = fitPrefix(last.content, budgetUnits(last.content) - excess);
     } else {
       windowed.pop();
     }
@@ -693,18 +693,8 @@ export class RAGOrchestrator {
       maxTokens,
     });
     const contextBudgetChars = Math.max(0, (DEFAULT_N_CTX - reservedTokens) * CHARS_PER_TOKEN);
-    let usedChars = 0;
-    let droppedForBudget = 0;
-    const budgeted: SearchResult[] = [];
-    for (const chunk of contextChunks) {
-      const len = (chunk.text ?? '').length;
-      if (usedChars + len <= contextBudgetChars) {
-        budgeted.push(chunk);
-        usedChars += len;
-      } else {
-        droppedForBudget++;
-      }
-    }
+    const budgeted = fitContextRows(contextChunks, contextBudgetChars);
+    const droppedForBudget = contextChunks.length - budgeted.length;
     contextChunks = budgeted;
 
     // #364 (E10): drop-conditional browser budget diagnostics — the twin of
@@ -941,13 +931,47 @@ export class RAGOrchestrator {
   }
 }
 
-/**
- * Conservative token estimate from character count (F11). The LLM service
- * exposes no tokenizer, so ~chars/4 is used as a lower-bound approximation with
- * an explicit safety margin applied by the caller.
- */
+// Reserve the UTF-8 byte fallback for dense scripts. The browser has no
+// shared loaded tokenizer and rare Han may cost three tokens per character.
+const CJK_RANGE = /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]/;
+const REPLACEMENT_OR_SURROGATE = /[\ud800-\udfff\ufffd]/;
+
+function budgetUnits(text: string): number {
+  let units = 0;
+  for (const char of text) {
+    if (char.length === 2) units += 4 * CHARS_PER_TOKEN;
+    else if (REPLACEMENT_OR_SURROGATE.test(char)) units += 3 * CHARS_PER_TOKEN;
+    else units += CJK_RANGE.test(char) ? 3 * CHARS_PER_TOKEN : 1;
+  }
+  return units;
+}
+
+// Include the same numbering and separators that buildContext renders.
+export function fitContextRows<T extends { text?: string }>(chunks: T[], budget: number): T[] {
+  let used = 0;
+  const kept: T[] = [];
+  for (const chunk of chunks) {
+    const cost = budgetUnits(`[${kept.length + 1}] ${chunk.text ?? ''}\n\n`);
+    if (used + cost > budget) continue;
+    kept.push(chunk);
+    used += cost;
+  }
+  return kept;
+}
+
+function fitPrefix(text: string, limit: number): string {
+  let units = 0;
+  let end = 0;
+  for (const char of text) {
+    units += budgetUnits(char);
+    if (units > limit) break;
+    end += char.length;
+  }
+  return text.slice(0, end).replace(/[\ud800-\udfff]/gu, '\ufffd');
+}
+
 function estimateTokens(text: string, charsPerToken: number): number {
-  return Math.ceil((text?.length ?? 0) / charsPerToken);
+  return Math.ceil(budgetUnits(text ?? '') / charsPerToken);
 }
 
 /**

@@ -97,7 +97,7 @@ describe('b7 C17: a zero relevance floor is honestly reported as not floor-gatin
         store,
         embedder,
         reranker,
-        config: { topK: 2, candidateMultiplier: 1, relevanceFloor: 0 },
+        config: { rerankDefault: true, topK: 2, candidateMultiplier: 1, relevanceFloor: 0 },
       });
       expect(surface.floorActive, 'a 0 floor gates nothing — the surface must not claim a floor decision').toBe(false);
 
@@ -123,7 +123,7 @@ describe('b7 C17: a zero relevance floor is honestly reported as not floor-gatin
         store,
         embedder,
         reranker: stubReranker(),
-        config: { topK: 2, candidateMultiplier: 1 },
+        config: { rerankDefault: true, topK: 2, candidateMultiplier: 1 },
       });
       expect(surface.floorActive, 'no wired floor -> no floor decision to claim').toBe(false);
       const rows = await surface.search('b7floorzebra', 2);
@@ -140,7 +140,7 @@ describe('b7 C17: a zero relevance floor is honestly reported as not floor-gatin
         store,
         embedder,
         reranker: stubReranker(),
-        config: { topK: 2, candidateMultiplier: 1, relevanceFloor: 0.5 },
+        config: { rerankDefault: true, topK: 2, candidateMultiplier: 1, relevanceFloor: 0.5 },
       });
       expect(surface.floorActive, 'a real floor on the live rerank path is still floor-qualified').toBe(true);
       // The unchanged filter: the 0-mapped NaN row now DROPS at floor 0.5.

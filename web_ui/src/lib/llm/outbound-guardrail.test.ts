@@ -39,7 +39,8 @@ const ALLOWLIST: Record<string, [number, string]> = {
   // 17: DELETE /documents/:id uses the same token-guarded backend client (#412).
   'lib/api/client.ts': [17, 'desktop backend loopback API (token-guarded) / same-origin; DELETE /documents/:id (#412)'],
   'lib/api/auth.ts': [2, 'same-origin auth routes of the app backend'],
-  'lib/api/streaming.ts': [1, 'desktop backend /ask/stream SSE (loopback)'],
+  'lib/api/streaming.ts': [1, 'desktop backend /ask/stream and /medical/stream SSE (loopback)'],
+  'pages/MedicalTrainingPage.tsx': [2, 'desktop loopback POST /medical/session start and end with X-Desktop-Token (#462)'],
   'lib/desktop-session.tsx': [1, 'desktop backend GET /status/models (loopback)'],
   'lib/inference/InferenceModeContext.tsx': [1, 'desktop backend GET /auth/status connectivity probe (loopback)'],
   'lib/models/model-manifest.ts': [1, 'same-origin packaged model manifest'],

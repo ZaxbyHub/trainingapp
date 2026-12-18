@@ -111,7 +111,7 @@ async function startServer(): Promise<Fixture> {
     embedder,
     // descending-by-window-index: preserves fused rank order (citations/
     // learn expectations) while keeping every window chunk above the floor
-    reranker: { score: async (_q: string, texts: string[]) => texts.map((_, i) => 0.9 - i * 0.001) },
+    reranker: { score: async (_q: string, texts: string[]) => texts.map((_, i) => 1 - i * 0.000001) },
     config: { relevanceFloor: CALIBRATED_RELEVANCE_FLOOR },
   });
   const engine = new StubEngine();

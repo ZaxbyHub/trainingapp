@@ -82,6 +82,8 @@ export interface PressureMonitorOptions {
   pressureSustainedMs?: number;
   /** Default: pressureSustainedMs. */
   recoverySustainedMs?: number;
+  /** Extra cold-load headroom during recovery only. */
+  recoveryReserveGb?: () => number;
   /** Clock seam, default Date.now. */
   nowMs?: () => number;
 }
@@ -152,7 +154,8 @@ export function createPressureMonitor(options: PressureMonitorOptions = {}): Pre
   return {
     observe(freeBytes, atMs) {
       const stamp = atMs ?? nowMs();
-      if (freeBytes < thresholdBytes) {
+      const reserve = downgradedLatch ? (options.recoveryReserveGb?.() ?? 0) * GIB : 0;
+      if (freeBytes < thresholdBytes + reserve) {
         recoveryStreakStartMs = null;
         recoveryEligibleLatch = false;
         if (pressureStreakStartMs === null) pressureStreakStartMs = stamp;

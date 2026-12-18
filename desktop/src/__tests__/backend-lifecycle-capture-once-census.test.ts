@@ -63,6 +63,7 @@ function suspendingRetrievalSurface(): { surface: RetrievalSurface; release: () 
   });
   const surface: RetrievalSurface = {
     floorActive: true,
+    rerankDefault: true,
     search: async () => {
       await gate;
       return [{ text: 'row', source: 'a.md', similarity: 0.9 }];

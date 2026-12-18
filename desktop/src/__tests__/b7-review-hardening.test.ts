@@ -137,6 +137,7 @@ describe('b7 review hardening (PR #102 findings)', () => {
         store: fx.store,
         embedder: fx.embedder,
         reranker: flaky,
+        config: { rerankDefault: true },
       });
       const first = await surface.search('b7zebra', 4);
       expect(first.length).toBeGreaterThanOrEqual(1); // degraded, not thrown
@@ -180,7 +181,7 @@ describe('b7 review hardening (PR #102 findings)', () => {
         embedder: fx.embedder,
         reranker: broken,
         // A floor that would empty reranked RRF-scale results if wrongly applied.
-        config: { relevanceFloor: 1.0 },
+        config: { rerankDefault: true, relevanceFloor: 1.0 },
       });
       const rows = await withBrokenFloor.search('b7zebra', 4);
       expect(rows.length).toBeGreaterThanOrEqual(1);

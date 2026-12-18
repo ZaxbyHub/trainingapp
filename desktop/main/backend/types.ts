@@ -238,6 +238,7 @@ export interface CancellationFlag {
 }
 
 export interface EngineQueryOptions {
+  medical?: { session: string; retrieval: boolean };
   nResults?: number;
   history?: unknown[];
   pinnedSlide?: PinnedSlideEvidence;
@@ -389,8 +390,8 @@ export interface ModelStatus {
   engine: 'stub' | 'llama.cpp' | 'external';
   profile: string;
   models: {
-    quality: { present: boolean; path?: string };
-    fast: { present: boolean; path?: string };
+    quality: { present: boolean; path?: string; loadedModel?: string };
+    fast: { present: boolean; path?: string; loadedModel?: string };
   };
   /** #133: resident-model load state for the renderer's chat gating.
    *  `loading` = a model load is in flight (chat disabled with a notice);
@@ -498,6 +499,9 @@ export interface EngineSurface {
    * Optional: StubEngine no-ops; callers must tolerate its absence.
    */
   preflight?(): Promise<void>;
+  startMedical?(session: string): Promise<void>;
+  isMedicalActive?(session: string): boolean;
+  endMedical?(session: string): Promise<void>;
   /**
    * B9 (issue #67): launch-time model presence for GET /status/models.
    * Reports which inference profiles have their GGUF staged on disk (never
@@ -557,6 +561,8 @@ export interface EngineSurface {
    */
   captureSettingsState?(): unknown;
   restoreSettingsState?(snapshot: unknown): void;
+  readonly profileThresholdGb?: number;
+  readonly recoveryReserveGb?: number;
   responseSettings(): Record<string, unknown>;
   /**
    * universal-provider-settings-overhaul: the non-secret external.* settings

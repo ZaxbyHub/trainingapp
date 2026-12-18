@@ -142,6 +142,19 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface RetrievedContext {
+  sources: string[];
+  contextLength: number;
+  texts: string[];
+  cited: CitedChunk[];
+  /** C5 (issue #72): whether the returned scores were gated by the
+   *  appropriate gate for this request. Custom surfaces
+   *  without the flag count as qualified (pre-C5 behavior). */
+  floorActive: boolean;
+  /** Recompute all provenance from the same snapshot without a second query. */
+  withoutLastRow(): RetrievedContext;
+}
+
 /**
  * STUB backend state (in-memory, per-host). B5/B6 replace this with the
  * shared SQLite store; B7 binds real retrieval. Nothing here persists.
@@ -232,16 +245,7 @@ export class StubEngine implements EngineSurface {
     nResults?: number,
     contextCharCeiling?: number,
     pinnedSlide?: EngineQueryOptions['pinnedSlide'],
-  ): Promise<{
-    sources: string[];
-    contextLength: number;
-    texts: string[];
-    cited: CitedChunk[];
-    /** C5 (issue #72): whether the returned scores were gated by the
-     *  calibrated relevance floor (reranker path live). Custom surfaces
-     *  without the flag count as qualified (pre-C5 behavior). */
-    floorActive: boolean;
-  } | null> {
+  ): Promise<RetrievedContext | null> {
     // Capture ONCE before the await (the issue #185 / getStats pattern at the
     // bottom of this file): a detach landing inside the search await window
     // must not null-deref, and the fields reported below must describe the
@@ -251,10 +255,12 @@ export class StubEngine implements EngineSurface {
     // settings-wiring-honesty: the REQUESTED rerank flag rides each query, so
     // a stored rag_reranking_enabled takes effect without a surface rebuild.
     const rerank = this.requestedRerank();
+    const legacyQualified = surface?.floorActive !== false && rerank;
     const retrieved = surface === null ? [] : await surface.search(question, n, { rerank });
     const pinnedRows = pinnedSlide?.chunks.map((chunk) => ({ ...chunk, similarity: chunk.score })) ?? [];
     const pinnedIds = new Set(pinnedRows.map((chunk) => chunk.chunkId));
-    const allRows = [...pinnedRows, ...retrieved.filter((row) => row.chunkId === undefined || !pinnedIds.has(row.chunkId))];
+    const unpinned = retrieved.filter(row => row.chunkId === undefined || !pinnedIds.has(row.chunkId));
+    const allRows = [...pinnedRows, ...unpinned];
     if (allRows.length === 0) return null;
     // Issue #157: budget at row level when the assembly site supplies a
     // ceiling; without one (stub path, pre-#157 callers) every row survives.
@@ -273,34 +279,40 @@ export class StubEngine implements EngineSurface {
         scale: 'char-budget',
       });
     }
-    const sources: string[] = [];
-    for (const row of survivors) {
-      if (!sources.includes(row.source)) sources.push(row.source);
-    }
-    return {
-      sources,
-      contextLength: survivors.reduce((total, row) => total + row.text.length, 0),
-      texts: survivors.map((row) => row.text),
-      // Per-query (issue #72 contract): a rerank-off query skipped the
-      // reranker, so its scores were never floor-gated.
-      floorActive: (surface?.floorActive !== false && rerank) || survivors.some((row) => row.chunkId !== undefined && pinnedIds.has(row.chunkId)),
-      // D6 (issue #82): cited chunk ids + scores for the learn assembler
-      // (rows whose surface predates chunkId are simply absent from cited).
-      cited: survivors
-        .filter((row): row is typeof row & { chunkId: string } => typeof row.chunkId === 'string')
-        .map((row) => ({
-          chunkId: row.chunkId,
-          score: row.similarity,
-          source: row.source,
-          // C4 (issue #71): pack attribution rides the cited chunk so the
-          // server can serialize citations without re-querying the store.
-          packId: row.packId ?? null,
-          packVersion: row.packVersion ?? null,
-          packPublishedAt: row.packPublishedAt ?? null,
-          ...(row.pageNumber === undefined ? {} : { pageNumber: row.pageNumber }),
-          excerpt: Array.from(row.text.slice(0, 1200)).slice(0, 600).join(''),
-        })),
+    const summarize = (rows: typeof survivors): RetrievedContext => {
+      const sources: string[] = [];
+      for (const row of rows) {
+        if (!sources.includes(row.source)) sources.push(row.source);
+      }
+      return {
+        withoutLastRow: () => summarize(rows.slice(0, -1)),
+        sources,
+        contextLength: rows.reduce((total, row) => total + row.text.length, 0),
+        texts: rows.map((row) => row.text),
+        // A pin can establish its own provenance, never eligibility for
+        // adjacent unfiltered hits. Assess only rows that fit the prompt.
+        floorActive: rows.length > 0 && unpinned
+          .slice(0, Math.max(0, rows.length - pinnedRows.length))
+          .every(row => row.evidenceMode === undefined ? legacyQualified : row.evidenceMode !== 'unfiltered'),
+        // D6 (issue #82): cited chunk ids + scores for the learn assembler
+        // (rows whose surface predates chunkId are simply absent from cited).
+        cited: rows
+          .filter((row): row is typeof row & { chunkId: string } => typeof row.chunkId === 'string')
+          .map((row) => ({
+            chunkId: row.chunkId,
+            score: row.similarity,
+            source: row.source,
+            // C4 (issue #71): pack attribution rides the cited chunk so the
+            // server can serialize citations without re-querying the store.
+            packId: row.packId ?? null,
+            packVersion: row.packVersion ?? null,
+            packPublishedAt: row.packPublishedAt ?? null,
+            ...(row.pageNumber === undefined ? {} : { pageNumber: row.pageNumber }),
+            excerpt: Array.from(row.text.slice(0, 1200)).slice(0, 600).join(''),
+          })),
+      };
     };
+    return summarize(survivors);
   }
 
   async query(question: string, opts: EngineQueryOptions = {}): Promise<EngineQueryResult> {
@@ -322,13 +334,7 @@ export class StubEngine implements EngineSurface {
       opts.streamCallback?.(token);
       await delay(tokenDelayMs);
     }
-    // C5 (issue #72): "grounded" requires FLOOR-QUALIFIED evidence — at
-    // least one chunk of the final set scored at/above the active relevance
-    // floor. hybridRetrieve applies that floor only on the reranker path, so
-    // the floorActive flag (false when rerank is disabled, no reranker is
-    // attached, or the failure latch degraded the surface) forces "general"
-    // rather than letting raw-RRF results claim a relevance decision that
-    // was never made.
+    // Use the eligibility decision from the request that supplied these rows.
     const grounding: Grounding =
       context !== null && context.cited.length > 0 && context.floorActive
         ? 'grounded'
@@ -362,7 +368,9 @@ export class StubEngine implements EngineSurface {
   // calibrated floor). Detached (null), the deterministic B3 row remains.
   async search(query: string, nResults = 5): Promise<Array<{ text: string; source: string; similarity: number }>> {
     if (this.retrievalSurface !== null) {
-      return this.retrievalSurface.search(query, nResults, { rerank: this.requestedRerank() });
+      const rows = await this.retrievalSurface.search(query, nResults, { rerank: this.requestedRerank() });
+      // Eligibility is private to the grounding decision. Preserve the /search contract.
+      return rows.map(({ evidenceMode: _mode, ...row }) => row);
     }
     return [{ text: `Stub retrieval result for "${query}" (B7, issue #65).`, source: 'desktop-stub', similarity: 0.5 }];
   }
@@ -460,7 +468,8 @@ export class StubEngine implements EngineSurface {
   requestedRerank(): boolean {
     if (this.explicitKeys.has('rag_reranking_enabled')) return this.settings.rag_reranking_enabled === true;
     const surfaceDefault = this.retrievalSurface?.rerankDefault;
-    return typeof surfaceDefault === 'boolean' ? surfaceDefault : DEFAULT_RETRIEVAL_CONFIG.rerank;
+    if (typeof surfaceDefault === 'boolean') return surfaceDefault;
+    return DEFAULT_RETRIEVAL_CONFIG.rerankDefault;
   }
 
   /**

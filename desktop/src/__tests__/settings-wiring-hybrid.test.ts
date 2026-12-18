@@ -76,7 +76,11 @@ describe('settings-wiring-honesty: per-query rerank flag on the real retrieval s
           return texts.map(() => 0.95);
         },
       };
-      const surface = createRetrievalSurface({ store, embedder, reranker });
+      const hybrid = createRetrievalSurface({ store, embedder, reranker });
+      expect(hybrid.rerankDefault).toBe(false);
+      expect((await hybrid.search('swhzebra', 2)).length).toBeGreaterThan(0);
+      expect(scored).toBe(0);
+      const surface = createRetrievalSurface({ store, embedder, reranker, config: { rerankDefault: true } });
       expect(surface.rerankDefault).toBe(true);
 
       const off = await surface.search('swhzebra', 2, { rerank: false });

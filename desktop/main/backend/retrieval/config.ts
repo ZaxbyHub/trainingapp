@@ -1,29 +1,24 @@
 // retrieval/config.ts — hybrid retrieval configuration (issue #65, B7).
 //
-// Mirrors the frozen-defaults + env-resolution pattern of
-// desktop/main/backend/ingest/config.ts. The defaults mirror the browser
-// balanced preset (web_ui/src/lib/rag/rag-presets.ts:24: topK 10,
-// candidateMultiplier 3, rerank true) plus RRF k=60, the value both the
-// browser fusion (rrf-fusion.ts) and the Python reference (utils.py rrf_fuse)
-// use. relevanceFloor is the CALIBRATED cross-encoder floor recorded in
-// docs/adr/0007-relevance-floor-calibration.md — deliberately NOT the
-// browser's un-revalidated 0.2 (web_ui/src/lib/rag/rag-orchestrator.ts:163).
-//
-// The floor gates RERANKER-scale sigmoid scores only. It is never applied to
-// raw RRF fused scores (a ~0.03-max scale): when no reranker ran, the floor is
-// bypassed entirely (see retrieval/hybrid.ts).
+// Separate evidence scales. Sigmoid scores come from the trained Ettin
+// head. For hybrid search use BGE cosine on normalized vectors. RRF scores
+// are ordinal and must never be compared to either floor (ADR-0007).
 
 export interface RetrievalConfig {
   /** Final result slice (`retrieval.topK`); per-leg fetch is topK * candidateMultiplier. */
   topK: number;
   /** Over-retrieval factor per leg and the reranker candidate window size. */
   candidateMultiplier: number;
-  /** Whether the worker cross-encoder reranks the fused window. */
+  /** Capability gate. Explicit env false also forbids per-query opt-in. */
   rerank: boolean;
+  /** Default request when the user has not chosen a mode. */
+  rerankDefault: boolean;
   /** Reciprocal Rank Fusion constant: score += 1/(rrfK + rank + 1). */
   rrfK: number;
   /** Calibrated floor on reranker sigmoid scores (scores < floor are dropped). */
   relevanceFloor: number;
+  /** Minimum BGE cosine for fused retrieval without a scorer. */
+  hybridFloor: number;
   /** C4 (issue #71) packs.recency.floor: multiplier floor reached at floorMonths age. */
   packsRecencyFloor: number;
   /** C4 (issue #71) packs.recency.floorMonths: age (30.44-day months) at which the floor is reached. */
@@ -36,6 +31,7 @@ export const RETRIEVAL_TOPK_ENV = 'TRAININGAPP_RETRIEVAL_TOPK';
 export const RETRIEVAL_CANDIDATE_MULTIPLIER_ENV = 'TRAININGAPP_RETRIEVAL_CANDIDATE_MULTIPLIER';
 export const RETRIEVAL_RERANK_ENV = 'TRAININGAPP_RETRIEVAL_RERANK';
 export const RETRIEVAL_RRF_K_ENV = 'TRAININGAPP_RETRIEVAL_RRF_K';
+export const RETRIEVAL_HYBRID_FLOOR_ENV = 'TRAININGAPP_RETRIEVAL_HYBRID_FLOOR';
 export const RETRIEVAL_RELEVANCE_FLOOR_ENV = 'TRAININGAPP_RETRIEVAL_RELEVANCE_FLOOR';
 export const PACKS_RECENCY_FLOOR_ENV = 'TRAININGAPP_PACKS_RECENCY_FLOOR';
 export const PACKS_RECENCY_FLOOR_MONTHS_ENV = 'TRAININGAPP_PACKS_RECENCY_FLOOR_MONTHS';
@@ -44,17 +40,20 @@ export const PACKS_RECENCY_HALF_LIFE_MONTHS_ENV = 'TRAININGAPP_PACKS_RECENCY_HAL
 /**
  * Calibrated on the ettin-reranker-32m-v1 cross-encoder over the A4 tier-0
  * eval set (positives = expected-document chunks, negatives = other docs);
- * procedure and histogram in docs/adr/0007-relevance-floor-calibration.md.
+ * procedure and results in docs/adr/0007-relevance-floor-calibration.md.
  * Must stay in lockstep with the ADR's `floor:` line (pinned by C2).
  */
-export const CALIBRATED_RELEVANCE_FLOOR = 0.569387;
+export const CALIBRATED_RELEVANCE_FLOOR = 0.999070998058581;
+export const CALIBRATED_HYBRID_FLOOR = 0.6431916803121567;
 
 export const DEFAULT_RETRIEVAL_CONFIG: Readonly<RetrievalConfig> = Object.freeze({
   topK: 10,
   candidateMultiplier: 3,
   rerank: true,
+  rerankDefault: false,
   rrfK: 60,
   relevanceFloor: CALIBRATED_RELEVANCE_FLOOR,
+  hybridFloor: CALIBRATED_HYBRID_FLOOR,
   packsRecencyFloor: 0.85,
   packsRecencyFloorMonths: 18,
   packsRecencyHalfLifeMonths: 9,
@@ -109,7 +108,9 @@ export function resolveRetrievalConfig(env?: Record<string, string | undefined>)
       CANDIDATE_MULTIPLIER_MAX,
     ),
     rerank: boolOrFallback(source[RETRIEVAL_RERANK_ENV], DEFAULT_RETRIEVAL_CONFIG.rerank),
+    rerankDefault: boolOrFallback(source[RETRIEVAL_RERANK_ENV], DEFAULT_RETRIEVAL_CONFIG.rerankDefault),
     rrfK: positiveInt(source[RETRIEVAL_RRF_K_ENV], DEFAULT_RETRIEVAL_CONFIG.rrfK, RRF_K_MAX),
+    hybridFloor: floorOrFallback(source[RETRIEVAL_HYBRID_FLOOR_ENV], DEFAULT_RETRIEVAL_CONFIG.hybridFloor),
     relevanceFloor: floorOrFallback(
       source[RETRIEVAL_RELEVANCE_FLOOR_ENV],
       DEFAULT_RETRIEVAL_CONFIG.relevanceFloor,

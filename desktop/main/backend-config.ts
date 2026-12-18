@@ -8,7 +8,7 @@ import { getCurrentStore } from './backend/store/sqlite-store.js';
 export interface ProductionEngineOptions {
   userDataPath: string;
   gpuVerdictDir?: string;
-  models?: { quality?: string; fast?: string };
+  models?: { quality?: string; fast?: string; medical?: string };
   externalProvider: { secretStore: SecretStore; airgap: boolean; auditSink?: CustodyProvider };
 }
 
@@ -22,7 +22,7 @@ export interface ProductionStartupOptions {
   mode?: BackendHostConfig['mode'];
   packsRoot?: string;
   storeBackupsDir?: string;
-  models?: { quality?: string; fast?: string };
+  models?: { quality?: string; fast?: string; medical?: string };
   allowedOrigins?: string[];
   onIngestProgress?: BackendHostConfig['onIngestProgress'];
   onMemoryEvent?: BackendHostConfig['onMemoryEvent'];

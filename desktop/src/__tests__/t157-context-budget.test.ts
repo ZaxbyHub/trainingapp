@@ -17,10 +17,7 @@
 //      template construction, with sources/context_length unchanged vs the
 //      retrieval rows.
 //
-// Import discipline: NOTHING here imports node-llama-cpp directly. The engine
-// runs on an injected llamaFactory RecordingBackend (CI-safe, no weights, no
-// native backend), mirroring the b4-llama-engine Group A harness.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,6 +33,45 @@ const GB = 1024 ** 3;
 const CHARS_PER_TOKEN = 4; // browser F11 parity (rag-orchestrator CHARS_PER_TOKEN)
 /** System prompt + chat-template control tokens + the question line. */
 const TEMPLATE_MARGIN_TOKENS = 512;
+
+// Exercise the production backend with a deterministic one-token-per-character
+// wrapper. The earlier character estimate allows more text than this tokenizer.
+type Turn = {type: string; text?: string; response?: string[]};
+const prompt = vi.hoisted(() => vi.fn(async (_question: string, _history: Turn[]) => 'response'));
+vi.mock('node-llama-cpp', () => ({
+  getLlama: async () => ({
+    loadModel: async () => ({
+      tokenizer: (text: string) => text.split(''),
+      createContext: async () => ({getSequence: () => ({}), dispose: async () => {}}),
+      dispose: async () => {},
+    }),
+    dispose: async () => {},
+  }),
+  readGgufFileInfo: async () => ({metadata: {}}),
+  appendUserMessageToChatHistory: (history: Turn[], text: string) => [...history, {type: 'user', text}],
+  LlamaChatSession: class {
+    history: Turn[];
+    constructor({systemPrompt}: {systemPrompt: string}) {
+      this.history = [{type: 'system', text: systemPrompt}];
+    }
+    resetChatHistory() { this.history = []; }
+    getChatHistory() { return this.history; }
+    setChatHistory(history: Turn[]) { this.history = history; }
+    chatWrapper = {
+      generateContextState({chatHistory}: {chatHistory: Turn[]}) {
+        const rendered = chatHistory.map(turn => turn.text ?? turn.response?.join('')).join('\n');
+        return {contextText: {tokenize: (tokenizer: (text: string) => string[]) => tokenizer(rendered)}};
+      },
+    };
+    prompt(question: string) { return prompt(question, this.history); }
+  },
+}));
+
+const roots: string[] = [];
+afterEach(() => {
+  prompt.mockClear();
+  for (const root of roots.splice(0)) fs.rmSync(root, {recursive: true, force: true});
+});
 
 /** Records every generate() question — the assembled grounded prompt. */
 class RecordingBackend implements LlamaEngineBackend {
@@ -57,9 +93,10 @@ class RecordingBackend implements LlamaEngineBackend {
   }
 }
 
-/** Quality-profile engine on the recording backend (default maxTokens 1024). */
-function makeEngine(): { engine: LlamaEngine; backend: RecordingBackend } {
+/** Quality-profile engine on the recording or tokenizer backend (default maxTokens 1024). */
+function makeEngine(useTokenizer = false): { engine: LlamaEngine; backend: RecordingBackend } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't157-checks-'));
+  roots.push(dir);
   const quality = path.join(dir, 'q.gguf');
   const fast = path.join(dir, 'f.gguf');
   fs.writeFileSync(quality, 'x', 'utf8');
@@ -70,7 +107,8 @@ function makeEngine(): { engine: LlamaEngine; backend: RecordingBackend } {
     freeMemBytes: () => 8 * GB,
     cpuCount: () => 8,
     models: { quality, fast },
-    llamaFactory: async () => backend,
+    vulkan: false,
+    ...(useTokenizer ? {} : {llamaFactory: async () => backend}),
   });
   return { engine, backend };
 }
@@ -86,6 +124,44 @@ function fixedSurface(rows: Array<{ text: string; source: string; similarity: nu
 }
 
 describe('C1 grounded prompt must fit the CONTEXT_SIZE budget', () => {
+  it.each([0, 200, 3700])('refits evidence and provenance with an older turn of %i characters', async size => {
+    const { engine } = makeEngine(true);
+    // Two passages fit the window alone, but not with the answer reserve.
+    const first = 'first'.padEnd(3700, 'x');
+    const second = 'second'.padEnd(3700, 'x');
+    const rows = [first, second].map((text, i) => ({ text, source: 'doc' + i, chunkId: 'id' + i, similarity: 1 }));
+    engine.attachRetrievalSurface(fixedSurface(rows));
+    const history = size ? [
+      {role: 'user', content: 'old'.padEnd(size, 'y')},
+      {role: 'assistant', content: 'old answer'},
+      {role: 'user', content: 'recent'},
+      {role: 'assistant', content: 'recent answer'},
+    ] : [];
+    const result = await engine.query('final question', {history});
+    expect(prompt).toHaveBeenCalledOnce();
+    const [question, seeded] = prompt.mock.calls[0]!;
+    expect(question).toContain('[1] ' + first);
+    expect(question).not.toContain('second');
+    expect(question).toMatch(/final question$/);
+    expect(seeded).toEqual([
+      {type: 'system', text: expect.any(String)},
+      ...historyToChatHistory(size === 3700 ? history.slice(2) : history),
+    ]);
+    expect(result.sources).toEqual(['doc0']);
+    expect(result.cited?.map(row => row.chunkId)).toEqual(['id0']);
+    expect(result.context_length).toBe(3700);
+    await engine.shutdown();
+  });
+
+  it('refuses an irreducible tokenizer overflow before prompting', async () => {
+    const {engine} = makeEngine(true);
+    await expect(engine.query('q'.repeat(7400))).rejects.toThrow(
+      'Question and answer exceed the model context. Shorten the question.',
+    );
+    expect(prompt).not.toHaveBeenCalled();
+    await engine.shutdown();
+  });
+
   it('overflowing retrieved context is trimmed by dropping trailing whole chunks', async () => {
     const { engine, backend } = makeEngine();
     // 10 chunks (rag_n_results max) x 8192 chars (rag_chunk_size max) — every

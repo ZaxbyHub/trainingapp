@@ -1840,7 +1840,7 @@ const COMPUTED_SPECIFIER_ALLOWLIST: ComputedSpecifierSite[] = [];
 // them. Element keys are matched on their COOKED text (escapes decoded).
 
 /** The three parse entry-point method names, as reachable call forms. */
-const PARSER_ENTRY_NAMES = ['loadAsync', 'extractRawText', 'getDocument'] as const;
+const PARSER_ENTRY_NAMES = ['loadAsync', 'extractRawText', 'convertToHtml', 'getDocument'] as const;
 
 interface ParserCallSite {
   file: string;
@@ -8972,7 +8972,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     ]);
     // Secondary AST parser-CALL guard (amendment (j) — dot / element /
     // optional / bare forms; see the parser-CALL guard comment).
-    expect(filesCallingParserEntry(files, 'extractRawText'), 'only the doc child may call extractRawText(').toEqual([
+    expect(filesCallingParserEntry(files, 'convertToHtml'), 'only the doc child may call convertToHtml(').toEqual([
       DOC_CHILD_RELATIVE,
     ]);
     expect(filesCallingParserEntry(files, 'getDocument'), 'only the doc child may call getDocument(').toEqual([
@@ -8980,15 +8980,15 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     ]);
     // INV-3 (amendment (m)): every RUNTIME reference — aliases, .call/.apply/
     // .bind, destructuring, handles handed across modules — not only calls.
-    expect(filesReferencingParserEntry(files, 'extractRawText'), 'only the doc child may reference extractRawText').toEqual([
+    expect(filesReferencingParserEntry(files, 'convertToHtml'), 'only the doc child may reference convertToHtml').toEqual([
       DOC_CHILD_RELATIVE,
     ]);
     expect(filesReferencingParserEntry(files, 'getDocument'), 'only the doc child may reference getDocument').toEqual([
       DOC_CHILD_RELATIVE,
     ]);
     // The other mammoth entry points: allowed in the doc child only (the
-    // planned child uses extractRawText alone, so these sets may be empty).
-    for (const name of ['convertToHtml', 'convertToMarkdown']) {
+    // DOCX table walker uses convertToHtml, so these sets may be empty).
+    for (const name of ['extractRawText', 'convertToMarkdown']) {
       expect(
         filesReferencingParserEntry(files, name).filter((file) => file !== DOC_CHILD_RELATIVE),
         `only the doc child may reference ${name}`,
@@ -9663,7 +9663,7 @@ describe('#320 AC1 S1/S2: no docx/pptx/pdf parser and no zip cap remain in the m
     expect(filesLoading(childSites, JSZIP_SPECIFIER), 'the doc child loads jszip').toEqual([DOC_CHILD_RELATIVE]);
     expect(filesLoading(childSites, PDFJS_SPECIFIER), 'the doc child loads pdfjs-dist').toEqual([DOC_CHILD_RELATIVE]);
     const childCalls = parserCallSitesInSource(childText, DOC_CHILD_RELATIVE);
-    expect(childCalls.map((site) => site.name).includes('extractRawText'), 'the doc child calls extractRawText').toBe(true);
+    expect(childCalls.map((site) => site.name).includes('convertToHtml'), 'the doc child calls convertToHtml').toBe(true);
     expect(childCalls.map((site) => site.name).includes('loadAsync'), 'the doc child calls loadAsync').toBe(true);
     expect(childCalls.map((site) => site.name).includes('getDocument'), 'the doc child calls getDocument').toBe(true);
 

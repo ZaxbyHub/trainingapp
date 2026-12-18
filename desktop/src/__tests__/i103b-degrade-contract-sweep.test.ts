@@ -248,7 +248,7 @@ describe('i103b degrade contract sweep (#167)', () => {
           throw new Error('injected reranker failure');
         });
         const broken: RerankerSurface = { score };
-        const surface = createRetrievalSurface({ store, embedder, reranker: broken });
+        const surface = createRetrievalSurface({ store, embedder, reranker: broken, config: { rerankDefault: true } });
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         // First search: the reranker throws, the line fires, fused results return.
         const first = await surface.search('i103bzebra', 4);

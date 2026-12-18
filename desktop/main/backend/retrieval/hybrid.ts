@@ -24,6 +24,7 @@
 import { StoreUnavailableError, type StoreHandle } from '../store/sqlite-store.js';
 import type { EmbeddingSurface } from '../ingest/embedder.js';
 import { applyRecencyPrior, precedenceWinner, type PackClaim } from './recency.js';
+import { DEFAULT_RETRIEVAL_CONFIG } from './config.js';
 import { normalizeForSearch } from '../ingest/normalize.js';
 
 /** One retrieved chunk with its final score (fused RRF*recency, or reranker). */
@@ -58,6 +59,7 @@ export interface HybridRetrievalOptions {
   reranker?: RerankerSurface | null;
   /** Floor on RERANKER scores only; rows with score < floor are dropped (== floor kept). */
   relevanceFloor?: number;
+  hybridFloor?: number;
   /** Recency multiplier per fused chunk; default recencyWeight (inert until C4/#71). */
   recency?: (chunk: RetrievedChunk) => number;
   /** C4 (issue #71) packs.recency.floor override; default 0.85 (recency.ts). */
@@ -74,7 +76,7 @@ export interface RetrievedChunkAttribution {
 
 /**
  * Per-query retrieval options (settings-wiring-honesty). `rerank: false` skips
- * the reranker for this query only — the fused, floor-free path, exactly the
+ * the reranker for this query only — the fused path, exactly the
  * rerank-disabled semantics. Omitted or true keeps the surface's own choice.
  */
 export interface RetrievalQueryOptions {
@@ -91,25 +93,22 @@ export interface RetrievalSurface {
       text: string;
       source: string;
       similarity: number;
+      /** Per-request decision, independent of subsequent worker failures. */
+      evidenceMode?: 'hybrid' | 'ettin' | 'unfiltered';
       chunkId?: string;
       pageNumber?: number;
     } & RetrievedChunkAttribution>
   >;
   /**
-   * C5 (issue #72): true while this surface's returned scores are
-   * floor-qualified — i.e. the calibrated relevance floor actually gated
-   * them (the reranker ran). False when the surface is on a fused,
-   * floor-free path (rerank disabled, no reranker attached, or the reranker
-   * failure latch degraded it), in which case no score proves relevance and
-   * grounding must resolve "general". Optional: engines treat a custom
-   * surface without the flag as floor-qualified (pre-C5 behavior).
+   * Live reranker capability for settings and legacy surfaces only.
+   * Results from this implementation carry their own evidenceMode.
    */
   readonly floorActive?: boolean;
   /**
    * settings-wiring-honesty: the rerank choice this surface was configured
-   * with (TRAININGAPP_RETRIEVAL_RERANK, default true) — the value a query
+   * with (desktop default hybrid, explicit env true opts in) — the value a query
    * follows when the user has not explicitly set rag_reranking_enabled.
-   * Optional: engines treat a custom surface without it as rerank-on.
+   * Optional. Custom surfaces inherit the shared hybrid default.
    */
   readonly rerankDefault?: boolean;
 }
@@ -251,11 +250,17 @@ export async function hybridRetrieve(
   // KNN form (contracts/tests/store-interop are the canonical query shape).
   const [queryVector] = await options.embedder.embed([boundedQuery]);
   options.assertStoreActive?.();
+  // Prebuilt packs can contain unnormalized vectors. Keep the indexed
+  // L2 candidate window, but evaluate its gate using the actual cosine.
+  const gated = !options.reranker && (options.hybridFloor ?? 0) > 0;
+  const vector = JSON.stringify(queryVector);
   const vectorRows = options.store.db
     .prepare(
-      'SELECT chunk_id, distance FROM embeddings WHERE embedding MATCH ? AND k = ? ORDER BY distance',
+      gated
+        ? 'SELECT chunk_id, distance, 1 - vec_distance_cosine(embedding, ?) AS cosine FROM embeddings WHERE embedding MATCH ? AND k = ? ORDER BY distance'
+        : 'SELECT chunk_id, distance FROM embeddings WHERE embedding MATCH ? AND k = ? ORDER BY distance',
     )
-    .all(JSON.stringify(queryVector), legK) as Array<{ chunk_id: string; distance: number }>;
+    .all(...(gated ? [vector, vector, legK] : [vector, legK])) as Array<{ chunk_id: string; cosine?: number | null }>;
   const vectorLeg = vectorRows.map((row) => row.chunk_id).slice(0, legK);
 
   // FTS5 leg: sanitized user query, best match first (rank is negated bm25).
@@ -268,7 +273,37 @@ export async function hybridRetrieve(
           .all(ftsMatch, legK) as Array<{ chunk_id: string }>)
   ).map((row) => row.chunk_id);
 
+  // Whole questions rarely match FTS's implicit AND. Give each quoted
+  // phrase its own small window so a comparison can find separate rows.
+  const phrases = new Set<string>();
+  for (const match of boundedQuery.matchAll(/["“]([^"”\n]{2,240})["”]/gu)) {
+    for (const part of match[1]!.split(/_{2,}/)) {
+      const words = normalizeForSearch(part).match(/[\p{L}\p{N}]+/gu);
+      if (words && words.join('').length >= 3) phrases.add('"' + words.join(' ') + '"');
+      if (phrases.size >= 4) break;
+    }
+    if (phrases.size >= 4) break;
+  }
   const fused = rrfFuse(vectorLeg, ftsLeg, rrfK);
+  for (const phrase of phrases) {
+    const matches = options.store.db.prepare(
+      'SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?',
+    ).all(phrase, Math.min(legK, 8)) as Array<{ chunk_id: string }>;
+    for (const [index, { chunk_id }] of matches.entries()) {
+      fused.set(chunk_id, (fused.get(chunk_id) ?? 0) + 1 / (rrfK + index + 1));
+    }
+    // A phrase match is a candidate, never a substitute for the cosine gate.
+    if (gated) {
+      const score = options.store.db.prepare(
+        'SELECT chunk_id, 1 - vec_distance_cosine(embedding, ?) AS cosine FROM embeddings WHERE chunk_id = ?',
+      );
+      for (const { chunk_id } of matches) {
+        if (vectorRows.some(v => v.chunk_id === chunk_id)) continue;
+        const row = score.get(vector, chunk_id) as typeof vectorRows[number] | undefined;
+        if (row) vectorRows.push(row);
+      }
+    }
+  }
   if (fused.size === 0) return [];
   const rows = loadChunkRows(options.store, [...fused.keys()]);
 
@@ -350,6 +385,16 @@ export async function hybridRetrieve(
       .sort((a, b) => b.score - a.score);
   }
 
+  // Keep fusion order and score intact.
+  // A lexical-only row outside the vector window has no verified distance.
+  if (gated && options.hybridFloor !== undefined) {
+    const floor = options.hybridFloor;
+    const eligible = new Set(vectorRows
+      .filter(({ cosine }) => typeof cosine === 'number' && Number.isFinite(cosine) && cosine >= floor)
+      .map(row => row.chunk_id));
+    ordered = ordered.filter(row => eligible.has(row.chunkId));
+  }
+
   return ordered.slice(0, topK);
 }
 
@@ -373,13 +418,16 @@ export function createRetrievalSurface(options: {
     topK?: number;
     candidateMultiplier?: number;
     rerank?: boolean;
+    rerankDefault?: boolean;
     rrfK?: number;
     relevanceFloor?: number;
+    hybridFloor?: number;
     packsRecencyFloor?: number;
     packsRecencyFloorMonths?: number;
   };
 }): RetrievalSurface {
   const config = options.config ?? {};
+  const rerankDefault = config.rerank !== false && (config.rerankDefault ?? DEFAULT_RETRIEVAL_CONFIG.rerankDefault);
   const effectiveReranker =
     config.rerank === false ? null : (options.reranker ?? null);
   let rerankerWarned = false;
@@ -388,10 +436,7 @@ export function createRetrievalSurface(options: {
   // broken worker on each query while only the log line latched (PRR-004,
   // PR #102 review).
   let reranker = effectiveReranker;
-  // C5 (issue #72): scores are relevance-floor-qualified exactly while the
-  // reranker path is live; the failure latch below flips this off so the
-  // grounding value can never claim a floor decision the pipeline did not
-  // make (see RetrievalSurface.floorActive).
+  // Report live reranker capability separately from per-request evidence.
   // Issue #280 (C3): a floor of 0 (or an unset/invalid one) never actually
   // GATES anything — every finite score passes `score >= 0`, and the
   // non-finite-to-0 mapping keeps even those rows — so floorActive must not
@@ -404,7 +449,7 @@ export function createRetrievalSurface(options: {
     get floorActive() {
       return floorActive;
     },
-    rerankDefault: config.rerank !== false,
+    rerankDefault,
     async search(query, nResults, queryOptions) {
       const source = options.store;
       const store = typeof source === 'function' ? source() : source;
@@ -415,12 +460,12 @@ export function createRetrievalSurface(options: {
       const request = { store, embedder: options.embedder, assertStoreActive };
       const topK = config.topK ?? 10;
       // settings-wiring-honesty: an explicit per-query `rerank: false` (the
-      // user's rag_reranking_enabled) takes the fused, floor-free path for
+      // user's rag_reranking_enabled) takes the fused path for
       // this query only; the surface-level latch and floorActive are not
       // touched, so the next rerank-on query uses the reranker again.
-      if (reranker !== null && queryOptions?.rerank !== false) {
+      if (reranker !== null && (queryOptions?.rerank ?? rerankDefault)) {
         // Production isolation: a broken reranker worker must never 500
-        // /search — that query degrades to fused, floor-free ordering (the
+        // /search — that query degrades to fused ordering (the
         // same semantics as rerank disabled) after a single warning, and the
         // latch keeps later queries on the degraded path.
         const scorer = reranker;
@@ -461,14 +506,16 @@ async function runSearch(
   config: {
     candidateMultiplier?: number;
     rerank?: boolean;
+    rerankDefault?: boolean;
     rrfK?: number;
     relevanceFloor?: number;
+    hybridFloor?: number;
     packsRecencyFloor?: number;
     packsRecencyFloorMonths?: number;
   },
   options: { store: StoreHandle; embedder: EmbeddingSurface; assertStoreActive: () => void },
 ): Promise<Array<{ text: string; source: string; similarity: number }>> {
-  const chunks = await hybridRetrieve(query, {
+  const retrieve = (text: string) => hybridRetrieve(text, {
     store: options.store,
     embedder: options.embedder,
     assertStoreActive: options.assertStoreActive,
@@ -479,17 +526,79 @@ async function runSearch(
     // The floor is meaningful only when a reranker will run (hybridRetrieve
     // enforces the same rule internally; passing it unconditionally is safe).
     relevanceFloor: config.relevanceFloor,
+    hybridFloor: config.hybridFloor,
     // C4 (issue #71): resolved packs.recency.* values reach the prior so the
     // env contract is honored end to end, not merely parsed.
     packsRecencyFloor: config.packsRecencyFloor,
     packsRecencyFloorMonths: config.packsRecencyFloorMonths,
   });
+  let chunks = await retrieve(query);
   options.assertStoreActive();
+
+  // Split only unqualified row comparisons. Retain the original top
+  // passage and never join on similar column names or filenames alone.
+  if (!reranker && (config.hybridFloor ?? 0) > 0 && (nResults ?? topK) >= 3 &&
+      query.length <= 500 && /\b(?:rows?|columns?)\b/i.test(query) &&
+      /\b(?:both|compare|between|common|shared|versus|vs)\b/i.test(query)) {
+    const quoted = /["“]([^"”\n]{2,120})["”]/gu;
+    const names = [...query.matchAll(quoted)].map(m => m[1]!.trim().toLowerCase());
+    // Never discard a date, form, location or other qualifier by reducing
+    // a scoped request to two names. Unknown vocabulary keeps normal RAG.
+    const comparisonWords = new Set([
+      'a', 'an', 'the', 'these', 'and', 'are', 'is', 'have', 'has', 'do', 'does', 'for', 'of',
+      'how', 'many', 'which', 'what', 'both', 'common', 'shared', 'share', 'between', 'compare',
+      'versus', 'vs', 'row', 'rows', 'column', 'columns', 'count', 'total', 'number', 'list',
+      'x', 'marked', 'unmarked', 'checked', 'empty', 'blank', 'dash', 'means',
+      'give', 'one', 'integer', 'answer', 'only', 'cite', 'sources', 'please', 'return',
+    ]);
+    const words = query.replace(quoted, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    if (names.length === 2 && names[0] !== names[1] && words.every(word => comparisonWords.has(word))) {
+      const rowsFor = async (name: string) => {
+        const hits = await retrieve('Row: "' + name + '"');
+        options.assertStoreActive();
+        return hits.flatMap(hit => hit.text.split('\n').flatMap(line => {
+          const row = /^\(matrix (\d+)\) Row: (.+?) \| (.+)$/.exec(line);
+          if (!row || row[2]!.toLowerCase() !== name) return [];
+          const cells = row[3]!.split(' | ');
+          if (cells.length < 2 || !cells.every(c => /: [xX✓✔—]$/.test(c))) return [];
+          return [{ hit, line, table: row[1], columns: cells.map(c => c.slice(0, -3)) }];
+        }));
+      };
+      const left = await rowsFor(names[0]!);
+      const right = await rowsFor(names[1]!);
+      const document = options.store.db.prepare('SELECT doc_id FROM chunks WHERE id = ?');
+      const docId = (hit: RetrievedChunk) =>
+        (document.get(hit.chunkId) as { doc_id: string } | undefined)?.doc_id;
+      const pairs = new Map<string, { a: typeof left[number]; b: typeof right[number] }>();
+      for (const a of left) {
+        const id = docId(a.hit);
+        if (!id) continue;
+        for (const b of right) {
+          if (a.table !== b.table || JSON.stringify(a.columns) !== JSON.stringify(b.columns) ||
+              docId(b.hit) !== id) continue;
+          // Overlap may repeat an identical pair in adjacent chunks.
+          pairs.set(JSON.stringify([id, a.line, b.line]), { a, b });
+        }
+      }
+      if (pairs.size === 1) {
+        const { a, b } = [...pairs.values()][0]!;
+        const pair = a.hit.chunkId === b.hit.chunkId
+          ? [{ ...a.hit, text: [a.line, b.line].join('\n') }]
+          : [{ ...a.hit, text: a.line }, { ...b.hit, text: b.line }];
+        const rest = chunks.filter(c => !pair.some(r => r.chunkId === c.chunkId));
+        chunks = [...pair, ...rest];
+      }
+    }
+  }
+  const evidenceMode = reranker
+    ? (config.relevanceFloor ?? 0) > 0 ? 'ettin' : 'unfiltered'
+    : (config.hybridFloor ?? 0) > 0 ? 'hybrid' : 'unfiltered';
   return chunks.slice(0, nResults ?? topK).map((chunk) => ({
     text: chunk.text,
     ...(chunk.pageNumber !== undefined ? { pageNumber: chunk.pageNumber } : {}),
     source: chunk.source,
     similarity: chunk.score,
+    evidenceMode,
     // D6 (issue #82): the learn assembler joins cited chunk ids against the
     // links/docs tables; consumers that ignore it are unaffected.
     chunkId: chunk.chunkId,
