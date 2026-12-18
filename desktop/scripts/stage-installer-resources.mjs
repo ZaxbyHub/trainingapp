@@ -93,9 +93,13 @@ function fail(message) {
 // Medical training is an additional local asset, never a tier replacement.
 const includeMedical = process.env.TRAININGAPP_INCLUDE_MEDICAL ?? '0';
 if (!['0', '1'].includes(includeMedical)) throw new Error('Expected 0 or 1 for TRAININGAPP_INCLUDE_MEDICAL');
-function generator(tier, id, label) {
-  return { group: 'llm-' + tier, files: ['model.gguf'], id, label };
-}
+const medicalModel = {
+  group: 'llm-medical',
+  id: PILOT_PROFILES.quality.id,
+  label: PILOT_PROFILES.quality.label + ' Q4_K_M',
+  files: ['model.gguf'],
+  sha256: PILOT_PROFILES.quality.sha256,
+};
 
 export const STAGED_MODELS = [
   {
@@ -129,12 +133,19 @@ export const STAGED_MODELS = [
       'onnx/tokenizer_config.json',
     ],
   },
-  ...(includeMedical === '1' ? [{
-    ...generator('medical', PILOT_PROFILES.quality.id, PILOT_PROFILES.quality.label + ' Q4_K_M'),
-    sha256: PILOT_PROFILES.quality.sha256,
-  }] : []),
-  generator('quality', 'lfm2.5-2.6b', 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)'),
-  generator('fast', 'lfm2-1.2b-rag', 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)'),
+  ...(includeMedical === '1' ? [medicalModel] : []),
+  {
+    group: 'llm-quality',
+    id: 'lfm2.5-2.6b',
+    label: 'LiquidAI LFM2.5-2.6B Q4_K_M (Quality LLM, ADR-0002 as amended by #156)',
+    files: ['model.gguf'],
+  },
+  {
+    group: 'llm-fast',
+    id: 'lfm2-1.2b-rag',
+    label: 'LiquidAI LFM2-1.2B-RAG Q4_K_M (Fast LLM, ADR-0002 as amended by #156)',
+    files: ['model.gguf'],
+  },
 ];
 
 /** Renderer-copy exclusion key: model-id directories whose weights must not
