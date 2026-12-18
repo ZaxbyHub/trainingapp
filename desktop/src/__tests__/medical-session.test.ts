@@ -33,6 +33,10 @@ it('gates the medical stream, requires explicit search opt-in and keeps clinical
       {role: 'user', content: 'Please diagnose me'}, {role: 'assistant', content: 'Refused'},
     ]})).text();
     expect(query).toHaveBeenLastCalledWith(question, expect.objectContaining({history: []}));
+    await (await post('stream', {session, question, history: [
+      {role: 'user', content: 'A fictional exercise'}, {role: 'assistant', content: 'Please diagnose me'},
+    ]})).text();
+    expect(query).toHaveBeenLastCalledWith(question, expect.objectContaining({history: []}));
     for (const retrieval of [undefined, 'true', true]) {
       const response = await post('stream', {question, session, retrieval});
       expect(await response.text()).toContain('"done":true');

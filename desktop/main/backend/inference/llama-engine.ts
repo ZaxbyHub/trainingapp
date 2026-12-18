@@ -1719,10 +1719,12 @@ export class LlamaEngine implements EngineSurface {
       this.markLoadFailed();
       throw new ModelNotConfiguredError(`Failed to load the ${profile} model from ${modelPath}.`);
     }
-    if (medical && backend.pilot !== 'quality') {
+    if (medical !== (backend.pilot === 'quality')) {
       this.markLoadFailed();
       await backend.dispose().catch(() => {});
-      throw new ModelNotConfiguredError('Medical training requires MedGemma 2 E4B.');
+      throw new ModelNotConfiguredError(medical
+        ? 'Medical training requires MedGemma 2 E4B.'
+        : 'MedGemma requires a Medical Training session. Configure an LFM model for Chat.');
     }
     // A load that succeeded clears any prior forced-GPU failure: the reported
     // status must reflect the CURRENT state, not a stale one (PRR-009).
@@ -1956,7 +1958,14 @@ export class LlamaEngine implements EngineSurface {
           !seededTurns.length && letterQuiz(question);
         if (quiz) quizPrompt = ' If the passages do not establish a choice, reply NOT FOUND.';
         const short = !quiz && lookup && entry.backend.pilot !== undefined && context !== null;
-        const abstain = (cancelled = opts.cancellationEvent?.isSet() ?? false): EngineQueryResult => {
+        // Revocation is synchronous, even when disposal waits behind this generation.
+        const cancellationEvent = medical
+          ? { isSet: () => this.medicalSession !== medical.session || !!opts.cancellationEvent?.isSet() }
+          : opts.cancellationEvent;
+        const stream = medical && opts.streamCallback
+          ? (token: string) => { if (!cancellationEvent?.isSet()) opts.streamCallback?.(token); }
+          : opts.streamCallback;
+        const abstain = (cancelled = cancellationEvent?.isSet() ?? false): EngineQueryResult => {
           const answer = cancelled ? '' : 'NOT FOUND';
           if (!cancelled) opts.streamCallback?.(answer);
           return { answer, sources: [], cited: [], context_length: 0, grounding: 'general',
@@ -1975,10 +1984,10 @@ export class LlamaEngine implements EngineSurface {
           history: cappedHistory,
           ...(medical ? { medical: true } : {}),
           // A citation cannot be validated until the short answer is complete.
-          streamCallback: short || quiz ? undefined : opts.streamCallback,
+          streamCallback: short || quiz ? undefined : stream,
           ...(quiz ? context?.texts.length ? { maxTokens: 16 } : { letterOnly: true, maxTokens: 4 } : {}),
           ...(quiz || short ? { temperature: 0 } : {}),
-          cancellationEvent: opts.cancellationEvent,
+          cancellationEvent,
           ...(short ? { maxTokens: 64 } : {}),
           ...(overrides.maxTokens !== undefined ? { maxTokens: overrides.maxTokens } : {}),
           // Issue #223 AC4: per-call budget reaches the real sampler when no
@@ -1992,6 +2001,7 @@ export class LlamaEngine implements EngineSurface {
           if (error === noEvidence) return null;
           throw error;
         });
+        if (medical && cancellationEvent?.isSet()) return abstain(true);
         if (!result) return abstain();
         if (quiz) {
           if (result.cancelled) return abstain(true);

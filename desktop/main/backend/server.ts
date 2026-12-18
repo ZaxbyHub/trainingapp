@@ -894,7 +894,6 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
               // Treat client history as untrusted. Refused turns must never
               // reach the model via the next otherwise innocuous question.
               if (parsed.value.history?.some(turn => {
-                if ((turn as {role?: unknown} | null)?.role !== 'user') return false;
                 const content = (turn as {content?: unknown} | null)?.content;
                 return typeof content === 'string' && medicalRules(content).length > 0;
               })) parsed.value.history = [];

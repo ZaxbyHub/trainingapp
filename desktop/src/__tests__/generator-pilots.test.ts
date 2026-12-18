@@ -54,7 +54,8 @@ function fixture(profile: 'quality' | 'fast') {
   fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
   state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
   const engine = new LlamaEngine({ modelDir: root, profile, vulkan: false,
-    models: { [profile]: path.join(root, model.id, "model.gguf") } });
+    freeMemBytes: () => 16 * 1024 ** 3,
+    models: { [profile]: path.join(root, model.id, "model.gguf"), medical: path.join(root, model.id, "model.gguf") } });
   engine.attachRetrievalSurface({
     rerankDefault: false,
     search: async () => ['First', 'Second', 'Third'].map(text =>
@@ -66,9 +67,11 @@ function fixture(profile: 'quality' | 'fast') {
 describe('desktop generator pilots (#462)', () => {
   it.each(['quality', 'fast'] as const)('uses the measured %s prompt and sampler at the session boundary', async tier => {
     const engine = fixture(tier);
+    const medical = tier === 'quality' ? {session: 'study', retrieval: true} : undefined;
+    if (medical) await engine.startMedical(medical.session);
     state.answers = ['Blue [2]', 'A longer explanation.', 'Blue [2]'];
     const stream: string[] = [];
-    const result = await engine.query('What color?', {streamCallback: chunk => stream.push(chunk)});
+    const result = await engine.query('What color?', {medical, streamCallback: chunk => stream.push(chunk)});
     expect(state.wrapper).toHaveBeenCalledWith({
       template: 'embedded', reasoning: false,
       ...(tier === 'fast' ? {additionalRenderParameters: {preserve_thinking: true}} : {}),
@@ -82,12 +85,12 @@ describe('desktop generator pilots (#462)', () => {
     expect(sampler).not.toHaveProperty('responsePrefix');
     expect(result).toMatchObject({answer: 'Blue [1]', sources: ['Second'], cited: [{chunkId: 'Second'}]});
     expect(stream).toEqual(['Blue [1]']);
-    expect(engine.modelStatus().models[tier].loadedModel).toBe(PILOT_PROFILES[tier].label);
-    await engine.query('Explain this lesson.');
+    if (!medical) expect(engine.modelStatus().models[tier].loadedModel).toBe(PILOT_PROFILES[tier].label);
+    await engine.query('Explain this lesson.', {medical});
     expect(state.prompt.mock.calls[1]![0]).not.toContain(SHORT_SUFFIX);
     expect(state.prompt.mock.calls[1]![1].maxTokens).toBe(tier === 'quality' ? 1024 : 384);
     expect(engine.applySettingsPatch({rag_temperature: 0.6, rag_max_tokens: 300})).toEqual({ok: true});
-    await engine.query('Which color?', {maxTokens: 256});
+    await engine.query('Which color?', {medical, maxTokens: 256});
     expect(state.prompt.mock.calls[2]![1]).toMatchObject({maxTokens: 300, temperature: 0.6});
     await engine.shutdown();
   });
@@ -121,11 +124,11 @@ describe('desktop generator pilots (#462)', () => {
   it('keeps an admitted quality model at 7 GiB free while respecting genuine pressure', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-'));
     roots.push(root);
-    const model = PILOT_PROFILES.quality;
+    const model = {id: 'lfm2.5-2.6b', architecture: 'lfm2', name: 'LFM2.5'};
     fs.mkdirSync(path.join(root, model.id));
     fs.writeFileSync(path.join(root, model.id, 'model.gguf'), 'fixture');
     state.metadata = { architecture: model.architecture, name: model.name, file_type: 15 };
-    let gb = 8;
+    let gb = 3;
     const engine = new LlamaEngine({modelDir: root, models: {quality: path.join(root, model.id, 'model.gguf')}, vulkan: false, gpuVerdict: () => null,
       freeMemBytes: () => gb * 1024 ** 3});
     expect(engine.effectiveProfile()).toBe('fast');
@@ -141,11 +144,13 @@ describe('desktop generator pilots (#462)', () => {
 
   it('constrains standalone letter-only questions and preserves contextual requests', async () => {
     const engine = fixture('quality');
+    const medical = {session: 'study', retrieval: true};
+    await engine.startMedical(medical.session);
     state.answers = ['B', 'See notes.', 'See notes.'];
     engine.attachRetrievalSurface({rerankDefault: false, search: async () => []});
     const q = 'Select one letter only.\nA. Red\nB. Blue\nC. Green\nD. Yellow';
     const stream: string[] = [];
-    const result = await engine.query(q, {streamCallback: t => stream.push(t)});
+    const result = await engine.query(q, {medical, streamCallback: t => stream.push(t)});
     expect(result).toMatchObject({answer: 'B', grounding: 'general', sources: []});
     expect(stream).toEqual(['B']);
     expect(state.prompt.mock.calls[0]![1]).toMatchObject({grammar: 'grammar', temperature: 0});
@@ -153,22 +158,22 @@ describe('desktop generator pilots (#462)', () => {
       {text: 'First', source: 'First', chunkId: '1', similarity: 1, evidenceMode: 'hybrid' as const},
     ]});
     state.answers.push('A');
-    await engine.query('According to the manual, choose.\n' + q);
-    await engine.query(q, {history: [{ role: 'user', content: 'Using this guide' }]});
+    await engine.query('According to the manual, choose.\n' + q, {medical});
+    await engine.query(q, {medical, history: [{ role: 'user', content: 'Using this guide' }]});
     for (const [prompt, opts] of state.prompt.mock.calls.slice(1)) {
       expect(opts).not.toHaveProperty('grammar');
       expect(prompt).toContain('[1] First');
     }
-    const grounded = await engine.query('What does SOP 12 require?\n' + q);
+    const grounded = await engine.query('What does SOP 12 require?\n' + q, {medical});
     expect(state.prompt.mock.calls[3]![0]).toContain('[1] First');
     expect(grounded.sources).toEqual(['First']);
     expect(state.prompt.mock.calls[3]![1]).not.toHaveProperty('grammar');
     state.answers.push('NOT FOUND');
-    const missing = await engine.query('What does SOP 18 require?\n' + q);
+    const missing = await engine.query('What does SOP 18 require?\n' + q, {medical});
     expect(missing).toMatchObject({answer: 'NOT FOUND', grounding: 'general', sources: []});
     expect(engine.applySettingsPatch({rag_context_truncation: 1})).toEqual({ok: true});
     const calls = state.prompt.mock.calls.length;
-    expect((await engine.query(q)).answer).toBe('NOT FOUND');
+    expect((await engine.query(q, {medical})).answer).toBe('NOT FOUND');
     expect(state.prompt).toHaveBeenCalledTimes(calls);
     await engine.shutdown();
   });
@@ -234,6 +239,31 @@ describe('desktop generator pilots (#462)', () => {
     state.answers = ['\n</think>\n\nBlue'];
     expect((await engine.query('What color?')).answer).toBe('Blue');
     expect(state.prompt.mock.calls[0]![1]).toMatchObject({budgets: {thoughtTokens: 0}});
+    await engine.shutdown();
+  });
+
+  it('rejects MedGemma as an ordinary Quality override before prompting', async () => {
+    const engine = fixture('quality');
+    await expect(engine.query('Hello')).rejects.toThrow(/Medical Training session/);
+    expect(state.prompt).not.toHaveBeenCalled();
+    expect(engine.residentLoadStatus().state).toBe('idle');
+    await engine.shutdown();
+  });
+
+  it('suppresses late medical tokens and cancels the result on session end', async () => {
+    const engine = fixture('quality');
+    await engine.startMedical('study');
+    const streamCallback = vi.fn();
+    let ended: Promise<void> | undefined;
+    state.prompt.mockImplementationOnce(() => { ended = engine.endMedical('study'); });
+    state.answers = ['Late response'];
+    const result = await engine.query('Hello', {
+      medical: {session: 'study', retrieval: false}, streamCallback,
+    });
+    await ended;
+    expect(streamCallback).not.toHaveBeenCalled();
+    expect(result).toMatchObject({cancelled: true, answer: '', sources: []});
+    expect(engine.residentLoadStatus().state).toBe('idle');
     await engine.shutdown();
   });
 
