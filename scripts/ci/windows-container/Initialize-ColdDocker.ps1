@@ -21,26 +21,41 @@ for ($probe = 1; $probe -le $maxReadinessProbes; $probe++) {
     Write-Host "Waiting for the local Docker named pipe (probe $probe/$maxReadinessProbes)"
     Start-Sleep -Seconds 5
 }
-$containerIds = @(docker --context default ps -aq)
-if ($LASTEXITCODE -ne 0 -or $containerIds.Count) { throw 'Refusing to clear a Docker graph with existing containers' }
-docker --context default builder prune --all --force
-if ($LASTEXITCODE -ne 0) { throw 'Build cache cleanup failed' }
-docker --context default image prune --all --force
-if ($LASTEXITCODE -ne 0) { throw 'Preloaded images cleanup failed' }
-$imageIds = @(docker --context default image ls -aq)
-if ($LASTEXITCODE -ne 0 -or $imageIds.Count) { throw 'Docker image graph is not empty' }
-$diskUsage = @(docker --context default system df)
-if ($LASTEXITCODE -ne 0) { throw 'Docker disk usage query failed' }
-$buildCacheRows = @($diskUsage | Where-Object { $_ -match '^Build Cache\s+' })
-if ($buildCacheRows.Count -ne 1 -or $buildCacheRows[0] -notmatch '^Build Cache\s+0\s+0\s+0B\s+0B\s*$') {
-    throw "Cannot prove build cache is empty: $($diskUsage -join ' | ')"
+function Reset-ColdDockerStore {
+    $containerIds = @(docker --context default ps -aq)
+    if ($LASTEXITCODE -ne 0 -or $containerIds.Count) { throw 'Refusing to clear a Docker graph with existing containers' }
+    docker --context default builder prune --all --force
+    if ($LASTEXITCODE -ne 0) { throw 'Build cache cleanup failed' }
+    docker --context default image prune --all --force
+    if ($LASTEXITCODE -ne 0) { throw 'Preloaded images cleanup failed' }
+    $imageIds = @(docker --context default image ls -aq)
+    if ($LASTEXITCODE -ne 0 -or $imageIds.Count) { throw 'Docker image graph is not empty' }
+    $diskUsage = @(docker --context default system df)
+    if ($LASTEXITCODE -ne 0) { throw 'Docker disk usage query failed' }
+    $buildCacheRows = @($diskUsage | Where-Object { $_ -match '^Build Cache\s+' })
+    if ($buildCacheRows.Count -ne 1 -or $buildCacheRows[0] -notmatch '^Build Cache\s+0\s+0\s+0B\s+0B\s*$') {
+        throw "Cannot prove build cache is empty: $($diskUsage -join ' | ')"
+    }
+    Write-Host 'cold_before_pull: containers=0 images=0 build_cache=0'
 }
-Write-Host 'cold_before_pull: containers=0 images=0 build_cache=0'
-$savedErrorActionPreference = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-$output = @(docker --context default pull $BaseImage 2>&1)
-$pullExit = $LASTEXITCODE
-$ErrorActionPreference = $savedErrorActionPreference
+
+# The same pinned manifest has intermittently returned 401. Logout is
+# best effort. Every retry must independently prove a cold store.
+for ($attempt = 1; $attempt -le 4; $attempt++) {
+    Reset-ColdDockerStore
+    if ($attempt -eq 1) { docker logout 2>$null | Out-Null }
+    $savedErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(docker --context default pull $BaseImage 2>&1)
+        $pullExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorActionPreference
+    }
+    if ($pullExit -eq 0 -or $attempt -eq 4) { break }
+    Write-Host "Pinned base pull attempt $attempt failed (exit $pullExit); backing off before retry"
+    Start-Sleep -Seconds (30 * $attempt)
+}
 $output | ForEach-Object { Write-Host $_ }
 if ($pullExit -ne 0) { throw 'Pinned base pull did not complete' }
 if ($output -match 'Already exists|Already present|up to date') { throw 'Expected fresh base layers, found cached content' }

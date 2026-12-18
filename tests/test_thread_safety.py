@@ -24,13 +24,8 @@ def mock_chromadb():
     """Mock ChromaDB to avoid actual database operations."""
     mock_client = MagicMock()
     mock_collection = MagicMock()
-    # Track added IDs dynamically for dynamic count(). The tracking and the
-    # mock's own call accounting are serialized with a fixture lock:
-    # MagicMock's internal bookkeeping is NOT thread-safe, and the product
-    # locks under test (per-store _lock, global _chroma_lock) serialize the
-    # product's calls in DIFFERENT scopes, so unserialized concurrent mock
-    # invocations race its dicts ("dictionary changed size during iteration")
-    # on slower hosts — a mock artifact, not a product lock failure.
+    # Protect only the fixture's shared ID list. Direct functions avoid
+    # MagicMock call recording before a side effect acquires this lock.
     mock_lock = threading.Lock()
     added_ids = []
 
@@ -43,10 +38,9 @@ def mock_chromadb():
             with mock_lock:
                 added_ids.extend(ids)
 
-    mock_collection.count.side_effect = mock_count
-    mock_collection.add.side_effect = mock_add
+    mock_collection.count = mock_count
+    mock_collection.add = mock_add
 
-    mock_collection.add.side_effect = mock_add
     # Return mock data for both direct get() and where-filtered get()
     mock_collection.get.return_value = {
         "ids": ["mock_id_1"],
