@@ -174,7 +174,14 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
 
   // Assistant message — full-width prose on the canvas (no card).
   return (
-    <div className="chat-msg chat-msg--assistant" data-role="assistant" data-message-id={message.id}>
+    <div
+      className="chat-msg chat-msg--assistant"
+      data-role="assistant"
+      data-message-id={message.id}
+      data-request-id={message.requestId}
+      data-retrieval-mode={message.retrievalMode}
+      data-stage-total-ms={message.stageTimings?.total}
+    >
       {message.abstain ? (
         // F2: distinct abstention state. The pipeline deliberately did NOT
         // answer because it found no usable evidence, so we never show the
@@ -183,6 +190,12 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
           {message.abstainReason === 'retrieval_degraded'
             ? 'Retrieval is degraded (semantic search unavailable) and no relevant passages were found.'
             : 'Insufficient evidence in the knowledge base to answer this question.'}
+          {message.retrievalMode && <span data-testid="retrieval-mode"> Retrieval mode: {message.retrievalMode}.</span>}
+          {message.retryAvailable && onRegenerate && (
+            <Button variant="ghost" size="sm" onClick={onRegenerate} aria-label="Retry retrieval" data-testid="retrieval-retry">
+              Retry
+            </Button>
+          )}
         </div>
       ) : message.error ? (
         <>
@@ -241,10 +254,23 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
           {!message.isStreaming && message.stopped && (
             <div className="chat-msg__note">Response stopped</div>
           )}
+          {/* #440: an affected answer that is not flagged degraded (e.g. vector-only)
+              still states the mode that actually ran. */}
+          {!message.retrievalDegraded && message.retrievalMode && message.retrievalMode !== 'hybrid' && (
+            <div role="status" aria-live="polite" className="chat-msg__retrieval-note">
+              <span data-testid="retrieval-mode">Retrieval mode: {message.retrievalMode}.</span>
+            </div>
+          )}
           {/* F4: non-blocking indicator when only keyword search was available. */}
           {message.retrievalDegraded && (
             <div role="status" aria-live="polite" className="chat-msg__degraded">
               Retrieval is degraded — semantic search unavailable (showing keyword-only results).
+              {message.retrievalMode && <span data-testid="retrieval-mode"> Retrieval mode: {message.retrievalMode}.</span>}
+              {message.retryAvailable && onRegenerate && (
+                <Button variant="ghost" size="sm" onClick={onRegenerate} aria-label="Retry retrieval" data-testid="retrieval-retry">
+                  Retry
+                </Button>
+              )}
             </div>
           )}
           {/* PRE-1: a settled empty reply with no Regenerate action would leave a
