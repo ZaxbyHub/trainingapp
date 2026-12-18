@@ -1581,6 +1581,14 @@ export class LlamaEngine implements EngineSurface {
     this.loadState = 'loading';
     this.loadStartedAt = Date.now();
     this.loadingProfile = profile;
+    const validateMode = async (candidate: LlamaEngineBackend) => {
+      if (medical === (candidate.pilot === 'quality')) return;
+      this.markLoadFailed();
+      await candidate.dispose().catch(() => {});
+      throw new ModelNotConfiguredError(medical
+        ? 'Medical training requires MedGemma 2 E4B.'
+        : 'MedGemma requires a Medical Training session. Configure an LFM model for Chat.');
+    };
     const checkModelFailure = (error: unknown) => {
       // A bad template or wrong GGUF cannot be repaired by changing devices.
       if (error instanceof PilotConfigurationError) {
@@ -1625,6 +1633,7 @@ export class LlamaEngine implements EngineSurface {
             entirelyEstimate = isAdmissionEstimate(retryErr);
           }
           if (bypassed !== null) {
+            await validateMode(bypassed);
             this.loads += 1;
             this.gpuLoadFailure = null;
             this.markLoadReady();
@@ -1719,13 +1728,7 @@ export class LlamaEngine implements EngineSurface {
       this.markLoadFailed();
       throw new ModelNotConfiguredError(`Failed to load the ${profile} model from ${modelPath}.`);
     }
-    if (medical !== (backend.pilot === 'quality')) {
-      this.markLoadFailed();
-      await backend.dispose().catch(() => {});
-      throw new ModelNotConfiguredError(medical
-        ? 'Medical training requires MedGemma 2 E4B.'
-        : 'MedGemma requires a Medical Training session. Configure an LFM model for Chat.');
-    }
+    await validateMode(backend);
     // A load that succeeded clears any prior forced-GPU failure: the reported
     // status must reflect the CURRENT state, not a stale one (PRR-009).
     this.gpuLoadFailure = null;

@@ -267,6 +267,28 @@ describe('desktop generator pilots (#462)', () => {
     await engine.shutdown();
   });
 
+  it('checks medical identity again on Vulkan estimate retry success', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-'));
+    roots.push(root);
+    const quality = path.join(root, 'renamed.gguf');
+    fs.writeFileSync(quality, 'fixture');
+    const dispose = vi.fn(async () => {});
+    const generate = vi.fn();
+    const llamaFactory = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('estimate'), {gpuAdmissionEstimate: true}))
+      .mockResolvedValueOnce({pilot: 'quality', dispose, generate});
+    const engine = new LlamaEngine({
+      models: {quality}, profile: 'quality', freeMemBytes: () => 16 * 1024 ** 3,
+      gpuVerdict: () => ({backend: 'vulkan', ok: true, device: null, reason: 'test'}),
+      llamaFactory,
+    });
+    await expect(engine.query('Hello')).rejects.toThrow(/Medical Training session/);
+    expect(llamaFactory).toHaveBeenCalledTimes(2);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
+    await engine.shutdown();
+  });
+
   it('rejects a mismatched header before prompting', async () => {
     const engine = fixture('quality');
     state.metadata = { architecture: 'lfm2', name: 'Other' };
