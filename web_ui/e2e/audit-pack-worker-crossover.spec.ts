@@ -134,6 +134,7 @@ interface SeriesRecord {
   warm: boolean;
   p95: number;
   peak: number;
+  peakAll: number;
   settled: number;
   steadyMs: number[];
   excluded: Array<{ ms: number; degraded: boolean }>;
@@ -457,6 +458,7 @@ async function runSeries(page: Page, index: number, warm: boolean, fault: FaultM
     warm,
     p95: p95(steady.map((t) => t.ms)),
     peak: Math.max(0, ...steady.map((t) => t.commit)),
+    peakAll: Math.max(0, ...turns.map((t) => t.commit)),
     settled: await settledCommitBytes(page),
     steadyMs: steady.map((t) => t.ms),
     excluded: excluded.map((t) => ({ ms: t.ms, degraded: t.degraded })),
@@ -765,7 +767,7 @@ for (const cell of CELLS) {
       // Predeclared rule for the noisy per-turn heap peak: the MEDIAN of the
       // three paired series must stay under the bound. A single sample above
       // the line is measurement noise, not evidence of a 10 percent regression.
-      const medianPeak = [...series.map((s) => s.peak)].sort((a, b) => a - b)[Math.floor(SERIES_COUNT / 2)];
+      const medianPeak = [...series.map((s) => s.peakAll)].sort((a, b) => a - b)[Math.floor(SERIES_COUNT / 2)];
       const peakBound = pairedBaseline[0]?.boundPeak ?? 0;
       if (peakBound > 0 && medianPeak > peakBound) failures.push(`median peak commit ${medianPeak} > ${peakBound}`);
       // Predeclared p95 rule (documented in the trace): the pooled p95 over all
