@@ -155,7 +155,7 @@ export type GpuBackendName = 'vulkan' | 'cpu';
  *  'auto', so an unprobed host behaves exactly as it did before this feature. */
 export type GpuSelection = 'auto' | boolean;
 
-/** Explicit offload: every layer, or none. 'auto' is NOT used - llama.cpp
+/** Explicit offload for Chat and high-headroom Medical Training. 'auto' is NOT used - llama.cpp
  *  #29277 reports a device whose free-memory figure is wrong, and auto-fit
  *  would silently size the offload from it. */
 const EXPLICIT_GPU_LAYERS = 'max' as const;
@@ -550,6 +550,8 @@ export async function defaultLlamaFactory(opts: LlamaEngineFactoryOptions): Prom
       context = await model.createContext({
         threads: opts.threads,
         contextSize: CONTEXT_SIZE,
+        // Bound Vulkan scratch buffers without shortening the prompt window.
+        ...(typeof opts.gpuLayers === 'number' && opts.backend === 'vulkan' ? { batchSize: 64 } : {}),
         ...(opts.ignoreMemorySafetyChecks === true ? { ignoreMemorySafetyChecks: true } : {}),
       });
     } catch (err) {
@@ -1597,7 +1599,7 @@ export class LlamaEngine implements EngineSurface {
       }
     };
     try {
-      backend = await this.constructBackend(profile, modelPath, threads, backendName);
+      backend = await this.constructBackend(profile, modelPath, threads, backendName, { medical });
     } catch (err) {
       checkModelFailure(err);
       // Optional MedGemma allocation failure says nothing about LFM GPU
@@ -1775,14 +1777,20 @@ export class LlamaEngine implements EngineSurface {
     modelPath: string,
     threads: number,
     backendName: GpuBackendName,
-    extra?: { ignoreMemorySafetyChecks?: boolean },
+    extra?: { ignoreMemorySafetyChecks?: boolean; medical?: boolean },
   ): Promise<LlamaEngineBackend> {
     try {
+      // On shared-memory Vulkan the 43-layer MedGemma load consumed over
+      // 7 GiB before generation. Reserve the configured operating floor and
+      // select a smaller explicit offload when host headroom is limited.
+      const medicalGpu = extra?.medical && backendName === 'vulkan';
+      const headroom = medicalGpu ? this.freeMemBytes() / GIB - this.thresholdGb : Infinity;
+      const gpuLayers = headroom < 7 ? 12 : headroom < 9 ? 24 : EXPLICIT_GPU_LAYERS;
       return await this.llamaFactoryFn({
         modelPath,
         threads,
         backend: backendName,
-        gpuLayers: EXPLICIT_GPU_LAYERS,
+        gpuLayers,
         profile,
         ...(extra?.ignoreMemorySafetyChecks === true ? { ignoreMemorySafetyChecks: true } : {}),
         onGpuDevice: (device: string | null) => {
@@ -1800,12 +1808,12 @@ export class LlamaEngine implements EngineSurface {
     }
   }
 
-  private medicalPath(session: string): string {
+  private medicalPath(session: string, preflight = false): string {
     if (!session || session !== this.medicalSession) {
       throw new ModelNotConfiguredError('Open Medical Training and accept the agreement again.');
     }
-    if (this.profileOverride === 'fast' || this.freeMemBytes() <
-        (this.resident?.backend.pilot === 'quality' ? this.thresholdGb : Math.max(10, this.thresholdGb)) * GIB) {
+    const minimumGb = this.resident?.medical ? this.thresholdGb : Math.max(10, this.thresholdGb);
+    if (this.profileOverride === 'fast' || (!preflight && this.freeMemBytes() < minimumGb * GIB)) {
       throw new ModelNotConfiguredError('Insufficient free memory for MedGemma. Close other applications and try again.');
     }
     const file = this.modelOverrides.medical ?? path.join(this.resolveModelDir(), PILOT_PROFILES.quality.id, 'model.gguf');
@@ -1823,6 +1831,19 @@ export class LlamaEngine implements EngineSurface {
       const run = this.queue.then(async () => {
         this.assertGenerationAlive(generation);
         this.assertQueriesAllowed();
+        // Integrated GPUs share system RAM. Checking the cold threshold while
+        // Chat is still resident charges both models for the same memory.
+        // Only release an idle Chat backend inside the generation queue.
+        const chat = this.resident;
+        if (chat && !chat.medical) {
+          this.medicalPath(session, true);
+          this.resident = null;
+          this.markLoadFailed();
+          await chat.backend.dispose();
+          this.assertGenerationAlive(generation);
+          this.assertQueriesAllowed();
+        }
+        // Recheck consent, pressure, file and actual free RAM after disposal.
         const entry = await this.ensureResident('quality', this.medicalPath(session), true);
         if (entry.backend.pilot !== 'quality') throw new ModelNotConfiguredError('The medical model is not MedGemma 2 E4B.');
         this.medicalPath(session);
