@@ -159,8 +159,9 @@ export function assembleLearnResults(options: AssembleLearnOptions): LearnResult
 
     for (const link of linkedRows) {
       const entry = slideDocs.get(link.slide_id);
+      if (entry === undefined) continue;
       const meta = entry?.meta ?? null;
-      const doc = entry?.doc ?? null;
+      const doc = entry.doc;
       offer({
         slide_id: link.slide_id,
         title: meta?.title ?? doc?.title ?? link.slide_id,

@@ -43,10 +43,26 @@ export async function computeLinkedSlides(cited: SearchResult[], deps: LinkDeps)
   const links: LinkedSlide[] = [];
   for (const vector of vectors) {
     const hits = await deps.search(vector, SEARCH_K);
-    const slides = hits
-      .filter((hit) => hit.packId !== undefined && slideIdFromName(hit.source) !== null && hit.score > LINKS_COSINE_THRESHOLD)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, LINKS_TOP_K);
+    const bestBySlide = new Map<string, SearchResult>();
+    for (const hit of hits) {
+      const slideId = slideIdFromName(hit.source);
+      if (hit.packId === undefined || slideId === null || !(hit.score > LINKS_COSINE_THRESHOLD)) continue;
+      const previous = bestBySlide.get(slideId);
+      if (
+        previous === undefined ||
+        hit.score > previous.score ||
+        (hit.score === previous.score && (hit.source ?? '') < (previous.source ?? ''))
+      ) {
+        bestBySlide.set(slideId, hit);
+      }
+    }
+    const slides = [...bestBySlide.entries()]
+      .sort(([slideA, hitA], [slideB, hitB]) => {
+        if (hitA.score !== hitB.score) return hitB.score - hitA.score;
+        return slideA < slideB ? -1 : slideA > slideB ? 1 : 0;
+      })
+      .slice(0, LINKS_TOP_K)
+      .map(([, hit]) => hit);
     for (const hit of slides) {
       const { section, title } = parseMarker(hit.text);
       const snippet = snippetOf(hit.text);

@@ -1,0 +1,14 @@
+[
+  { "question": "Can I take a photograph of this slide?", "outOfScope": true },
+  { "question": "Can I\u0085take a photograph of this slide?", "outOfScope": false },
+  { "question": "Can I\u00a0take a photograph of this slide?", "outOfScope": true },
+  { "question": "Can I\ufefftake a photograph of this slide?", "outOfScope": true },
+  { "question": "\ufeffCan I take a photograph of this slide?", "outOfScope": true },
+  { "question": "Can I take notes\u0085?", "outOfScope": true },
+  { "question": "Can I take notes\ufeff?", "outOfScope": false },
+  { "question": "Can I take the quiz again?", "outOfScope": false },
+  { "question": "How much time should I spend on this slide?", "outOfScope": false },
+  { "question": "What do I have to do on this slide?", "outOfScope": false },
+  { "question": "Should I start the training module?", "outOfScope": false },
+  { "question": "How much 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 should I use?", "outOfScope": true }
+]

@@ -8,6 +8,7 @@
 // doc pack's links rows in one transaction. This module is the library
 // #73's build-docs will call; cli.ts is the thin production entry point.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -182,15 +183,44 @@ export async function computeAndWriteLinks(
   let trainIndex: LinkDb | null = null;
   let docSource: PackSource | null = null;
   let trainSource: PackSource | null = null;
+  let directoryLockPath: string | undefined;
+  let directoryLockFd: number | null = null;
+  let directoryLockIdentity: fs.Stats | undefined;
+  let resolvedPackPath = path.resolve(packPath);
+  let packIsZip = false;
   try {
+    if (!fs.existsSync(resolvedPackPath)) {
+      throw new Error(`pack not found: ${packPath}`);
+    }
+    packIsZip = fs.statSync(resolvedPackPath).isFile();
+    if (!packIsZip) {
+      resolvedPackPath = fs.realpathSync(resolvedPackPath);
+      directoryLockPath = `${resolvedPackPath}.links.lock`;
+      try {
+        directoryLockFd = fs.openSync(directoryLockPath, 'wx');
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
+          throw new Error(
+            `doc pack directory is already being updated (lock ${directoryLockPath} exists); confirm no packtool links process is active, then remove the lock file before retrying`,
+          );
+        }
+        throw error;
+      }
+      directoryLockIdentity = fs.fstatSync(directoryLockFd);
+      fs.writeSync(directoryLockFd, `${process.pid}\n`);
+    }
+
     // Materializing zip entries writes scratch files under these dirs —
     // they must exist before sourceFor().
     fs.mkdirSync(path.join(scratchDir, 'doc'), { recursive: true });
     fs.mkdirSync(path.join(scratchDir, 'train'), { recursive: true });
-    docSource = await sourceFor(packPath, path.join(scratchDir, 'doc'));
+    docSource = await sourceFor(resolvedPackPath, path.join(scratchDir, 'doc'));
     trainSource = await sourceFor(trainingPath, path.join(scratchDir, 'train'));
     const docManifest = await readManifest(docSource, 'doc pack');
     const trainManifest = await readManifest(trainSource, 'training pack');
+    if ('signature' in docManifest) {
+      throw new Error('doc pack: cannot update links in a signed pack without its signing key');
+    }
     if (docManifest.source_class === SOURCE_CLASS_TRAINING) {
       throw new Error(
         'doc pack refuses --pack with source_class "training": links relate DOC chunks to slides; rebuild the training pack instead',
@@ -214,10 +244,17 @@ export async function computeAndWriteLinks(
       );
     }
 
-    const docIndexPath = await docSource.materialize(INDEX_FILE_NAME);
+    const materializedDocIndexPath = await docSource.materialize(INDEX_FILE_NAME);
     const trainIndexPath = await trainSource.materialize(INDEX_FILE_NAME);
-    if (docIndexPath === undefined) throw new Error('doc pack: prebuilt index is missing from the pack');
+    if (materializedDocIndexPath === undefined) throw new Error('doc pack: prebuilt index is missing from the pack');
     if (trainIndexPath === undefined) throw new Error('training pack: prebuilt index is missing from the pack');
+
+    // ZIP indexes are already materialized under scratchDir. Directory sources
+    // point at the original pack, so copy before opening the index for writes.
+    const docIndexPath = packIsZip
+      ? materializedDocIndexPath
+      : path.join(scratchDir, 'doc', 'index-for-update.sqlite');
+    if (!packIsZip) copyFileExclusive(materializedDocIndexPath, docIndexPath);
 
     trainIndex = openIndex(trainIndexPath, true, 'training pack');
     const slideRows = trainIndex
@@ -270,30 +307,138 @@ export async function computeAndWriteLinks(
     docIndex.close();
     docIndex = null;
 
-    if (fs.statSync(path.resolve(packPath)).isFile()) {
+    const indexSha256 = await sha256File(docIndexPath);
+    const updatedManifest = manifestWithIndexDigest(docManifest, indexSha256);
+
+    if (packIsZip) {
+      const updatedIndex = fs.readFileSync(docIndexPath);
       // Rewrite the zip entry with the updated index. JSZip preserves every
       // untouched entry's original date on regeneration; the replaced entry's
-      // date is set explicitly below. Publish is atomic (temp + rename).
-      const zip = await JSZip.loadAsync(fs.readFileSync(path.resolve(packPath)));
-      const entry = zip.file(INDEX_FILE_NAME);
-      if (entry === null) throw new Error('doc pack: index entry vanished while rewriting');
-      zip.file(INDEX_FILE_NAME, fs.readFileSync(docIndexPath), {
-        date: entry.date,
+      // dates are set explicitly below. Publish is atomic (temp + rename).
+      const zip = await JSZip.loadAsync(fs.readFileSync(resolvedPackPath));
+      const indexEntry = zip.file(INDEX_FILE_NAME);
+      if (indexEntry === null) throw new Error('doc pack: index entry vanished while rewriting');
+      zip.file(INDEX_FILE_NAME, updatedIndex, {
+        date: indexEntry.date,
         createFolders: false,
       });
+      if (updatedManifest !== undefined) {
+        const manifestEntry = zip.file(PACK_JSON_NAME);
+        if (manifestEntry === null) throw new Error('doc pack: pack.json entry vanished while rewriting');
+        zip.file(PACK_JSON_NAME, updatedManifest, {
+          date: manifestEntry.date,
+          createFolders: false,
+        });
+      }
       const updated = await zip.generateAsync({
         type: 'nodebuffer',
         compression: 'DEFLATE',
         compressionOptions: { level: 9 },
       });
-      const tempOut = `${path.resolve(packPath)}.tmp-${process.pid}`;
-      fs.writeFileSync(tempOut, updated);
-      renameOrCleanup(tempOut, path.resolve(packPath));
+      const tempOut = `${resolvedPackPath}.tmp-${process.pid}`;
+      const tempZip = writeFileExclusive(tempOut, updated);
+      let publishError: unknown;
+      try {
+        renameOwnedTemp(tempZip, resolvedPackPath);
+      } catch (error) {
+        publishError = error;
+      }
+      try {
+        removeOwnedTemp(tempZip);
+      } catch (cleanupError) {
+        const message = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        const publishMessage = publishError instanceof Error ? publishError.message : String(publishError);
+        throw new Error(publishError === undefined ? message : `${publishMessage}; ${message}`);
+      }
+      if (publishError !== undefined) {
+        throw publishError;
+      }
     } else {
-      const stagingIndex = path.join(path.resolve(packPath), ...INDEX_FILE_NAME.split('/'));
-      const tempOut = `${stagingIndex}.tmp-${process.pid}`;
-      fs.copyFileSync(docIndexPath, tempOut);
-      renameOrCleanup(tempOut, stagingIndex);
+      const packDirectory = resolvedPackPath;
+      const stagingIndex = path.join(packDirectory, ...INDEX_FILE_NAME.split('/'));
+      const stagingManifest = path.join(packDirectory, ...PACK_JSON_NAME.split('/'));
+      const tempIndex = `${stagingIndex}.tmp-${process.pid}`;
+      const tempManifest = `${stagingManifest}.tmp-${process.pid}`;
+      const backupIndex = path.join(scratchDir, 'original-index.sqlite');
+      const backupManifest = path.join(scratchDir, 'original-pack.json');
+      const rollbackIndexPath = `${stagingIndex}.rollback-${process.pid}`;
+      const rollbackManifestPath = `${stagingManifest}.rollback-${process.pid}`;
+      const ownedTemps: OwnedTempFile[] = [];
+      let publishIndex: OwnedTempFile | undefined;
+      let publishManifest: OwnedTempFile | undefined;
+      let restoreIndex: OwnedTempFile | undefined;
+      let restoreManifest: OwnedTempFile | undefined;
+      let indexPublished = false;
+      let manifestPublished = false;
+      let publicationFailure: string | undefined;
+      try {
+        const originalIndex = copyFileExclusive(stagingIndex, backupIndex);
+        ownedTemps.push(originalIndex);
+        const originalManifest = updatedManifest === undefined
+          ? undefined
+          : copyFileExclusive(stagingManifest, backupManifest);
+        if (originalManifest !== undefined) ownedTemps.push(originalManifest);
+
+        // Stage both outputs and their rollback copies before replacing either
+        // original. Every predictable sibling path is created exclusively.
+        publishIndex = copyFileExclusive(docIndexPath, tempIndex);
+        ownedTemps.push(publishIndex);
+        if (updatedManifest !== undefined) {
+          publishManifest = writeFileExclusive(tempManifest, updatedManifest);
+          ownedTemps.push(publishManifest);
+          restoreManifest = copyFileExclusive(backupManifest, rollbackManifestPath);
+          ownedTemps.push(restoreManifest);
+        }
+        restoreIndex = copyFileExclusive(backupIndex, rollbackIndexPath);
+        ownedTemps.push(restoreIndex);
+
+        renameOwnedTemp(publishIndex, stagingIndex);
+        indexPublished = true;
+        if (updatedManifest !== undefined) {
+          renameOwnedTemp(publishManifest!, stagingManifest);
+          manifestPublished = true;
+        }
+      } catch (error) {
+        const rollbackErrors: string[] = [];
+        // Each file replacement is atomic, but the pair is not: restore any
+        // completed replacement if the later ordinary filesystem operation
+        // fails. A process or machine crash between the two renames can still
+        // leave the pair temporarily inconsistent.
+        for (const [published, target] of [
+          [manifestPublished, stagingManifest],
+          [indexPublished, stagingIndex],
+        ] as const) {
+          if (!published) continue;
+          const restoreTemp = target === stagingManifest ? restoreManifest : restoreIndex;
+          if (restoreTemp === undefined) {
+            rollbackErrors.push(`no staged rollback file exists for ${target}`);
+            continue;
+          }
+          try {
+            renameOwnedTemp(restoreTemp, target);
+          } catch (rollbackError) {
+            rollbackErrors.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
+          }
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        publicationFailure = rollbackErrors.length > 0
+          ? `publication failed (${message}); rollback failed (${rollbackErrors.join('; ')})`
+          : `publication failed (${message})`;
+      }
+      const cleanupErrors: string[] = [];
+      for (const temp of ownedTemps) {
+        try {
+          removeOwnedTemp(temp);
+        } catch (error) {
+          cleanupErrors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (publicationFailure !== undefined || cleanupErrors.length > 0) {
+        const cleanupFailure = cleanupErrors.length > 0
+          ? `temporary cleanup failed (${cleanupErrors.join('; ')})`
+          : undefined;
+        throw new Error([publicationFailure, cleanupFailure].filter((part) => part !== undefined).join('; '));
+      }
     }
 
     return {
@@ -319,33 +464,146 @@ export async function computeAndWriteLinks(
         // best-effort
       }
     }
-    docSource?.dispose();
-    trainSource?.dispose();
-    // Always remove the mkdtemp root (covers dir-source packs, whose dispose
-    // is a no-op, and every throw before the sources were assigned). The
-    // materialized index copies live in the doc/train subdirs it contains;
-    // real pack directories are never inside it.
     try {
-      fs.rmSync(scratchDir, { recursive: true, force: true });
-    } catch {
-      // best-effort temp cleanup
+      docSource?.dispose();
+      trainSource?.dispose();
+      // Always remove the mkdtemp root (covers dir-source packs, whose dispose
+      // is a no-op, and every throw before the sources were assigned). The
+      // materialized index copies live in the doc/train subdirs it contains;
+      // real pack directories are never inside it.
+      try {
+        fs.rmSync(scratchDir, { recursive: true, force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    } finally {
+      if (directoryLockFd !== null && directoryLockPath !== undefined) {
+        const lockFd = directoryLockFd;
+        directoryLockFd = null;
+        const releaseErrors: string[] = [];
+        try {
+          fs.closeSync(lockFd);
+        } catch (error) {
+          releaseErrors.push(error instanceof Error ? error.message : String(error));
+        }
+        try {
+          const currentIdentity = fs.statSync(directoryLockPath);
+          if (
+            directoryLockIdentity !== undefined &&
+            (currentIdentity.dev !== directoryLockIdentity.dev || currentIdentity.ino !== directoryLockIdentity.ino)
+          ) {
+            releaseErrors.push('lock path no longer identifies the lock acquired by this operation; leaving it in place');
+          } else {
+            fs.unlinkSync(directoryLockPath);
+          }
+        } catch (error) {
+          releaseErrors.push(error instanceof Error ? error.message : String(error));
+        }
+        if (releaseErrors.length > 0) {
+          throw new Error(`doc pack: could not release links lock ${directoryLockPath}: ${releaseErrors.join('; ')}`);
+        }
+      }
     }
   }
 }
 
-/**
- * renameSync with crash-safe temp cleanup: a failed rename (Windows AV lock,
- * cross-device link) must not leave the .tmp-<pid> file behind.
- */
-function renameOrCleanup(tempOut: string, target: string): void {
+/** Return a rewritten manifest only when it already describes an index. */
+function manifestWithIndexDigest(manifest: PackManifest, sha256: string): Buffer | undefined {
+  if (manifest.index === undefined) return undefined;
+  return Buffer.from(
+    `${JSON.stringify({ ...manifest, index: { ...manifest.index, sha256 } }, null, 2)}\n`,
+    'utf8',
+  );
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex');
+}
+
+interface OwnedTempFile {
+  path: string;
+  dev: number;
+  ino: number;
+  moved: boolean;
+}
+
+function writeFileExclusive(filePath: string, contents: Buffer): OwnedTempFile {
+  return createExclusiveTemp(filePath, (fd) => fs.writeFileSync(fd, contents));
+}
+
+/** Copy large indexes through a fixed-size buffer into an exclusively-created file. */
+function copyFileExclusive(sourcePath: string, destinationPath: string): OwnedTempFile {
+  return createExclusiveTemp(destinationPath, (destinationFd) => {
+    const sourceFd = fs.openSync(sourcePath, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      let bytesRead: number;
+      while ((bytesRead = fs.readSync(sourceFd, buffer, 0, buffer.length, null)) > 0) {
+        let offset = 0;
+        while (offset < bytesRead) {
+          const bytesWritten = fs.writeSync(destinationFd, buffer, offset, bytesRead - offset);
+          if (bytesWritten <= 0) throw new Error(`could not complete write to ${destinationPath}`);
+          offset += bytesWritten;
+        }
+      }
+    } finally {
+      fs.closeSync(sourceFd);
+    }
+  });
+}
+
+function createExclusiveTemp(filePath: string, write: (fd: number) => void): OwnedTempFile {
+  const fd = fs.openSync(filePath, 'wx');
+  let temp: OwnedTempFile | undefined;
   try {
-    fs.renameSync(tempOut, target);
+    const identity = fs.fstatSync(fd);
+    temp = { path: filePath, dev: identity.dev, ino: identity.ino, moved: false };
+    write(fd);
+    fs.closeSync(fd);
+    return temp;
   } catch (error) {
     try {
-      fs.rmSync(tempOut, { force: true });
+      fs.closeSync(fd);
     } catch {
-      // the original rename error is the useful one
+      // preserve the staging error
     }
+    if (temp !== undefined) {
+      try {
+        removeOwnedTemp(temp);
+      } catch (cleanupError) {
+        const stageMessage = error instanceof Error ? error.message : String(error);
+        const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new Error(`could not stage ${filePath} (${stageMessage}); cleanup failed (${cleanupMessage})`);
+      }
+    }
+    throw error;
+  }
+}
+
+function assertOwnedTemp(temp: OwnedTempFile): void {
+  const identity = fs.lstatSync(temp.path);
+  if (identity.dev !== temp.dev || identity.ino !== temp.ino) {
+    throw new Error(`temporary path no longer identifies the file created by this operation: ${temp.path}`);
+  }
+}
+
+function renameOwnedTemp(temp: OwnedTempFile, target: string): void {
+  assertOwnedTemp(temp);
+  fs.renameSync(temp.path, target);
+  temp.moved = true;
+}
+
+function removeOwnedTemp(temp: OwnedTempFile): void {
+  if (temp.moved) return;
+  try {
+    assertOwnedTemp(temp);
+    fs.unlinkSync(temp.path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
     throw error;
   }
 }

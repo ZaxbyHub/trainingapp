@@ -209,7 +209,7 @@ function stageFixture(root: string, name: string): string {
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
   const manifestPath = path.join(dest, 'pack.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  manifest.embedding = { model_id: 'hash-test', dims: 8, normalize: false };
+  manifest.embedding = { model_id: 'hash', dims: 8, normalize: false };
   for (const entry of manifest.docs as Array<{ path: string; sha256: string }>) {
     entry.sha256 = createHash('sha256').update(fs.readFileSync(path.join(dest, entry.path))).digest('hex');
   }
@@ -412,7 +412,7 @@ describe('audit-outbox-composition: production wiring, post-COMMIT push, custody
       embedder: new embedderMod.HashEmbedder({ dims: 8 }),
       packsRoot: path.join(root, 'packs'),
       repoRoot: REPO_ROOT,
-      packsSecurity: { embeddingModelId: 'hash-test' },
+      packsSecurity: { embeddingModelId: 'hash' },
       auditSink: productionSink,
     });
     const { port } = await startServer(manager);

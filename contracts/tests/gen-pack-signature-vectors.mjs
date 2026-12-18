@@ -102,11 +102,16 @@ const canonicalCases = [
   '{"k":"🎓","n":-0,"big":9007199254740991,"s":"tab\\tnl\\nquote\\"bs\\\\"}',
 ].map((text, i) => ({ id: `canon-${i}`, manifest_b64: b64(text), canonical_hex: canonical(JSON.parse(text)).toString('hex') }));
 
+const canonicalRejectedCases = [
+  { id: 'unpaired-surrogate-value', manifest_b64: b64('{"name":"\\ud800"}') },
+];
+
 const doc = {
   description:
     'Shared ed25519 pack-signature vectors (trace browser-training-parity AC2). Regenerate with node contracts/tests/gen-pack-signature-vectors.mjs. Consumers: desktop pack-extract.ts verifyPackSignature, web_ui pack-verify.ts, Python pack_extract.verify_pack_signature. manifest_b64 is the RAW pack.json text; signature is the detached block passed to the verifier (null = absent); ok is the required verdict.',
   vectors,
   canonical: canonicalCases,
+  canonical_rejected: canonicalRejectedCases,
 };
 fs.writeFileSync(out, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
 console.log(`wrote ${vectors.length} vectors and ${canonicalCases.length} canonical cases to ${out}`);

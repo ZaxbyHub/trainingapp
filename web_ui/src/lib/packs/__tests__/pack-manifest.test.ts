@@ -66,6 +66,11 @@ describe('browser install gates (desktop validatedManifest order)', () => {
     expect(() => parseManifest(raw, 's.zip')).toThrow('pack failed validation: pack.json does not satisfy contracts/pack.schema.json');
   });
 
+  it('schema: refuses unsafe integer fields', () => {
+    const raw = enc.encode(JSON.stringify(manifest({ chunking: { strategy: 'slide-aware', size: Number.MAX_SAFE_INTEGER + 1, overlap: 0 } })));
+    expect(() => parseManifest(raw, 's.zip')).toThrow('pack failed validation: pack.json does not satisfy contracts/pack.schema.json');
+  });
+
   it('doc path safety: refuses a traversal doc path', async () => {
     const m = manifest({ docs: [{ path: '../x.json', sha256: sha(DOC), title: 't', mime: 'application/json' }] });
     expect((await gate(m))?.message).toBe('doc path has a dot segment: ../x.json');

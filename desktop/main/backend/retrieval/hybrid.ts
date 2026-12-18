@@ -29,6 +29,7 @@ import { normalizeForSearch } from '../ingest/normalize.js';
 /** One retrieved chunk with its final score (fused RRF*recency, or reranker). */
 export interface RetrievedChunk {
   chunkId: string;
+  pageNumber?: number;
   text: string;
   source: string;
   score: number;
@@ -91,6 +92,7 @@ export interface RetrievalSurface {
       source: string;
       similarity: number;
       chunkId?: string;
+      pageNumber?: number;
     } & RetrievedChunkAttribution>
   >;
   /**
@@ -171,6 +173,7 @@ export function sanitizeFtsQuery(query: string): string | null {
 }
 
 interface ChunkRow {
+  pageNumber: number | null;
   id: string;
   text: string;
   path: string;
@@ -199,7 +202,7 @@ function loadChunkRows(store: StoreHandle, chunkIds: string[]): Map<string, Chun
   const placeholders = chunkIds.map(() => '?').join(', ');
   const found = store.db
     .prepare(
-      `SELECT c.id AS id, c.text AS text, d.path AS path,
+      `SELECT c.id AS id, c.text AS text, c.page_number AS pageNumber, d.path AS path,
               COALESCE(substr(dc.claimant, 6), legacy.packId) AS packId,
               COALESCE(p.version, legacy.packVersion) AS packVersion,
               COALESCE(p.published_at, legacy.packPublishedAt) AS packPublishedAt
@@ -313,6 +316,7 @@ export async function hybridRetrieve(
       const chunk: RetrievedChunk = {
         chunkId,
         text: row?.text ?? '',
+        ...(row?.pageNumber != null ? { pageNumber: row.pageNumber } : {}),
         source: row?.path ?? '',
         score,
         packId: winner?.packId ?? row?.packId ?? null,
@@ -483,6 +487,7 @@ async function runSearch(
   options.assertStoreActive();
   return chunks.slice(0, nResults ?? topK).map((chunk) => ({
     text: chunk.text,
+    ...(chunk.pageNumber !== undefined ? { pageNumber: chunk.pageNumber } : {}),
     source: chunk.source,
     similarity: chunk.score,
     // D6 (issue #82): the learn assembler joins cited chunk ids against the

@@ -89,11 +89,11 @@ async function makeWorkspace(): Promise<Workspace> {
     packsRoot: path.join(root, 'packs'),
     repoRoot: REPO_ROOT,
     // #75 harness alignment (same class as the c6 alignment): stageFixture
-    // rewrites the fixture manifests to model_id 'hash-test' — declare that
+    // rewrites fixture manifests to the HashEmbedder model id `hash`.
     // model so the #75 embedding gate targets what these packs were built
     // with. Mirrors production wiring where the host passes the configured
     // model.
-    packsSecurity: { embeddingModelId: 'hash-test' },
+    packsSecurity: { embeddingModelId: 'hash' },
   });
   return { root, manager };
 }
@@ -105,7 +105,7 @@ function stageFixture(root: string, name: string): string {
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
   const manifestPath = path.join(dest, 'pack.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  manifest.embedding = { model_id: 'hash-test', dims: 8, normalize: false };
+  manifest.embedding = { model_id: 'hash', dims: 8, normalize: false };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   for (const entry of manifest.docs as Array<{ path: string; sha256: string }>) {
     entry.sha256 = createHash('sha256')
@@ -247,7 +247,81 @@ describe('c7 packs routes (issue #74)', () => {
     expect(listed.packs.some((p) => p.pack_id === 'bundled-min' && p.active)).toBe(true);
   });
 
-  itReal('POST /packs/install refuses non-zip and guard-violating archives with 409/422', async () => {
+  itReal('POST /packs/install admits one upload per server and releases after a parse failure', async () => {
+    const ws = await makeWorkspace();
+    const bundled = stageFixture(ws.root, 'bundled-min');
+    const bundledZip = await zipPackDir(bundled);
+    const followupPack = stageFixture(ws.root, 'versioned-a-1.0.0');
+    const followupZip = await zipPackDir(followupPack);
+    const surfaceMod = await import('../../main/backend/packs/surface.js');
+    const surface = surfaceMod.createPackSurface(ws.manager as never);
+
+    let releaseFirstInstall!: () => void;
+    let markFirstInstallEntered!: () => void;
+    const firstInstallEntered = new Promise<void>((resolve) => {
+      markFirstInstallEntered = resolve;
+    });
+    const firstInstallGate = new Promise<void>((resolve) => {
+      releaseFirstInstall = resolve;
+    });
+    let holdFirstInstall = true;
+    const { port } = await startServer(() => ({
+      ...surface,
+      installZipFile: async (archivePath: string, filename: string) => {
+        if (holdFirstInstall) {
+          holdFirstInstall = false;
+          markFirstInstallEntered();
+          await firstInstallGate;
+        }
+        return surface.installZipFile(archivePath, filename);
+      },
+    }));
+
+    const boundary = 'c7packadmission';
+    const sendInstall = (filename: string, bytes: Uint8Array) => fetch(`http://127.0.0.1:${port}/packs/install`, {
+      method: 'POST',
+      headers: {
+        [TOKEN_HEADER]: TOKEN,
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: buildMultipartBody(boundary, filename, bytes),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    let firstRequest: Promise<Response> | undefined;
+    try {
+      firstRequest = sendInstall('bundled-min.zip', bundledZip);
+      await Promise.race([
+        firstInstallEntered,
+        firstRequest.then((response) => {
+          throw new Error(`First pack request returned ${response.status} before entering installation`);
+        }),
+      ]);
+
+      const concurrent = await sendInstall('versioned-a-1.0.0.zip', followupZip);
+      expect(concurrent.status).toBe(409);
+      expect(concurrent.headers.get('connection')).toBe('close');
+      await expect(concurrent.json()).resolves.toEqual({
+        detail: 'A pack upload or install is already in progress. Retry after it completes.',
+      });
+
+      releaseFirstInstall();
+      expect((await firstRequest).status).toBe(200);
+
+      const malformed = await sendInstall('not-a-pack.txt', followupZip);
+      expect(malformed.status).toBe(400);
+      await expect(malformed.json()).resolves.toEqual({
+        detail: 'pack install accepts .zip archives only',
+      });
+
+      expect((await sendInstall('versioned-a-1.0.0.zip', followupZip)).status).toBe(200);
+    } finally {
+      releaseFirstInstall();
+      await firstRequest?.catch(() => undefined);
+    }
+  });
+
+  itReal('POST /packs/install returns 400 for a non-ZIP filename and refuses unsafe archives', async () => {
     const ws = await makeWorkspace();
     const surfaceMod = await import('../../main/backend/packs/surface.js');
     const { port } = await startServer(() => surfaceMod.createPackSurface(ws.manager as never));
@@ -262,7 +336,8 @@ describe('c7 packs routes (issue #74)', () => {
       },
       body: buildMultipartBody(boundary, 'pack.txt', new Uint8Array([1, 2, 3])),
     });
-    expect([409, 422]).toContain(badName.status);
+    expect(badName.status).toBe(400);
+    await expect(badName.json()).resolves.toEqual({ detail: 'pack install accepts .zip archives only' });
 
     // Zip with a traversal entry path.
     const JSZip = (await import('jszip')).default;

@@ -36,8 +36,10 @@
 // with no workspace root, so the sharing is behavioral parity pinned by the
 // frozen checks + the cross-backend suites (disclosed in the #75 PR body).
 import path from 'node:path';
+import fs from 'node:fs';
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { PackManagerError } from '../store/pack-manager.js';
+import { modelIdMatches as canonicalModelIdMatches } from './pack-model-id.js';
 import {
   DEFAULT_PACKS_MAX_COMPRESSION_RATIO as SHARED_MAX_COMPRESSION_RATIO,
   DEFAULT_PACKS_MAX_ENTRIES as SHARED_MAX_ENTRIES,
@@ -50,7 +52,8 @@ import {
   type CentralDirectoryEntry as SharedCentralDirectoryEntry,
   type PackSecurityLimits as SharedPackSecurityLimits,
 } from './pack-archive-rules.js';
-import { extractPackZipOutOfProcess } from './pack-worker.js';
+import { extractPackZipFileOutOfProcess, extractPackZipOutOfProcess } from './pack-worker.js';
+import { MAX_PACK_ARCHIVE_BYTES } from './pack-size-limits.js';
 
 /** Refusal factory for the shared rules: every refusal is a PackManagerError. */
 const packError = (message: string): Error => new PackManagerError(message);
@@ -309,36 +312,49 @@ export function enforceDeclaredLimits(
 // packtool/build/pack-json.ts; parity pinned by the frozen checks)
 // --------------------------------------------------------------------- //
 
-/** Canonical embedding-model comparison: strip through the last '/', casefold. */
 export function modelIdMatches(declared: string, expected: string): boolean {
-  const canonical = (value: string): string => {
-    const slash = value.lastIndexOf('/');
-    return (slash >= 0 ? value.slice(slash + 1) : value).trim().toLowerCase();
-  };
-  return canonical(declared) === canonical(expected);
+  return canonicalModelIdMatches(declared, expected);
 }
 
 /**
  * Recursively sort object keys (arrays keep order); FAIL-CLOSED on
- * non-integer numbers — the pack schema only permits integer numerics, and a
+ * unsafe or non-integer numbers — the pack schema only permits integer numerics, and a
  * float is the one place Node/Python serialization could diverge, so a float
  * makes the signature unverifiable instead of mismatched.
  */
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
   }
-  if (typeof value === 'number' && !Number.isInteger(value)) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new PackManagerError(
-      `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
+      `manifest carries the unsafe or non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
+  if (typeof value === 'string') assertValidUnicode(value);
   return value;
+}
+
+function assertValidUnicode(value: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new PackManagerError('manifest carries an unpaired surrogate');
+    }
+  }
 }
 
 /**
@@ -349,8 +365,10 @@ function sortKeysDeep(value: unknown): unknown {
  */
 export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   let parsed: unknown;
+  let rawText: string;
   try {
-    parsed = JSON.parse(Buffer.from(manifestBytes).toString('utf8'));
+    rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(manifestBytes);
+    parsed = JSON.parse(rawText);
   } catch (error) {
     throw new PackManagerError(
       `signature canonicalization failed: manifest is not valid JSON: ${
@@ -361,9 +379,37 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new PackManagerError('signature canonicalization failed: manifest is not a JSON object');
   }
+  assertSafeIntegerTokens(rawText);
   const bare = { ...(parsed as Record<string, unknown>) };
   delete bare['signature'];
   return Buffer.from(JSON.stringify(sortKeysDeep(bare)), 'utf8');
+}
+
+/** JSON.parse loses number syntax before the signature payload is formed. */
+function assertSafeIntegerTokens(raw: string): void {
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char !== '-' && (char < '0' || char > '9')) continue;
+    let end = i + 1;
+    while (end < raw.length && /[0-9eE+.-]/.test(raw[end]!)) end += 1;
+    const token = raw.slice(i, end);
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(token) || !Number.isSafeInteger(Number(token))) {
+      throw new PackManagerError(
+        `manifest carries the unsafe or non-integer number ${token}; signature canonicalization is fail-closed`,
+      );
+    }
+    i = end - 1;
+  }
 }
 
 export interface SignatureVerification {
@@ -415,6 +461,12 @@ export function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let sig: Buffer;
   try {
     sig = Buffer.from(value, 'base64');
@@ -428,6 +480,13 @@ export function verifyPackSignature(
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
   try {
+    if (
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+        trusted.public_key,
+      )
+    ) {
+      return { ok: false, detail: `trusted key ${trusted.key_id} is not valid base64` };
+    }
     const key = createPublicKey({
       key: Buffer.from(trusted.public_key, 'base64'),
       format: 'der',
@@ -476,4 +535,24 @@ export async function extractPackZip(
   limits?: Partial<PackSecurityLimits>,
 ): Promise<string> {
   return extractPackZipOutOfProcess(zip, filename, resolvePackLimits(process.env, limits));
+}
+
+/** Extract an already-staged archive without reading the compressed bytes into memory. */
+export async function extractPackZipFile(
+  zipPath: string,
+  filename: string,
+  limits?: Partial<PackSecurityLimits>,
+): Promise<string> {
+  if (!isZipFilename(filename)) throw new PackManagerError(`${filename}: pack install accepts .zip archives only`);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(zipPath);
+  } catch (error) {
+    throw new PackManagerError(`${filename}: could not read staged archive: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!stat.isFile()) throw new PackManagerError(`${filename}: staged archive path is not a regular file`);
+  if (stat.size > MAX_PACK_ARCHIVE_BYTES) {
+    throw new PackManagerError(`${filename}: archive exceeds the ${MAX_PACK_ARCHIVE_BYTES} byte compressed upload cap`);
+  }
+  return extractPackZipFileOutOfProcess(zipPath, filename, resolvePackLimits(process.env, limits));
 }

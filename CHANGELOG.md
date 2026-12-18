@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Desktop API parity (#412):** Desktop questions can use the active training slide and linked procedures. API requests receive the clinical refusal before inference when applicable. PDF citations show the source page and supporting excerpt, and Desktop can delete individual user documents while preserving pack-owned content. Pack uploads and signed updates stage archives to disk, including large Storyline packs. Electron uses the signed-in OS user's library and hides the browser profile controls.
+
+- **Pack integrity and cross-runtime parity (#411):** Pack installation now bounds archive extraction, validates prebuilt index digests and embedding identity, and preserves retained documents and links through upgrade and removal. Python, Packtool, Desktop, and browser pack validation agree on manifest, signature, and archive rules. Packtool refreshes an unsigned pack's index digest after linking and refuses to mutate signed packs; directory link writers serialize updates. Versioned training assets resolve from the installed pack, and malformed video metadata is handled safely.
+
 - Desktop search and Chat recover after clearing the library and importing replacement documents. A request interrupted by clear reports that the document store is temporarily unavailable (#437).
 - Desktop batch uploads report an outcome for each selected file in order. The Documents page lets users retry selected failures without resubmitting successful files. If two uploads target the same document name with different content, the first successful upload is retained and the conflicting file can be renamed and added again (#438).
 
@@ -39,6 +43,28 @@
   offline runtime asset, and a missing README or docs/licenses entry.
   `tests/test_release_bundle_contract.py` pins that behaviour and is rostered
   into the merge-blocking `security` job's Audit guards step.
+
+- **Portable-release qualification chain (PR #457)**: the canonical recipe's
+  output directory is FIXED at `desktop/desktop-release/staging/` (`--out`
+  may only repeat it — the previously documented `--out .release-portable`
+  is no longer accepted), and the release workflow gains a qualification and
+  promotion stage: `scripts/qualify-portable-guest.mjs --run --archive
+  <candidate> --head <sha> --document <file> --out
+  desktop/desktop-release/staging/portable-attempt.json` runs the packaged
+  candidate on a disposable Windows guest (a document import is required for
+  the offline-return steps) and writes the receipt to the staging directory,
+  and
+  `build-portable-release.mjs --emit-distribution --archive <candidate>`
+  validates that receipt against the archive digest and current head before
+  promoting the archive, its parts, checksums and README into
+  `distribution/`. Promotion is failure-safe (pre-checked move plan, best-
+  effort rollback with aggregate failure reporting) and requires the staged
+  README. `scripts/check-portable-bundle.mjs` gains an asar runtime-
+  resolution gate; `scripts/quality-harness.mjs` gains `--preflight`,
+  `--capabilities` and a real WebAssembly preflight probe; both new guard
+  specs are rostered into the required `security` job's Audit guards step.
+  The guest-runtime receipt itself is produced at distribution time — see
+  `docs/releases/portable-attempt-contract.md`.
 
 - **The Python ML dependency range moves to the CVE-fixed line, and torch is pinned**:
   - `requirements.txt` moves `sentence-transformers` from `>=2.2.0,<3.0.0` to `>=5.6.0,<6.0.0`. CVE-2026-68770 (critical) is fixed in 5.6.0, so the previous range admitted only vulnerable versions (epic #284 ASK 5, issue #354 AC4). The range stops below 6.0.0 because 6.x forces `transformers` 5.x plus `huggingface-hub>=1.3.0`, which is incompatible with the transformers 4.x line the pip-audit ignore list names.

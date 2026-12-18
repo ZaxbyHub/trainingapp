@@ -231,6 +231,7 @@ export class StubEngine implements EngineSurface {
     question: string,
     nResults?: number,
     contextCharCeiling?: number,
+    pinnedSlide?: EngineQueryOptions['pinnedSlide'],
   ): Promise<{
     sources: string[];
     contextLength: number;
@@ -241,7 +242,6 @@ export class StubEngine implements EngineSurface {
      *  without the flag count as qualified (pre-C5 behavior). */
     floorActive: boolean;
   } | null> {
-    if (this.retrievalSurface === null) return null;
     // Capture ONCE before the await (the issue #185 / getStats pattern at the
     // bottom of this file): a detach landing inside the search await window
     // must not null-deref, and the fields reported below must describe the
@@ -251,7 +251,10 @@ export class StubEngine implements EngineSurface {
     // settings-wiring-honesty: the REQUESTED rerank flag rides each query, so
     // a stored rag_reranking_enabled takes effect without a surface rebuild.
     const rerank = this.requestedRerank();
-    const allRows = await surface.search(question, n, { rerank });
+    const retrieved = surface === null ? [] : await surface.search(question, n, { rerank });
+    const pinnedRows = pinnedSlide?.chunks.map((chunk) => ({ ...chunk, similarity: chunk.score })) ?? [];
+    const pinnedIds = new Set(pinnedRows.map((chunk) => chunk.chunkId));
+    const allRows = [...pinnedRows, ...retrieved.filter((row) => row.chunkId === undefined || !pinnedIds.has(row.chunkId))];
     if (allRows.length === 0) return null;
     // Issue #157: budget at row level when the assembly site supplies a
     // ceiling; without one (stub path, pre-#157 callers) every row survives.
@@ -280,7 +283,7 @@ export class StubEngine implements EngineSurface {
       texts: survivors.map((row) => row.text),
       // Per-query (issue #72 contract): a rerank-off query skipped the
       // reranker, so its scores were never floor-gated.
-      floorActive: surface.floorActive !== false && rerank,
+      floorActive: (surface?.floorActive !== false && rerank) || survivors.some((row) => row.chunkId !== undefined && pinnedIds.has(row.chunkId)),
       // D6 (issue #82): cited chunk ids + scores for the learn assembler
       // (rows whose surface predates chunkId are simply absent from cited).
       cited: survivors
@@ -294,6 +297,8 @@ export class StubEngine implements EngineSurface {
           packId: row.packId ?? null,
           packVersion: row.packVersion ?? null,
           packPublishedAt: row.packPublishedAt ?? null,
+          ...(row.pageNumber === undefined ? {} : { pageNumber: row.pageNumber }),
+          excerpt: Array.from(row.text.slice(0, 1200)).slice(0, 600).join(''),
         })),
     };
   }
@@ -304,7 +309,7 @@ export class StubEngine implements EngineSurface {
     // B7 (issue #65): when a retrieval surface is attached, /ask carries real
     // retrieval — sources and context_length come from the hybrid pipeline
     // (rank order, deduped) instead of the empty stub values.
-    const context = await this.retrieveContext(question, opts.nResults);
+    const context = await this.retrieveContext(question, opts.nResults, undefined, opts.pinnedSlide);
     // Issue #67: TRAININGAPP_STUB_TOKEN_DELAY_MS widens the inter-token gap so
     // the Playwright-under-Electron suite can click Cancel mid-stream
     // (deterministically). Default 1ms keeps conformance instant; the knob is
@@ -386,7 +391,7 @@ export class StubEngine implements EngineSurface {
   /** #133: no-op — the stub has nothing to warm up. */
   async warmup(): Promise<void> {}
 
-  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number }>; total: number }> {
+  async listDocuments(): Promise<{ documents: Array<{ id: string; chunk_count: number; generation?: string }>; total: number }> {
     if (this.documentSurface !== null) return this.documentSurface.listDocuments();
     return { documents: [], total: 0 };
   }

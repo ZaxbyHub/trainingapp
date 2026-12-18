@@ -1,0 +1,48 @@
+{
+  "description": "Shared pack manifest, model ID, and signature vectors consumed by the browser, packtool, Python, and Desktop parity checks.",
+  "baseline": {
+    "id": "pc07-parity-pack",
+    "name": "Parity Pack",
+    "version": "1.0.0",
+    "published_at": "2026-10-01T00:00:00Z",
+    "source_class": "training",
+    "embedding": { "model_id": "bge-small-en-v1.5", "dims": 384, "normalize": true },
+    "chunking": { "strategy": "slide-aware", "size": 256, "overlap": 64 },
+    "docs": [
+      { "path": "docs/example.json", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title": "Example", "mime": "application/json" }
+    ]
+  },
+  "cases": [
+    { "id": "valid-baseline", "expected": true, "op": "keep" },
+    { "id": "valid-optional-index", "expected": true, "op": "set", "path": ["index"], "value": { "path": "index.sqlite", "schema_version": 3, "sqlite_vec_version": "0.1.9" } },
+    { "id": "unknown-top-level-field", "expected": false, "op": "set", "path": ["unknown"], "value": true },
+    { "id": "unknown-nested-field", "expected": false, "op": "set", "path": ["embedding", "extra"], "value": true },
+    { "id": "unknown-chunking-field", "expected": false, "op": "set", "path": ["chunking", "extra"], "value": true },
+    { "id": "unknown-doc-field", "expected": false, "op": "set", "path": ["docs", "0", "extra"], "value": true },
+    { "id": "unknown-index-field", "expected": false, "op": "set", "path": ["index"], "value": { "path": "index.sqlite", "schema_version": 3, "sqlite_vec_version": "0.1.9", "extra": true } },
+    { "id": "invalid-calendar-date", "expected": false, "op": "set", "path": ["published_at"], "value": "2026-02-30T00:00:00Z" },
+    { "id": "empty-docs", "expected": false, "op": "set", "path": ["docs"], "value": [] },
+    { "id": "bad-supersedes", "expected": false, "op": "set", "path": ["supersedes"], "value": ["not-a-pack-ref"] },
+    { "id": "integer-below-minimum", "expected": false, "op": "set", "path": ["embedding", "dims"], "value": 0 },
+    { "id": "fractional-integer", "expected": false, "op": "set", "path": ["chunking", "size"], "value": 256.5 }
+  ],
+  "modelIdCases": [
+    { "id": "empty-identities", "declared": "", "current": "", "matches": false },
+    { "id": "whitespace-identities", "declared": " ", "current": " ", "matches": false },
+    { "id": "empty-basenames", "declared": "org/", "current": "org/", "matches": false },
+    { "id": "whitespace-basenames", "declared": "org/   ", "current": "other/   ", "matches": false },
+    { "id": "nested-empty-basename", "declared": "org///", "current": "org///", "matches": false },
+    { "id": "trim-after-slash", "declared": "org/ bge-small-en-v1.5", "current": "bge-small-en-v1.5", "matches": true },
+    { "id": "trim-both-basenames", "declared": " BAAI/bge-small-en-v1.5 ", "current": " other/BGE-SMALL-EN-V1.5 ", "matches": true },
+    { "id": "trim-feff-around-basename", "declared": "org/\ufeff bge-small-en-v1.5\ufeff", "current": "bge-small-en-v1.5", "matches": true },
+    { "id": "feff-only-basename", "declared": "org/\ufeff", "current": "other/\ufeff", "matches": false },
+    { "id": "non-ecmascript-whitespace", "declared": "org/\u0085", "current": "other/\u0085", "matches": true },
+    { "id": "different-basenames", "declared": "org/bge-base", "current": "bge-small-en-v1.5", "matches": false }
+  ],
+  "signatureVectorId": "valid-compact",
+  "signatureValueCases": [
+    { "id": "whitespace-in-base64", "op": "insert-space" },
+    { "id": "unpadded-base64", "op": "remove-padding" },
+    { "id": "url-safe-alphabet", "op": "replace", "value": "K5Qnz8Hcz3r4LcUbihUwFKYDmsPnx4tq_o6Nt+05YT6FUssAQn4W/esiYQZhrQFyYyRe4vskGhioca4LarXICg==" }
+  ]
+}

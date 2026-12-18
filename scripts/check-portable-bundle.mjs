@@ -68,6 +68,250 @@ const check = (rel, predicate, detail) => {
   if (!predicate()) failures.push(`${rel}: ${detail}`);
 };
 
+const ASAR_FILE = path.join(root, 'resources', 'app.asar');
+const UNPACKED_ROOT = `${ASAR_FILE}.unpacked`;
+const ASAR_ENTRIES = new Map();
+const readAsar = () => {
+  const archive = fs.readFileSync(ASAR_FILE);
+  if (archive.length < 16 || archive.readUInt32LE(0) !== 4) throw new Error('invalid Chrome pickle size header');
+  const headerSize = archive.readUInt32LE(4);
+  const payloadSize = archive.readUInt32LE(8);
+  const jsonSize = archive.readUInt32LE(12);
+  const jsonPadded = Math.ceil(jsonSize / 4) * 4;
+  const payloadStart = 16 + jsonPadded;
+  if (!jsonSize || headerSize !== 8 + jsonPadded || payloadSize !== 4 + jsonPadded || payloadStart > archive.length) {
+    throw new Error('malformed Chrome pickle header lengths');
+  }
+  const headerText = archive.subarray(16, 16 + jsonSize).toString('utf8');
+  let directory;
+  try { directory = JSON.parse(headerText); } catch (error) {
+    throw new Error(`malformed asar JSON directory: ${error instanceof Error ? error.message : error}`);
+  }
+  if (!directory || typeof directory !== 'object' || !directory.files || typeof directory.files !== 'object') {
+    throw new Error('malformed asar JSON directory root');
+  }
+  const visit = (node, prefix = '') => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) throw new Error(`malformed asar entry ${prefix || '(root)'}`);
+    if (node.files !== undefined) {
+      if (!node.files || typeof node.files !== 'object' || Array.isArray(node.files)) throw new Error(`malformed asar directory ${prefix}`);
+      for (const [name, child] of Object.entries(node.files)) {
+        if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) throw new Error(`malformed asar path segment ${JSON.stringify(name)}`);
+        visit(child, prefix ? `${prefix}/${name}` : name);
+      }
+      return;
+    }
+    if (node.link !== undefined) return;
+    if (!Number.isSafeInteger(node.size) || node.size < 0) throw new Error(`malformed asar file size ${prefix}`);
+    if (node.unpacked === true) {
+      ASAR_ENTRIES.set(prefix, { unpacked: true, size: node.size });
+      return;
+    }
+    if (typeof node.offset !== 'string' || !/^\d+$/.test(node.offset)) throw new Error(`malformed asar file offset ${prefix}`);
+    const start = payloadStart + Number(node.offset);
+    const end = start + node.size;
+    if (!Number.isSafeInteger(start) || end > archive.length) throw new Error(`asar file range is invalid ${prefix}`);
+    ASAR_ENTRIES.set(prefix, { bytes: archive.subarray(start, end), size: node.size });
+  };
+  visit(directory);
+  for (const [entry, meta] of [...ASAR_ENTRIES]) {
+    if (!meta.unpacked) {
+      // IA-5/CS-2: only entries Electron itself marks unpacked resolve to
+      // the app.asar.unpacked mirror; a stale mirror file for a PACKED
+      // entry must not shadow the archive bytes the runtime would serve.
+      continue;
+    }
+    const file = path.join(UNPACKED_ROOT, ...entry.split('/'));
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) ASAR_ENTRIES.set(entry, { unpackedPath: file, size: fs.statSync(file).size });
+  }
+};
+const asarBytes = (entry) => entry?.bytes ?? (entry?.unpackedPath ? fs.readFileSync(entry.unpackedPath) : null);
+const asarText = (name) => {
+  const entry = ASAR_ENTRIES.get(name);
+  const bytes = asarBytes(entry);
+  return bytes ? bytes.toString('utf8') : null;
+};
+const asarHasFile = (name) => {
+  const entry = ASAR_ENTRIES.get(name);
+  return Boolean(entry && (entry.unpackedPath ? fs.existsSync(entry.unpackedPath) : entry.bytes));
+};
+const asarPackageName = (name) => `node_modules/${name}/package.json`;
+const moduleFailures = [];
+const optionalNotShipped = [];
+const entrylessTypeOnly = [];
+const packageJson = (moduleName, packageDir) => {
+  const raw = asarText(`${packageDir}/package.json`);
+  if (raw === null) return null;
+  try {
+    const pkg = JSON.parse(raw);
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) throw new Error('package manifest is not an object');
+    return pkg;
+  } catch (error) {
+    moduleFailures.push(`package ${moduleName}: malformed package.json (${error instanceof Error ? error.message : error})`);
+    return null;
+  }
+};
+const resolveFile = (target) => {
+  const normalized = path.posix.normalize(target.replace(/^\.\//, ''));
+  if (normalized.startsWith('../') || path.posix.isAbsolute(normalized)) return null;
+  const candidates = [normalized, `${normalized}.js`, `${normalized}.json`, `${normalized}.node`];
+  for (const candidate of candidates) if (asarHasFile(candidate)) return candidate;
+  for (const manifestPath of [`${normalized}/package.json`]) {
+    const raw = asarText(manifestPath);
+    if (raw !== null) {
+      try {
+        const pkg = JSON.parse(raw);
+        if (typeof pkg.main === 'string' && pkg.main.trim()) {
+          const main = resolveFile(`${normalized}/${pkg.main}`);
+          if (main) return main;
+        }
+      } catch { /* malformed nested manifests do not resolve */ }
+    }
+  }
+  for (const index of ['index.js', 'index.json', 'index.node']) {
+    const candidate = `${normalized}/${index}`;
+    if (asarHasFile(candidate)) return candidate;
+  }
+  return null;
+};
+const exportTarget = (value) => {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    for (const item of value) { const target = exportTarget(item); if (target) return target; }
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  for (const condition of ['node', 'require', 'default', 'import']) {
+    if (Object.hasOwn(value, condition)) { const target = exportTarget(value[condition]); if (target) return target; }
+  }
+  return null;
+};
+const resolveAppEntry = (entry) => {
+  if (typeof entry === 'string' && entry.trim()) {
+    const target = path.posix.normalize(entry.trim().replace(/^\.\//, ''));
+    for (const candidate of [target, `${target}.js`, `${target}.json`, `${target}.node`]) if (asarHasFile(candidate)) return candidate;
+    const nestedPackage = asarText(`${target}/package.json`);
+    if (nestedPackage !== null) {
+      try {
+        const nested = JSON.parse(nestedPackage);
+        if (typeof nested.main === 'string' && nested.main.trim()) {
+          const resolved = resolveAppEntry(`${target}/${nested.main}`);
+          if (resolved) return resolved;
+        }
+      } catch { /* malformed folders are not entry points */ }
+    }
+    for (const index of ['index.js', 'index.json', 'index.node']) if (asarHasFile(`${target}/${index}`)) return `${target}/${index}`;
+    return null;
+  }
+  for (const index of ['index.js', 'index.json', 'index.node']) if (asarHasFile(index)) return index;
+  return null;
+};
+const packageEntry = (moduleName, pkg, packageDir) => {
+  let exportsValue = pkg.exports;
+  if (exportsValue && typeof exportsValue === 'object' && !Array.isArray(exportsValue)) {
+    if (Object.keys(exportsValue).some((key) => key.startsWith('.'))) exportsValue = exportsValue['.'];
+  }
+  const exported = exportTarget(exportsValue);
+  if (exported) {
+    // A DECLARED runtime export target must resolve — no main/index
+    // fallback (a package that names an unresolvable export is broken).
+    if (resolveFile(`${packageDir}/${exported}`)) return { entry: exported };
+    return { failure: `package ${moduleName}: unresolved exports entry ${exported}` };
+  }
+  if (typeof pkg.main === 'string' && pkg.main.trim()) {
+    const main = pkg.main.trim();
+    if (resolveFile(`${packageDir}/${main}`)) return { entry: main };
+    return { failure: `package ${moduleName}: unresolved main entry ${main}` };
+  }
+  for (const fallback of ['index.js', 'index.json', 'index.node']) {
+    if (asarHasFile(`${packageDir}/${fallback}`)) return { entry: fallback };
+  }
+  if (pkg.main === undefined || pkg.main === null || pkg.main === '') {
+    if (pkg.types || pkg.typings) {
+      entrylessTypeOnly.push(moduleName);
+      return { typeOnly: true };
+    }
+  }
+  return { failure: `package ${moduleName}: no runtime entry` };
+};
+const verifyRuntimeDependencies = () => {
+  if (!fs.existsSync(ASAR_FILE)) return;
+  try { readAsar(); } catch (error) {
+    moduleFailures.push(`resources/app.asar: invalid asar archive (${error instanceof Error ? error.message : error})`);
+    failures.push(...moduleFailures);
+    return;
+  }
+  const appManifestText = asarText('package.json');
+  if (appManifestText === null) {
+    moduleFailures.push('package application: missing package.json');
+  } else {
+    let appManifest;
+    try { appManifest = JSON.parse(appManifestText); } catch (error) {
+      moduleFailures.push(`package application: malformed package.json (${error instanceof Error ? error.message : error})`);
+    }
+    if (appManifest && typeof appManifest === 'object') {
+      const appEntry = resolveAppEntry(appManifest.main);
+      if (!appEntry) moduleFailures.push(`package application: unresolved main entry ${String(appManifest.main ?? '(entryless)')}`);
+      const rootOptional = new Set(Object.keys(appManifest.optionalDependencies ?? {}));
+      const queue = Object.entries(appManifest.dependencies ?? {}).map(([name]) => ({ name, optional: rootOptional.has(name) }));
+      for (const [name] of Object.entries(appManifest.optionalDependencies ?? {})) if (!queue.some(item => item.name === name)) queue.push({ name, optional: true });
+      const visited = new Map();
+      // Node resolution walks the node_modules chain UP from the requiring
+      // package's directory: a dependency may resolve nested
+      // (node_modules/a/node_modules/b) rather than hoisted (node_modules/b),
+      // and distinct instances are distinct identities.
+      // Node's LOAD_NODE_MODULES: walk the ancestor chain of the requiring
+      // package dir and take <ancestor>/node_modules/<dep> for every ancestor
+      // EXCEPT those named node_modules and those whose parent is node_modules
+      // (scoped-package dirs) — this is exactly the chain require() searches,
+      // so no invalid candidate (e.g. node_modules/node_modules/<dep>) can be
+      // accepted.
+      const isSkipDir = (dir) => dir === 'node_modules' || dir.endsWith('/node_modules');
+      // A scoped dir (@scope) directly under node_modules is never a lookup
+      // ancestor: Node does not search node_modules/@scope/node_modules.
+      const isScopedUnderNodeModules = (dir) => {
+        const cut = dir.lastIndexOf('/');
+        const parent = dir.slice(0, cut);
+        return (parent === 'node_modules' || parent.endsWith('/node_modules')) && dir.slice(cut + 1).startsWith('@');
+      };
+      const resolvePackageDir = (depName, fromDir) => {
+        let base = fromDir;
+        for (;;) {
+          if (!isSkipDir(base) && !isScopedUnderNodeModules(base)) {
+            const candidate = base ? `${base}/node_modules/${depName}` : `node_modules/${depName}`;
+            if (asarHasFile(`${candidate}/package.json`)) return candidate;
+          }
+          const next = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
+          if (next === base) return null;
+          base = next;
+        }
+      };
+      while (queue.length) {
+        const { name, optional, fromDir } = queue.shift();
+        const packageDir = resolvePackageDir(name, fromDir ?? '');
+        if (!packageDir) {
+          if (optional) { optionalNotShipped.push(name); continue; }
+          moduleFailures.push(`module ${name}: required production dependency is absent`);
+          continue;
+        }
+        const visitKey = packageDir;
+        const previous = visited.get(visitKey);
+        if (previous === false || previous === true && optional) continue;
+        visited.set(visitKey, optional);
+        const pkg = packageJson(name, packageDir);
+        if (!pkg) continue;
+        const entry = packageEntry(name, pkg, packageDir);
+        if (entry.failure) moduleFailures.push(entry.failure);
+        const optionalDeps = new Set(Object.keys(pkg.optionalDependencies ?? {}));
+        const dependencies = { ...(pkg.dependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
+        for (const dep of Object.keys(dependencies)) queue.push({ name: dep, optional: optionalDeps.has(dep), fromDir: packageDir });
+      }
+    }
+  }
+  for (const name of optionalNotShipped) console.log(`check-portable-bundle: optional-not-shipped ${name}`);
+  for (const name of entrylessTypeOnly) console.log(`check-portable-bundle: entryless-type-only ${name}`);
+  failures.push(...moduleFailures);
+};
+
 const topLevel = [
   'TrainingApp.exe',
   'resources/app.asar',
@@ -302,14 +546,26 @@ if (fs.existsSync(rendererManifestPath)) {
           );
           continue;
         }
-        const abs = path.resolve(rendererManifestPath, '..', file.path);
+        // CS-1: the renderer path must stay inside the renderer models root
+        // (same fail-closed containment the main manifest's entry path
+        // gets) — an escaping path would let the gate satisfy the offline
+        // asset check against a file OUTSIDE the bundle copy.
+        const rendererBase = path.dirname(rendererManifestPath);
+        const rendererAbs = path.resolve(rendererBase, file.path);
+        const rendererRel = path.relative(rendererBase, rendererAbs);
+        if (path.isAbsolute(file.path) || rendererRel.startsWith('..') || path.isAbsolute(rendererRel)) {
+          failures.push(
+            `resources/web_ui/models/manifest.json: ${entry.id ?? '(unnamed)'}: ${file.path} resolves outside the renderer models root`,
+          );
+          continue;
+        }
         check(
           `resources/web_ui/models/${file.path}`,
-          () => fs.existsSync(abs),
+          () => fs.existsSync(rendererAbs),
           'required browser offline runtime asset missing from the renderer copy',
         );
-        if (WEIGHT_EXT.test(file.path) && fs.existsSync(abs)) {
-          const size = fs.statSync(abs).size;
+        if (WEIGHT_EXT.test(file.path) && fs.existsSync(rendererAbs)) {
+          const size = fs.statSync(rendererAbs).size;
           check(
             `resources/web_ui/models/${file.path}`,
             () => size >= MIN_WEIGHT_BYTES,
@@ -320,6 +576,8 @@ if (fs.existsSync(rendererManifestPath)) {
     }
   }
 }
+
+verifyRuntimeDependencies();
 
 if (failures.length) {
   console.error(`check-portable-bundle: FAIL (${failures.length} problems)`);

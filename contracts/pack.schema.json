@@ -30,7 +30,7 @@
       "additionalProperties": false,
       "properties": {
         "model_id": { "type": "string", "minLength": 1, "description": "e.g. 'snowflake-arctic-embed-m-v1.5' or 'bge-small-en-v1.5'; must match the id ADR-0001 (A5) freezes." },
-        "dims": { "type": "integer", "minimum": 1 },
+        "dims": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "normalize": { "type": "boolean", "description": "Whether stored vectors are L2-normalized; consumers must match at query time or re-embed." }
       }
     },
@@ -40,8 +40,8 @@
       "additionalProperties": false,
       "properties": {
         "strategy": { "type": "string", "enum": ["fixed-words", "fixed-tokens", "page-aware", "slide-aware"] },
-        "size": { "type": "integer", "minimum": 1 },
-        "overlap": { "type": "integer", "minimum": 0 }
+        "size": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "overlap": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
       }
     },
     "docs": {
@@ -66,8 +66,9 @@
       "additionalProperties": false,
       "properties": {
         "path": { "type": "string", "minLength": 1, "description": "Relative path to a prebuilt index.sqlite (packtool output, see C6)." },
-        "schema_version": { "type": "integer", "minimum": 1, "description": "Must match the pack ARTIFACT index schema version (STORE_SCHEMA_VERSION in packtool/build/pack-json.ts, currently 3) or the pack is refused (C8). This is NOT the desktop store's meta.schema_version (contracts/store.schema.sql), which is independent and currently 5." },
-        "sqlite_vec_version": { "type": "string", "minLength": 1 }
+        "schema_version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "The pack index schema must match STORE_SCHEMA_VERSION in packtool/build/pack-json.ts (currently 3). Desktop profile stores follow their own migration ladder." },
+        "sqlite_vec_version": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the complete prebuilt index file. Required by consumers when signature enforcement is enabled." }
       }
     },
     "signature": {

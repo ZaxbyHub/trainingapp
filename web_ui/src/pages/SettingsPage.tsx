@@ -147,6 +147,8 @@ function UpdatesSection(): React.ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openBusy, setOpenBusy] = useState(false);
+  const [feedUrlDraft, setFeedUrlDraft] = useState('');
+  const [feedSelectionNotice, setFeedSelectionNotice] = useState<string | null>(null);
   const errorRef = React.useRef<HTMLParagraphElement | null>(null);
 
   const showError = (message: string): void => {
@@ -164,7 +166,10 @@ function UpdatesSection(): React.ReactElement {
     void bridge
       .getUpdateStatus?.()
       ?.then((initial) => {
-        if (!cancelled) setStatus(initial);
+        if (!cancelled) {
+          setStatus(initial);
+          setFeedUrlDraft(initial.feedUrl.startsWith('https://') ? initial.feedUrl : '');
+        }
       })
       .catch(() => {
         /* update IPC not ready (older main) — controls stay disabled */
@@ -223,6 +228,59 @@ function UpdatesSection(): React.ReactElement {
     }
   };
 
+  const handleSetFeedUrl = async (): Promise<void> => {
+    const bridge = getUpdatesBridge();
+    if (bridge?.setUpdateFeed === undefined) return;
+    setBusy(true);
+    setError(null);
+    setFeedSelectionNotice(null);
+    try {
+      const url = feedUrlDraft.trim();
+      const result = await bridge.setUpdateFeed(url === '' ? null : url);
+      if (!result.ok) {
+        if (result.cancelled) setFeedSelectionNotice(result.detail ?? 'Update feed selection cancelled.');
+        else showError(result.detail ?? 'Could not save the signed feed selection');
+        return;
+      }
+      const latest = await bridge.getUpdateStatus();
+      setStatus(latest);
+      setFeedUrlDraft(result.source === 'https' ? url : '');
+      setFeedSelectionNotice(
+        result.source === 'https'
+          ? 'Using the selected HTTPS signed feed.'
+          : 'Using the default signed feed.',
+      );
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not save the signed feed selection');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickLocalFeed = async (): Promise<void> => {
+    const bridge = getUpdatesBridge();
+    if (bridge?.pickUpdateFeed === undefined) return;
+    setBusy(true);
+    setError(null);
+    setFeedSelectionNotice(null);
+    try {
+      const result = await bridge.pickUpdateFeed();
+      if (result.cancelled) return;
+      if (!result.ok) {
+        showError(result.detail ?? 'Could not select the signed feed');
+        return;
+      }
+      const latest = await bridge.getUpdateStatus();
+      setStatus(latest);
+      setFeedUrlDraft('');
+      setFeedSelectionNotice(`Using the selected local signed feed (${result.filename}).`);
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not select the signed feed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const checkDisabled = busy || status === null || !status.optIn;
   return (
     <>
@@ -246,6 +304,52 @@ function UpdatesSection(): React.ReactElement {
           {busy ? 'Checking…' : 'Check for updates now'}
         </Button>
       </div>
+      {isElectron() && (
+        <div className="settings-group" data-testid="updates-feed-selection">
+          <Field
+            label="HTTPS signed update feed URL"
+            className="settings-field"
+            help="Leave blank and choose Use URL to restore the default signed feed. Saving a feed does not enable update checks."
+          >
+            {(control) => (
+              <TextInput
+                {...control}
+                type="url"
+                data-testid="updates-feed-url"
+                value={feedUrlDraft}
+                onChange={(event) => setFeedUrlDraft(event.target.value)}
+                disabled={busy}
+                placeholder="https://example.invalid/pack-feed.json"
+              />
+            )}
+          </Field>
+          <div className="settings-row">
+            <Button
+              variant="secondary"
+              data-testid="updates-feed-use-url"
+              disabled={busy || status === null || getUpdatesBridge()?.setUpdateFeed === undefined}
+              aria-disabled={busy || status === null || getUpdatesBridge()?.setUpdateFeed === undefined || undefined}
+              onClick={() => void handleSetFeedUrl()}
+            >
+              Use URL
+            </Button>
+            <Button
+              variant="secondary"
+              data-testid="updates-feed-pick-local"
+              disabled={busy || status === null || getUpdatesBridge()?.pickUpdateFeed === undefined}
+              aria-disabled={busy || status === null || getUpdatesBridge()?.pickUpdateFeed === undefined || undefined}
+              onClick={() => void handlePickLocalFeed()}
+            >
+              Choose local signed feed…
+            </Button>
+          </div>
+          {feedSelectionNotice !== null && (
+            <p role="status" className="settings-text" data-testid="updates-feed-selection-status">
+              {feedSelectionNotice}
+            </p>
+          )}
+        </div>
+      )}
       {error !== null && (
         <p
           role="alert"
@@ -289,9 +393,8 @@ function UpdatesSection(): React.ReactElement {
       )}
       {status !== null && status.optIn && status.refused.length > 0 && (
         <p className="settings-text" data-testid="updates-refused">
-          {status.refused.length} update{status.refused.length === 1 ? '' : 's'} refused (signature
-          verification failed):{' '}
-          {status.refused.map((entry) => `${entry.packId} v${entry.version}`).join(', ')}
+          {status.refused.length} update{status.refused.length === 1 ? '' : 's'} refused:{' '}
+          {status.refused.map((entry) => `${entry.packId} v${entry.version} (${entry.reason})`).join(', ')}
         </p>
       )}
       {status !== null && status.optIn && status.checkedAt !== null && (
@@ -1818,7 +1921,7 @@ function SettingsPageInner({ initialSection, sectionRequest, reloadPage }: Setti
                 surface (registry, switch, create, orphan Adopt/Delete,
                 corrupt-registry recovery, legacy conversation adoption).
                 ============================================================== */}
-            <SettingsProfileSection />
+            {!desktopApp && <SettingsProfileSection />}
             {/* Storage-pressure indicator (issue #34 item 7, AC4). */}
             <SettingsStorageSection />
             {/* Inactivity auto-clear threshold (issue #34 item 6p, AC6). */}

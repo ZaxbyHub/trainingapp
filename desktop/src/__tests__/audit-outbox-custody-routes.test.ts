@@ -419,7 +419,7 @@ function stageFixture(root: string, name: string): string {
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
   const manifestPath = path.join(dest, 'pack.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  manifest.embedding = { model_id: 'hash-test', dims: 8, normalize: false };
+  manifest.embedding = { model_id: 'hash', dims: 8, normalize: false };
   for (const entry of manifest.docs as Array<{ path: string; sha256: string }>) entry.sha256 = createHash('sha256').update(fs.readFileSync(path.join(dest, entry.path))).digest('hex');
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   return dest;
@@ -629,7 +629,7 @@ describe('audit-outbox-custody-routes (rev 17 — plan Part 4 v27): request-thre
     // packs, so a valid completion payload reaches the engine seam. Rev 5
     // (R14-2): the hash embedder + packs embedding-model pin join the env
     // so the bootstrap-built host constructs its PackManager and accepts
-    // the hash-test fixture (the production pack leg's env combo). Rev 6
+    // the hash fixture (the production pack leg's env combo). Rev 6
     // (R15-1, header item 28): the stub ENGINE env STAYS — but the armed
     // ENGINE INJECTION turns that short-circuit into a REAL LlamaEngine
     // built from the index-supplied options, so the stub host stays
@@ -651,7 +651,7 @@ describe('audit-outbox-custody-routes (rev 17 — plan Part 4 v27): request-thre
     process.env.TRAININGAPP_DESKTOP_PACKS_DIR = path.join(iso, 'packs');
     process.env.TRAININGAPP_DESKTOP_ENGINE = 'stub';
     process.env.TRAININGAPP_DESKTOP_EMBEDDER = 'hash';
-    process.env.TRAININGAPP_PACKS_EMBEDDING_MODEL_ID = 'hash-test';
+    process.env.TRAININGAPP_PACKS_EMBEDDING_MODEL_ID = 'hash';
     process.env.TRAININGAPP_DESKTOP_INFERENCE_PROFILE = 'fast'; // R16-2: the arranged NON-quality startup profile — the engine the bootstrap constructs must start 'fast' and TRANSITION to 'quality' only through the first-run patch
     expect(typeof resetElectronStub, 'the desktop electron stub exposes its reset (__resetElectronStub) through the vitest alias — the e1-packaged-glue-hardening reset pattern (plan Part 4 v16 item 3)').toBe('function');
     resetElectronStub!();
@@ -1313,7 +1313,7 @@ describe('audit-outbox-custody-routes (rev 17 — plan Part 4 v27): request-thre
     process.env.TRAININGAPP_DESKTOP_PACKS_DIR = path.join(iso, 'packs');
     process.env.TRAININGAPP_DESKTOP_ENGINE = 'stub';
     process.env.TRAININGAPP_DESKTOP_EMBEDDER = 'hash';
-    process.env.TRAININGAPP_PACKS_EMBEDDING_MODEL_ID = 'hash-test';
+    process.env.TRAININGAPP_PACKS_EMBEDDING_MODEL_ID = 'hash';
     process.env.ELECTRON_START_URL = 'http://localhost:5173'; // dev load path: skips the packaged-renderer early return so createMainWindow runs
     let cleaned = false;
     let settledOk = false;

@@ -381,7 +381,7 @@ function stageFixture(root: string, name: string): string {
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
   const manifestPath = path.join(dest, 'pack.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  manifest.embedding = { model_id: 'hash-test', dims: 8, normalize: false };
+  manifest.embedding = { model_id: 'hash', dims: 8, normalize: false };
   for (const entry of manifest.docs as Array<{ path: string; sha256: string }>) entry.sha256 = createHash('sha256').update(fs.readFileSync(path.join(dest, entry.path))).digest('hex');
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   return dest;
@@ -474,13 +474,13 @@ describe('audit-outbox-production (rev 19 — plan Part 4 v26): EXECUTABLE build
     const managerMod = await import('../../main/backend/store/pack-manager.js'); const embedderMod = await import('../../main/backend/ingest/embedder.js');
     const managerA = new managerMod.PackManager({
       store: workspaceA.store, embedder: new embedderMod.HashEmbedder({ dims: 8 }), packsRoot: path.join(workspaceA.root, 'packs'),
-      repoRoot: REPO_ROOT, packsSecurity: { embeddingModelId: 'hash-test' }, auditSink: sink,
+      repoRoot: REPO_ROOT, packsSecurity: { embeddingModelId: 'hash' }, auditSink: sink,
     });
     await managerA.install(stageFixture(workspaceA.root, 'bundled-min'));
     current = workspaceB.store;
     const managerB = new managerMod.PackManager({
       store: workspaceB.store, embedder: new embedderMod.HashEmbedder({ dims: 8 }), packsRoot: path.join(workspaceB.root, 'packs'),
-      repoRoot: REPO_ROOT, packsSecurity: { embeddingModelId: 'hash-test' }, auditSink: sink,
+      repoRoot: REPO_ROOT, packsSecurity: { embeddingModelId: 'hash' }, auditSink: sink,
     });
     await managerB.install(stageFixture(workspaceB.root, 'versioned-a-1.0.0'));
     const readA = readOutboxOnFreshConnection(workspaceA.dbPath);
@@ -568,11 +568,11 @@ describe('audit-outbox-production (rev 19 — plan Part 4 v26): EXECUTABLE build
     // the install commit — the rev-8 shape (manager left on the host store
     // while the sink resolved a later-opened workspace) was a cross-database
     // append and is NOT evidence. The env carries the packs embedding-model
-    // pin so the host-built manager accepts the hash-test fixture.
+    // pin so the host-built manager accepts the HashEmbedder fixture.
     const engineMod = await import('../../main/backend/engine.js');
     const hostMod = await import('../../main/backend/index.js');
     const stubEngine = new engineMod.StubEngine();
-    const host = hostMod.createBackendHost({ ...startup.hostConfig, engine: stubEngine, env: { TRAININGAPP_DESKTOP_ENGINE: 'stub', TRAININGAPP_DESKTOP_EMBEDDER: 'hash', TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash-test' }, storeEmbeddingDims: 8 } as never);
+    const host = hostMod.createBackendHost({ ...startup.hostConfig, engine: stubEngine, env: { TRAININGAPP_DESKTOP_ENGINE: 'stub', TRAININGAPP_DESKTOP_EMBEDDER: 'hash', TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash' }, storeEmbeddingDims: 8 } as never);
     startedHosts.push(host as { stop(): Promise<void> });
     pmCapture.options.length = 0; pmCapture.instances.length = 0; pmCapture.armed = true;
     try { await (host as { start(): Promise<unknown> }).start(); } finally { pmCapture.armed = false; }

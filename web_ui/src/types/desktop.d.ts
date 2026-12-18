@@ -113,6 +113,19 @@ export interface UpdateStatus {
   lastApply: { packId: string; applied: boolean; version?: string; reason?: string; appliedAt: string } | null;
 }
 
+/** Scalar-only replies from the Electron pack and signed-feed pickers. */
+export type PackPickerResult =
+  | { ok: true; packId: string; version: string }
+  | { ok: false; cancelled?: true; detail: string };
+
+export type UpdateFeedPickerResult =
+  | { ok: true; source: 'local'; filename: 'pack-feed.json' }
+  | { ok: false; cancelled?: true; detail: string };
+
+export type UpdateFeedSelectionResult =
+  | { ok: true; source: 'default' | 'https'; filename?: string }
+  | { ok: false; cancelled?: true; detail: string };
+
 /** A renderer log entry forwarded to the main file sink (issue #248). The
  * message is the already-redacted persisted form — every persisted sink gates. */
 export interface DiagnosticsLogEntry {
@@ -213,6 +226,12 @@ export interface DesktopApiBridge {
   /** E5 (issue #88): open an allowlisted (GitHub Releases https) update URL
    *  in the OS browser. The shell deny-alls renderer-initiated navigation. */
   openUpdateExternal(url: string): Promise<{ ok: boolean; detail?: string }>;
+  /** #412: install a locally selected pack; main owns the native picker and file bytes. */
+  installPackFromPicker?(): Promise<PackPickerResult>;
+  /** #412: open and persist a selected signed local feed; no path crosses IPC. */
+  pickUpdateFeed?(): Promise<UpdateFeedPickerResult>;
+  /** #412: choose an HTTPS feed URL, or clear it to restore the signed default. */
+  setUpdateFeed?(url: string | null): Promise<UpdateFeedSelectionResult>;
   /** #373 acknowledged governance outbox. Optional for older desktop mains. */
   getAuditBindingState?(): Promise<AuditBindingState>;
   subscribeAuditOutbox?(prefix: string, sender: number, expectedEpoch?: number): Promise<{ prefix: string; generation: number }>;

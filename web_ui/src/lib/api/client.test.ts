@@ -299,6 +299,20 @@ describe('ApiClient', () => {
     });
   });
 
+  describe('deleteDocument', () => {
+    it('DELETEs one encoded document id with its selected generation', async () => {
+      mockFetch.mockResolvedValue(createSuccessResponse({ status: 'deleted' }));
+      const client = new ApiClient('http://127.0.0.1:4567', 'token', 'X-Desktop-Token');
+      await client.deleteDocument('C:/docs/manual.pdf', '96eb1849-afbf-47fe-9895-4a57a225454b');
+
+      const [url] = mockFetch.mock.calls[0] as [string, unknown];
+      const opts = getLastCallOptions();
+      expect(url).toBe('http://127.0.0.1:4567/documents/C%3A%2Fdocs%2Fmanual.pdf?generation=96eb1849-afbf-47fe-9895-4a57a225454b');
+      expect(opts.method).toBe('DELETE');
+      expect(opts.headers).toEqual(expect.objectContaining({ 'X-Desktop-Token': 'token' }));
+    });
+  });
+
   describe('ask', () => {
     it('POST /ask with question in body', async () => {
       mockFetch.mockResolvedValue(createSuccessResponse({ question: 'q', answer: 'a', sources: [], context_length: 0, inference_time: 10 }));

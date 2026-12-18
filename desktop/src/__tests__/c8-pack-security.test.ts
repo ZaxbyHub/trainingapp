@@ -96,6 +96,7 @@ async function loadModules() {
     PackManagerError: managerMod.PackManagerError,
     HashEmbedder: embedderMod.HashEmbedder,
     extractPackZip: extractMod.extractPackZip,
+    extractPackZipFile: extractMod.extractPackZipFile,
     canonicalManifestBytes: extractMod.canonicalManifestBytes,
     resolvePacksSecurity: extractMod.resolvePacksSecurity,
     DEFAULT_PACK_EMBEDDING_MODEL_ID: extractMod.DEFAULT_PACK_EMBEDDING_MODEL_ID,
@@ -138,14 +139,26 @@ interface RawZipEntry {
   method?: number;
   /** Raw 32-bit external attributes (unix mode << 16). */
   externalAttrs?: number;
+  /** Info-ZIP Unicode Path extra-field value for legacy filename metadata. */
+  unicodeName?: string;
 }
 
 function buildRawZip(entries: RawZipEntry[], opts?: { comment?: string; zip64EntryCountMarker?: boolean }): Buffer {
   const parts: Buffer[] = [];
-  const central: Array<{ name: Buffer; method: number; crc: number; csize: number; usize: number; offset: number; externalAttrs: number }> = [];
+  const central: Array<{ name: Buffer; extra: Buffer; method: number; crc: number; csize: number; usize: number; offset: number; externalAttrs: number }> = [];
   let offset = 0;
   for (const e of entries) {
     const name = Buffer.from(e.name, 'utf8');
+    const extra = e.unicodeName === undefined ? Buffer.alloc(0) : (() => {
+      const unicodeName = Buffer.from(e.unicodeName, 'utf8');
+      const field = Buffer.alloc(9 + unicodeName.length);
+      field.writeUInt16LE(0x7075, 0);
+      field.writeUInt16LE(5 + unicodeName.length, 2);
+      field.writeUInt8(1, 4);
+      field.writeUInt32LE(crc32(name), 5);
+      unicodeName.copy(field, 9);
+      return field;
+    })();
     const payload = e.method === 8 ? zlib.deflateRawSync(e.data, { level: 9 }) : Buffer.from(e.data);
     const crc = crc32(e.data);
     const lh = Buffer.alloc(30);
@@ -153,11 +166,11 @@ function buildRawZip(entries: RawZipEntry[], opts?: { comment?: string; zip64Ent
     lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0, 6); lh.writeUInt16LE(e.method ?? 0, 8);
     lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0x21, 12);
     lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(payload.length, 18); lh.writeUInt32LE(e.data.length, 22);
-    lh.writeUInt16LE(name.length, 26); lh.writeUInt16LE(0, 28);
-    parts.push(lh, name, payload);
+    lh.writeUInt16LE(name.length, 26); lh.writeUInt16LE(extra.length, 28);
+    parts.push(lh, name, extra, payload);
     const externalAttrs = e.externalAttrs ?? (0o100644 << 16) >>> 0;
-    central.push({ name, method: e.method ?? 0, crc, csize: payload.length, usize: e.data.length, offset, externalAttrs });
-    offset += 30 + name.length + payload.length;
+    central.push({ name, extra, method: e.method ?? 0, crc, csize: payload.length, usize: e.data.length, offset, externalAttrs });
+    offset += 30 + name.length + extra.length + payload.length;
   }
   const cdStart = offset;
   let cdSize = 0;
@@ -167,10 +180,10 @@ function buildRawZip(entries: RawZipEntry[], opts?: { comment?: string; zip64Ent
     ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0, 8);
     ch.writeUInt16LE(c.method, 10); ch.writeUInt16LE(0, 12); ch.writeUInt16LE(0x21, 14);
     ch.writeUInt32LE(c.crc, 16); ch.writeUInt32LE(c.csize, 20); ch.writeUInt32LE(c.usize, 24);
-    ch.writeUInt16LE(c.name.length, 28); ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32);
+    ch.writeUInt16LE(c.name.length, 28); ch.writeUInt16LE(c.extra.length, 30); ch.writeUInt16LE(0, 32);
     ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36); ch.writeUInt32LE(c.externalAttrs, 38); ch.writeUInt32LE(c.offset, 42);
-    parts.push(ch, c.name);
-    cdSize += 46 + c.name.length;
+    parts.push(ch, c.name, c.extra);
+    cdSize += 46 + c.name.length + c.extra.length;
   }
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
@@ -231,7 +244,7 @@ function makePackDir(root: string, packId: string, opts: MakePackOpts = {}): { p
     version: '1.0.0',
     published_at: '2026-09-01T00:00:00Z',
     source_class: 'bundled',
-    embedding: { model_id: opts.modelId ?? 'bge-small-en-v1.5', dims: 384, normalize: true },
+    embedding: { model_id: opts.modelId ?? 'hash', dims: 384, normalize: true },
     chunking: { strategy: 'fixed-words', size: 256, overlap: 100 },
     docs: [{ path: 'docs/a.json', sha256: sha256(docBytes), title: 'Doc A', mime: 'application/json' }],
   };
@@ -250,7 +263,7 @@ async function makeManager(dir: string, packsSecurity?: import('../../main/backe
     embedder: new HashEmbedder({ dims: 8 }),
     packsRoot: path.join(dir, 'packs'),
     repoRoot: REPO_ROOT,
-    ...(packsSecurity !== undefined ? { packsSecurity } : {}),
+    packsSecurity: { embeddingModelId: 'hash', ...packsSecurity },
   });
   return { store, manager };
 }
@@ -378,6 +391,21 @@ describe('c8 pack security (issue #75) — extraction', () => {
     expect(fs.existsSync(path.join(outDir, 'docs', 'a.txt'))).toBe(true);
   });
 
+  itReal('preserves valid legacy Unicode Path names during file-backed extraction', async () => {
+    const { extractPackZipFile } = await loadModules();
+    const archiveDir = makeTempDir('c8-unicode-path-');
+    const archivePath = path.join(archiveDir, 'legacy.zip');
+    const zip = buildRawZip([
+      { name: 'pack.json', data: PACK_JSON_STUB, method: 0 },
+      { name: 'docs/energie.txt', unicodeName: 'docs/énergie.txt', data: Buffer.from('module'), method: 0 },
+    ]);
+    fs.writeFileSync(archivePath, zip);
+
+    const outDir = await extractPackZipFile(archivePath, 'legacy.zip');
+    tempDirs.push(outDir);
+    expect(fs.readFileSync(path.join(outDir, 'docs', 'énergie.txt'), 'utf8')).toBe('module');
+  });
+
   itReal('refuses ZIP64 markers with the 4 GiB / 65535-entry message', async () => {
     const { extractPackZip, PackManagerError } = await loadModules();
     const base = [{ name: 'pack.json', data: PACK_JSON_STUB, method: 0 }] as RawZipEntry[];
@@ -433,7 +461,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
     const { PackManagerError } = await loadModules();
     const dir = makeTempDir('c8-tamper-');
     const { pack } = makePackDir(dir, 'c8-tamper', { tamper: true });
-    const { store, manager } = await makeManager(dir);
+     const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash' });
     await expect(manager.install(pack)).rejects.toBeInstanceOf(PackManagerError);
     await expect(manager.install(pack)).rejects.toThrow(/sha256 mismatch/);
     expect(chunkCount(store)).toBe(0);
@@ -469,7 +497,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
     for (const arm of arms) {
       const dir = makeTempDir(`c8-schema-${arm.name}-`);
       const { pack } = makePackDir(dir, `c8-${arm.name}`, { index: arm.index });
-      const { store, manager } = await makeManager(dir);
+      const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash' });
       if (arm.mustInstall) {
         const result = await manager.install(pack);
         expect(result.chunksAdded).toBeGreaterThan(0);
@@ -492,7 +520,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
     {
       const dir = makeTempDir('c8-sig-default-');
       const { pack } = makePackDir(dir, 'c8-unsigned');
-      const { manager } = await makeManager(dir);
+       const { manager } = await makeManager(dir, { embeddingModelId: 'hash' });
       const result = await manager.install(pack);
       expect(result.chunksAdded).toBeGreaterThan(0);
     }
@@ -502,7 +530,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
     {
       const dir = makeTempDir('c8-sig-refuse-');
       const { pack } = makePackDir(dir, 'c8-unsigned-refused');
-      const { store, manager } = await makeManager(dir, { requireSignature: true, trustedKeys });
+       const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       await expect(manager.install(pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store)).toBe(0);
 
@@ -514,7 +542,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       );
       signedWrongKey.manifest['signature'] = { algorithm: 'ed25519', key_id: 'c8key', value: wrongSig.toString('base64') };
       fs.writeFileSync(path.join(signedWrongKey.pack, 'pack.json'), JSON.stringify(signedWrongKey.manifest, null, 2), 'utf8');
-      const { store: store2, manager: manager2 } = await makeManager(dir, { requireSignature: true, trustedKeys });
+       const { store: store2, manager: manager2 } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       await expect(manager2.install(signedWrongKey.pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store2)).toBe(0);
     }
@@ -532,7 +560,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       );
       made.manifest['signature'] = { algorithm: 'ed25519', key_id: 'c8key', value: signature.toString('base64') };
       fs.writeFileSync(path.join(made.pack, 'pack.json'), JSON.stringify(made.manifest, null, 2), 'utf8');
-      const { store, manager } = await makeManager(dir, { requireSignature: true, trustedKeys });
+       const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       const result = await manager.install(made.pack);
       expect(result.chunksAdded).toBeGreaterThan(0);
       expect(chunkCount(store)).toBeGreaterThan(0);
@@ -541,7 +569,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       const tamperedManifest = { ...made.manifest, name: 'C8 Probe TAMPERED' };
       fs.writeFileSync(path.join(made.pack, 'pack.json'), JSON.stringify(tamperedManifest, null, 2), 'utf8');
       const dir2 = makeTempDir('c8-sig-tamper-');
-      const { store: store2, manager: manager2 } = await makeManager(dir2, { requireSignature: true, trustedKeys });
+       const { store: store2, manager: manager2 } = await makeManager(dir2, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       await expect(manager2.install(made.pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store2)).toBe(0);
     }
@@ -567,7 +595,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       );
       made.manifest['signature'] = { algorithm: 'ed25519', key_id: 'c8key', value: signature.toString('base64') };
       fs.writeFileSync(path.join(made.pack, 'pack.json'), JSON.stringify(made.manifest, null, 2), 'utf8');
-      const { store, manager } = await makeManager(dir, { requireSignature: true, trustedKeys });
+       const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       await expect(manager.install(made.pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store)).toBe(0);
     }
@@ -588,7 +616,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       const rsaTrusted = [
         { key_id: 'c8rsakey', public_key: rsaSpki.export({ format: 'der', type: 'spki' }).toString('base64') },
       ];
-      const { store, manager } = await makeManager(dir, { requireSignature: true, trustedKeys: rsaTrusted });
+       const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys: rsaTrusted });
       await expect(manager.install(made.pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store)).toBe(0);
     }
@@ -599,7 +627,7 @@ describe('c8 pack security (issue #75) — install gates', () => {
       const made = makePackDir(dir, 'c8-b64');
       made.manifest['signature'] = { algorithm: 'ed25519', key_id: 'c8key', value: '!!!not-base64!!!' };
       fs.writeFileSync(path.join(made.pack, 'pack.json'), JSON.stringify(made.manifest, null, 2), 'utf8');
-      const { store, manager } = await makeManager(dir, { requireSignature: true, trustedKeys });
+       const { store, manager } = await makeManager(dir, { embeddingModelId: 'hash', requireSignature: true, trustedKeys });
       await expect(manager.install(made.pack)).rejects.toThrow(/signature/);
       expect(chunkCount(store)).toBe(0);
     }

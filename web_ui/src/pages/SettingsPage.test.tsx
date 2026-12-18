@@ -22,6 +22,7 @@ import '@testing-library/jest-dom';
 
 import * as inferenceModule from '../lib/inference';
 import * as themeModule from '../lib/theme';
+import * as updatesModule from '../lib/packs/pack-update-controller';
 
 const deleteNamespaceMock = vi.fn((_prefix: string) => Promise.resolve());
 const listStalePrefixesMock = vi.fn(() => Promise.resolve([]));
@@ -250,6 +251,32 @@ describe('SettingsPage', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  test('shows the actual refusal reason for an oversized browser pack', async () => {
+    const reason = 'pack exceeds the 50 MiB browser download limit';
+    const bridge = vi.spyOn(updatesModule, 'getUpdatesBridge').mockReturnValue({
+      getUpdateStatus: async () => ({
+        optIn: true,
+        feedUrl: 'https://example.com/pack-feed.json',
+        checkedAt: null,
+        candidates: [],
+        refused: [{ packId: 'large-pack', version: '2.0.0', reason }],
+        error: null,
+        appUpdate: null,
+        lastApply: null,
+      }),
+      setUpdateOptIn: vi.fn(),
+      checkForUpdates: vi.fn(),
+      applyPackUpdate: vi.fn(),
+      onUpdateAvailable: () => () => {},
+    });
+    try {
+      render(<SettingsPage />);
+      expect(await screen.findByTestId('updates-refused')).toHaveTextContent(reason);
+    } finally {
+      bridge.mockRestore();
+    }
   });
 
   test('renders the shared PageHeader: one h1 "Settings" with its description (Lumen phase 3)', async () => {

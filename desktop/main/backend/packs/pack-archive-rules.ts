@@ -183,6 +183,54 @@ export function centralDirectorySizeAt(buf: Uint8Array, eocd: number): number {
   return u32(buf, eocd + 12);
 }
 
+const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075;
+const UTF8_NAME_FLAG = 0x0800;
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let value = 0; value < table.length; value += 1) {
+    let crc = value;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+    table[value] = crc >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Decode the Info-ZIP Unicode Path field when it matches the stored name. */
+function unicodePathName(nameBytes: Uint8Array, extra: Uint8Array): string | null {
+  let offset = 0;
+  let unicodeField: Uint8Array | null = null;
+  while (offset + 4 <= extra.length) {
+    const fieldId = u16(extra, offset);
+    const fieldLength = u16(extra, offset + 2);
+    const dataStart = offset + 4;
+    const dataEnd = dataStart + fieldLength;
+    if (dataEnd > extra.length) break;
+    if (fieldId === UNICODE_PATH_EXTRA_FIELD_ID) {
+      // Match JSZip's last-field handling if an archive carries duplicates.
+      unicodeField = extra.subarray(dataStart, dataEnd);
+    }
+    offset = dataEnd;
+  }
+  if (unicodeField === null || unicodeField.length < 5 || unicodeField[0] !== 1) return null;
+  if (u32(unicodeField, 1) !== crc32(nameBytes)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(unicodeField.subarray(5));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Walk the ZIP32 central directory and return every declared entry. `buf`
  * must END with the archive's end (the EOCD record plus its comment) and
@@ -250,26 +298,42 @@ export function parseCentralDirectory(
     if (nameStart + nameLength > eocd) {
       throw fail(`${filename}: malformed zip central directory (truncated name)`);
     }
-    const name = decoder.decode(buf.subarray(nameStart, nameStart + nameLength));
-    if (seenNames.has(name)) {
+    const nameBytes = buf.subarray(nameStart, nameStart + nameLength);
+    const rawName = decoder.decode(nameBytes);
+    checkEntryName(rawName, fail);
+    const extraStart = nameStart + nameLength;
+    if (extraStart + extraLength > eocd) {
+      throw fail(`${filename}: malformed zip central directory (truncated extra field)`);
+    }
+    const flags = u16(buf, pos + 8);
+    const extra = buf.subarray(extraStart, extraStart + extraLength);
+    const name = (flags & UTF8_NAME_FLAG) === 0 ? unicodePathName(nameBytes, extra) ?? rawName : rawName;
+    if (seenNames.has(rawName)) {
+      throw fail(`${filename}: duplicate archive entry ${rawName} is not allowed`);
+    }
+    if (name !== rawName && seenNames.has(name)) {
       throw fail(`${filename}: duplicate archive entry ${name} is not allowed`);
     }
-    seenNames.add(name);
+    seenNames.add(rawName);
+    if (name !== rawName) seenNames.add(name);
     const externalAttributes = u32(buf, pos + 38);
     const mode = externalAttributes >>> 16;
     entries.push({
       name,
       uncompressedSize,
       compressedSize,
-      isDirectory: name.endsWith('/') || (mode !== 0 && (mode & 0o170000) === 0o040000),
+      isDirectory: name.endsWith('/'),
       isSymlink: mode !== 0 && (mode & 0o170000) === 0o120000,
-      flags: u16(buf, pos + 8),
+      flags,
       compressionMethod: u16(buf, pos + 10),
       localHeaderOffset: u32(buf, pos + 42),
       madeBy: (u16(buf, pos + 4) >>> 8) & 0xff,
       externalAttributes,
     });
     pos += CENTRAL_HEADER_SIZE + nameLength + extraLength + commentLength;
+  }
+  if (pos !== eocd) {
+    throw fail(`${filename}: malformed zip central directory (entry count does not match declared size)`);
   }
   return { entries, prefixBytes: bufStart + centralStart - declaredCentralOffset };
 }

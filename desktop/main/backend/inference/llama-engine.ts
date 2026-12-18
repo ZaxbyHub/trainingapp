@@ -1701,7 +1701,7 @@ export class LlamaEngine implements EngineSurface {
       cappedHistoryText: seededTurns.map((turn) => turn.content).join('\n'),
       truncationChars: this.stub.contextTruncationChars(),
     });
-    const context = await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling);
+    const context = await this.stub.retrieveContext(question, opts.nResults, contextCharCeiling, opts.pinnedSlide);
     // Issue #246 (AC5, rev-4 critic): this query suspended during retrieval —
     // a swap or stop may have begun meanwhile. Re-check before enqueueing so
     // pre-pause work never reaches the backend.
@@ -1809,7 +1809,7 @@ export class LlamaEngine implements EngineSurface {
   private async queryExternal(question: string, opts: EngineQueryOptions): Promise<EngineQueryResult> {
     const started = Date.now();
     const grounded = this.external.grounded();
-    const context = grounded ? await this.stub.retrieveContext(question, opts.nResults) : null;
+    const context = grounded ? await this.stub.retrieveContext(question, opts.nResults, undefined, opts.pinnedSlide) : null;
     const run = this.queue.then(async () => {
       const overrides = this.stub.generationOverrides();
       const result = await generateExternal({

@@ -250,21 +250,22 @@ describe('pack twin parity (issue #213)', () => {
     // the extractor survived — the call-form literals below appear only in
     // the flow). Named mutant: move the manifest-presence check above the
     // entry-shape loop in either implementation -> this row must go red.
-    // Comment-stripped slices anchored at the safest-first flow (review
-    // PRR-021): `safeEntryName(entry.name)` also appears in the earlier
-    // declared-metadata pre-filter, so a bare indexOf measured the wrong
-    // loop — and raw source is comment-satisfiable (the M-C12 class).
+    // Strip comments and anchor to the actual extraction entry points. The
+    // streaming verifier checks the raw central entries before looking for
+    // pack.json. Comparing call sites prevents helper declarations or
+    // comments from satisfying the ordering assertion.
     // Multi-syntax stripper (critic round-1: a `#`-only strip is a no-op on
     // the TypeScript slice, whose comments are `//` and `/* */`).
     const stripHash = (t: string): string =>
       t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(\/\/|#)[^\n]*/g, '');
     const rawJs = fs.readFileSync(PACK_EXTRACT_CHILD_SRC, 'utf8');
-    const jsIdx = rawJs.indexOf('// Safest-first ordering');
-    expect(jsIdx, 'js: safest-first flow must exist').toBeGreaterThan(-1);
-    const js = stripHash(rawJs.slice(jsIdx));
-    const jsName = js.indexOf('safeEntryName(entry.name)');
-    const jsSymlink = js.indexOf('isSymlinkEntry(unixPermissions)');
-    const jsManifest = js.indexOf('missingManifestMessage(filename)');
+    const js = stripHash(rawJs);
+    const jsIdx = js.indexOf('async function extractInto(');
+    expect(jsIdx, 'js: the streaming extraction entry point must exist').toBeGreaterThan(-1);
+    const jsFlow = js.slice(jsIdx);
+    const jsName = jsFlow.indexOf('safeEntryName(entry.name)');
+    const jsSymlink = jsFlow.indexOf('isSymlinkEntry(entry.externalAttributes >>> 16)');
+    const jsManifest = jsFlow.indexOf('missingManifestMessage(filename)');
     expect(jsName, 'js: entry-name refusal call present').toBeGreaterThan(-1);
     expect(jsSymlink, 'js: symlink refusal call present').toBeGreaterThan(-1);
     expect(jsManifest, 'js: manifest-presence call present').toBeGreaterThan(-1);

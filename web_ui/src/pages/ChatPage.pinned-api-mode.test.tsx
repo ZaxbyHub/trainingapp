@@ -1,42 +1,4 @@
-/**
- * D7 acceptance check C10 (issue #83, api-mode boundary): with the app in
- * server-API inference mode and a LIVE pin active —
- *
- *   (1) the pinned-slide banner still renders (the pin is visible context in
- *       BOTH inference modes), and
- *   (2) NOTHING pinned reaches the server: the SSE request payload carries no
- *       key mentioning "pinned" (case-insensitive) and its JSON does not
- *       contain the pinned slide's title, and
- *   (3) no RAGOrchestrator is ever constructed in api mode (the pin's
- *       orchestrator channel is browser-local-only by construction).
- *
- * FROZEN SPEC — authored by the independent check author at base f5bc456,
- * before any implementation exists. The implementer must make this pass
- * without editing it.
- *
- * Contract frozen by this spec (web_ui/src/pages/ChatPage.tsx, api branch):
- *
- *   - <PinnedSlideContext .../> renders iff pinnedSlide is non-null, in BOTH
- *     inference modes ('api' included).
- *   - The server branch (mode === 'api') builds its payload as
- *     { question, history } — the pinned slide must NOT be added to it, under
- *     any key, at any nesting level (the frozen API contract has no
- *     pinned-slide field; server-side pinning is an explicitly named
- *     follow-up, out of scope per the issue).
- *   - new RAGOrchestrator(...) must never run in api mode.
- *
- * The "Explain this step" control on the banner is the send trigger used
- * here: it goes through the same send path as a typed question, so if the
- * implementation (incorrectly) attached the pin in api mode, the leaked pin
- * would be observable in exactly this payload.
- *
- * Mock layout mirrors the round-1 ChatPage checks (mock-instance pattern from
- * src/pages/ChatPage.rag.test.tsx) with two api-mode deltas:
- *   - useInferenceMode returns mode 'api', serverUrl ''
- *   - ../lib/api/auth is mocked so getToken() returns null (no stored token)
- * The TokenStreamManager mock instance gains a startSSEStream spy — the api
- * send path's observable boundary. No network, no models.
- */
+/** Desktop API sends only trusted pinned-slide identifiers, never renderer slide text. */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -46,6 +8,7 @@ import '@testing-library/jest-dom';
 import * as ragModule from '../lib/rag/rag-orchestrator';
 import * as inferenceModule from '../lib/inference';
 import * as streamingModule from '../lib/streaming';
+import * as historyModule from '../lib/chat/history-snapshot';
 
 // Shared mock instance to track calls (assigned fresh in beforeEach)
 let mockStreamManagerInstance: {
@@ -122,7 +85,7 @@ vi.mock('../lib/desktop-session', async (importOriginal) => ({
 
 import { ChatPage } from './ChatPage';
 
-describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches the server (issue #83)', () => {
+describe('api-mode pinned-slide identifiers (issue #412)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -171,8 +134,7 @@ describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches 
   });
 
   /** Render ChatPage with a LIVE pin, exactly as App will. */
-  const renderWithLivePin = () =>
-    render(
+  const pageWithPin = (stale = false) => (
       <ChatPage
         messages={[]}
         onMessagesChange={() => {}}
@@ -184,6 +146,8 @@ describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches 
         pinnedSlide={
           {
             slideId: '5rN4PvXJM5d',
+            packId: 'pack-123',
+            stale,
             slideTitle: 'Welcome',
             section: 'Intro Module',
           } as never
@@ -191,6 +155,25 @@ describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches 
         onDismissPinnedSlide={() => {}}
       />
     );
+  const renderWithLivePin = (stale = false) => render(pageWithPin(stale));
+
+  it('keeps the pin the user clicked while desktop settings are loading', async () => {
+    let release!: (history: Awaited<ReturnType<typeof historyModule.buildDesktopHistorySnapshot>>) => void;
+    const history = new Promise<Awaited<ReturnType<typeof historyModule.buildDesktopHistorySnapshot>>>(
+      (resolve) => { release = resolve; },
+    );
+    const snapshot = vi.spyOn(historyModule, 'buildDesktopHistorySnapshot').mockReturnValueOnce(history);
+    const { rerender } = renderWithLivePin();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('pinned-slide-explain'));
+    });
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    rerender(pageWithPin(true));
+    await act(async () => { release([]); });
+    expect(mockStreamManagerInstance.startSSEStream.mock.calls[0]?.[1]).toMatchObject({
+      pinned_slide: { slide_id: '5rN4PvXJM5d', pack_id: 'pack-123' },
+    });
+  });
 
   it('[AC10-RED] the pinned-slide banner renders in api mode with a live pin', () => {
     renderWithLivePin();
@@ -200,7 +183,7 @@ describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches 
     ).not.toBeNull();
   });
 
-  it('[AC10-RED] "Explain this step" in api mode: SSE payload carries nothing pinned and no orchestrator is constructed', async () => {
+  it('[AC10-RED] "Explain this step" in api mode: SSE payload carries only identifiers and no orchestrator is constructed', async () => {
     renderWithLivePin();
 
     const banner = screen.queryByTestId('pinned-slide-context');
@@ -230,26 +213,30 @@ describe('D7 C10: api-mode invariant — banner renders, nothing pinned reaches 
       '[AC10-RED] expected the api-mode send to reach TokenStreamManager.startSSEStream'
     ).toHaveBeenCalledTimes(1);
 
-    // (2) NOTHING pinned in the server payload: no key mentioning "pinned"
-    // (case-insensitive) anywhere in the payload object, and the pinned
-    // slide's title must not appear anywhere in its JSON.
-    const payload = mockStreamManagerInstance.startSSEStream.mock.calls[0][1] as Record<
-      string,
-      unknown
-    >;
-    expect(
-      Object.keys(payload).some((key) => key.toLowerCase().includes('pinned')),
-      '[AC10-RED] the api-mode server payload must not carry any pinned-slide field — the frozen API contract has no pinned context parameter'
-    ).toBe(false);
-    expect(
-      JSON.stringify(payload).includes('Welcome'),
-      '[AC10-RED] the pinned slide title must not leak into the api-mode server payload in any form'
-    ).toBe(false);
+    // Only identifiers cross the API boundary; slide text stays in the renderer.
+    const payload = mockStreamManagerInstance.startSSEStream.mock.calls[0][1] as Record<string, unknown>;
+    expect(Object.keys(payload).sort()).toEqual(['history', 'pinned_slide', 'question']);
+    expect(payload.pinned_slide).toEqual({ slide_id: '5rN4PvXJM5d', pack_id: 'pack-123' });
+    expect(JSON.stringify(payload)).not.toContain('Welcome');
+    expect(JSON.stringify(payload)).not.toContain('Intro Module');
 
     // (3) No RAG orchestrator is ever constructed in api mode.
     expect(
       ragModule.RAGOrchestrator,
-      '[AC10-RED] no RAGOrchestrator may be constructed in api mode — the pin channel is browser-local-only'
+      '[AC10-RED] no RAGOrchestrator may be constructed in api mode — API mode uses the server'
     ).not.toHaveBeenCalled();
+  });
+
+  it('does not send a stale pin', async () => {
+    renderWithLivePin(true);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'What happened?' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    expect(mockStreamManagerInstance.startSSEStream).toHaveBeenCalledTimes(1);
+    const payload = mockStreamManagerInstance.startSSEStream.mock.calls[0][1] as Record<string, unknown>;
+    expect(Object.keys(payload).sort()).toEqual(['history', 'question']);
+    expect(ragModule.RAGOrchestrator).not.toHaveBeenCalled();
   });
 });

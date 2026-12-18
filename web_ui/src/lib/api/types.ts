@@ -27,6 +27,12 @@ export interface AuthStatusResponse {
 export interface DocumentInfo {
   id: string;
   chunk_count: number;
+  /** Stable store identity for exact per-document deletion. Older servers omit it. */
+  doc_id?: string;
+  /** Older listings may omit the generation required for deletion. */
+  generation?: string;
+  /** False when a knowledge pack still owns this document. Older servers omit it. */
+  can_delete?: boolean;
 }
 
 export interface ListDocumentsResponse {
@@ -89,6 +95,8 @@ export interface LearnResult {
 export interface Citation {
   source: string;
   page: number | null;
+  /** Bounded verbatim excerpt for the citation popover. Older servers omit it. */
+  excerpt?: string | null;
   pack_id: string | null;
   pack_version: string | null;
   pack_published_at: string | null;
@@ -312,17 +320,20 @@ export interface StatsResponse {
  */
 export interface ApiErrorResponse {
   detail: string;
+  code?: string;
 }
 
 export class ApiError extends Error {
   status: number;
   detail: string;
+  code: string | undefined;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code?: string) {
     super(detail);
     this.name = 'ApiError';
     this.status = status;
     this.detail = detail;
+    this.code = code;
   }
 }
 

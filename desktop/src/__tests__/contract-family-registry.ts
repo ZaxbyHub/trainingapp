@@ -31,6 +31,8 @@ export const FAMILY_ROSTER: string[] = [
   'embed-threads-clamp-contract.test.ts',
   'embed-constants-parity.test.ts',
   'pack-twin-parity.test.ts',
+  'pack-archive-differential.test.ts',
+  'pack-signature-base64-parity.test.ts',
   'ci-gate-required-contract.test.ts',
   'contract-spec-conventions.test.ts',
   // issue #233 (PR #230 follow-up): the backend lifecycle pins join the

@@ -36,6 +36,7 @@ import {
 import type {
   FeedVersionEntry,
   PackFeedDocument,
+  SignedFeedBytes,
   TrustedKey,
 } from '../../main/update-checker.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
@@ -139,10 +140,27 @@ function feedDoc(packs: Array<{ pack_id: string; versions: FeedVersionEntry[] }>
   return { schema_version: 1, generated_at: '2026-09-27T00:00:00Z', packs };
 }
 
+function signFeedBytes(feed: PackFeedDocument, keyId: string, privateKey: KeyObject): SignedFeedBytes {
+  const feedBytes = Buffer.from(JSON.stringify(feed), 'utf8');
+  const message = Buffer.concat([Buffer.from('TrainingApp pack feed v1\n', 'ascii'), feedBytes]);
+  const signatureBytes = Buffer.from(JSON.stringify({
+    algorithm: 'ed25519',
+    key_id: keyId,
+    value: sign(null, message, privateKey).toString('base64'),
+  }), 'utf8');
+  return { feedBytes, signatureBytes };
+}
+
 /** Copy a fixture pack into a workspace dir (c3 convention). */
 function copyFixture(root: string, name: string, destName = name): string {
   const dest = path.join(root, destName);
   fs.cpSync(path.join(FIXTURES, name), dest, { recursive: true });
+  const manifestPath = path.join(dest, 'pack.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    embedding: { model_id: string };
+  };
+  manifest.embedding.model_id = 'hash';
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   return dest;
 }
 
@@ -399,6 +417,60 @@ describe('e5 update channels (issue #88)', () => {
     expect(verifyArtifactBytes(artifact, forged, trustedKeys).ok).toBe(false);
   });
 
+  it('C3: update feed signature input is bounded before base64 decoding', () => {
+    const trusted = makeKey('e5-signature-bounds');
+    const trustedKeys: ReadonlyArray<TrustedKey> = [
+      { key_id: trusted.keyId, public_key: trusted.publicKeyB64 },
+    ];
+    const digest = '0'.repeat(64);
+    const validSignature = signShaHex(digest, trusted.privateKey);
+    expect(validSignature).toHaveLength(88);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: { algorithm: 'ed25519', key_id: trusted.keyId, value: validSignature },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: true });
+
+    const unpaddedSignature = validSignature.replace(/=+$/, '');
+    expect(unpaddedSignature).toHaveLength(86);
+    expect(Buffer.from(unpaddedSignature, 'base64')).toHaveLength(64);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: { algorithm: 'ed25519', key_id: trusted.keyId, value: unpaddedSignature },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
+
+    const oversizedBase64 = 'A'.repeat(92);
+    expect(Buffer.from(oversizedBase64, 'base64')).toHaveLength(69);
+    expect(
+      verifyFeedEntrySignature(
+        makeVersionEntry({
+          version: '2.0.0',
+          sha256: digest,
+          sizeBytes: 1,
+          signature: {
+            algorithm: 'ed25519',
+            key_id: trusted.keyId,
+            value: oversizedBase64,
+          },
+        }),
+        trustedKeys,
+      ),
+    ).toEqual({ ok: false, detail: 'signature value is not valid base64' });
+  });
+
   itReal(
     'C4: pack rollback - a failed v2 update leaves v1 active and rollback reactivates without re-fetch',
     async () => {
@@ -424,6 +496,7 @@ describe('e5 update channels (issue #88)', () => {
         embedder: new HashEmbedder({ dims: 8 }),
         packsRoot: path.join(root, 'packs'),
         repoRoot: REPO_ROOT,
+        packsSecurity: { embeddingModelId: 'hash' },
       });
 
       // v1 installed and active.
@@ -518,7 +591,7 @@ describe('e5 update channels (issue #88)', () => {
     expect(loadUpdatesState(profileDir)).toEqual({ optIn: false });
 
     // Opted out: the gate must not touch the network AT ALL.
-    const fetchFeed = vi.fn<(url: string) => Promise<string>>();
+    const fetchFeed = vi.fn<(url: string) => Promise<SignedFeedBytes>>();
     const gated = await runUpdateCheck({ optIn: false }, installed, { fetchFeed }, trustedKeys);
     expect(gated).toEqual({ skipped: true, reason: 'opt-in' });
     expect(fetchFeed).not.toHaveBeenCalled();
@@ -549,7 +622,7 @@ describe('e5 update channels (issue #88)', () => {
         ],
       },
     ]);
-    const fetch = vi.fn(async (_url: string) => JSON.stringify(feed));
+    const fetch = vi.fn(async (_url: string) => signFeedBytes(feed, trusted.keyId, trusted.privateKey));
     const outcome = await runUpdateCheck(loadUpdatesState(profileDir), installed, { fetchFeed: fetch }, trustedKeys);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(feedUrl);

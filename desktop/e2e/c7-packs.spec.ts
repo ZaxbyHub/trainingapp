@@ -129,6 +129,10 @@ function makeWorkspace(prefix: string, requiredPacks: Array<{ id: string; versio
   for (const fixtureDir of stagedDirs) {
     const target = path.join(root, 'manifest-root', 'packs', path.basename(fixtureDir));
     fs.cpSync(fixtureDir, target, { recursive: true });
+    const packJsonPath = path.join(target, 'pack.json');
+    const packJson = JSON.parse(fs.readFileSync(packJsonPath, 'utf8')) as { embedding: { model_id: string } };
+    packJson.embedding.model_id = 'hash';
+    fs.writeFileSync(packJsonPath, JSON.stringify(packJson, null, 2));
   }
 
   const manifestPath = path.join(root, 'manifest-root', 'manifest.json');
@@ -167,6 +171,7 @@ async function launchApp(workspace: PacksWorkspace, extraEnv: Record<string, str
       TRAININGAPP_DESKTOP_DEV_ORIGINS: 'http://127.0.0.1:4173',
       TRAININGAPP_DESKTOP_ENGINE: 'stub',
       TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+      TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
       TRAININGAPP_DESKTOP_STORE_PATH: workspace.storePath,
       TRAININGAPP_DESKTOP_PACKS_DIR: workspace.packsRoot,
       TRAININGAPP_DESKTOP_MANIFEST: workspace.manifestPath,
@@ -237,6 +242,9 @@ async function buildPackZip(fixtureDir: string): Promise<Buffer> {
     }
   };
   addDir(fixtureDir, '');
+  const packJson = JSON.parse(fs.readFileSync(path.join(fixtureDir, 'pack.json'), 'utf8')) as { embedding: { model_id: string } };
+  packJson.embedding.model_id = 'hash';
+  zip.file('pack.json', JSON.stringify(packJson, null, 2));
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 

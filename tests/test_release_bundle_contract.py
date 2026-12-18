@@ -56,12 +56,55 @@ def _code(source: str) -> str:
     )
 
 
+def _asar(files: dict[str, bytes], unpacked: set[str] | None = None) -> bytes:
+    unpacked = unpacked or set()
+    tree: dict = {"files": {}}
+    payload = []
+    offset = 0
+    for rel, content in sorted(files.items()):
+        node = tree
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            node = node["files"].setdefault(part, {"files": {}})
+        node["files"][parts[-1]] = {
+            "size": len(content),
+            **({"unpacked": True} if rel in unpacked else {"offset": str(offset)}),
+        }
+        if rel not in unpacked:
+            payload.append(content)
+            offset += len(content)
+    raw = json.dumps(tree, separators=(",", ":")).encode("utf-8")
+    raw += b" " * ((4 - ((16 + len(raw)) % 4)) % 4)
+    header = bytearray(16)
+    header[0:4] = (4).to_bytes(4, "little")
+    header[4:8] = (8 + len(raw)).to_bytes(4, "little")
+    header[8:12] = (4 + len(raw)).to_bytes(4, "little")
+    header[12:16] = len(raw).to_bytes(4, "little")
+    return bytes(header) + raw + b"".join(payload)
+
+
+def _write_asar(
+    root: Path, files: dict[str, bytes], unpacked: set[str] | None = None
+) -> None:
+    _write(root, "resources/app.asar", _asar(files, unpacked))
+    for rel in unpacked or set():
+        _write(root, f"resources/app.asar.unpacked/{rel}", files[rel])
+
+
 def _synthetic_bundle(tmp_path: Path) -> Path:
     """A bundle that satisfies every check the gate makes."""
     root = tmp_path / "win-unpacked"
     (root / "resources").mkdir(parents=True)
     (root / "TrainingApp.exe").write_bytes(b"exe")
-    (root / "resources" / "app.asar").write_bytes(b"asar")
+    _write_asar(
+        root,
+        {
+            "package.json": json.dumps(
+                {"name": "fixture", "main": "dist/main.js", "dependencies": {}}
+            ).encode(),
+            "dist/main.js": b"module.exports = true;",
+        },
+    )
     (root / "resources" / "web_ui").mkdir()
     (root / "resources" / "web_ui" / "index.html").write_text("<html></html>")
     (root / "README-portable.txt").write_text("portable build\n")
@@ -222,6 +265,211 @@ def test_release_contract_files_exist():
         "README-portable.txt",
     ]:
         assert marker in text, f"contract omits required asset/tool: {marker}"
+
+
+def test_checker_runtime_resolution_and_guardrail_pins(tmp_path: Path):
+    root = _synthetic_bundle(tmp_path)
+    files = {
+        "package.json": json.dumps(
+            {
+                "main": "dist/main.js",
+                "dependencies": {"typed-leaf": "1", "unpacked-leaf": "1"},
+                "optionalDependencies": {"optional-leaf": "1"},
+            }
+        ).encode(),
+        "dist/main.js": b"module.exports = true;",
+        "node_modules/typed-leaf/package.json": json.dumps(
+            {"name": "typed-leaf", "types": "index.d.ts", "main": ""}
+        ).encode(),
+        "node_modules/node-leaf/package.json": json.dumps(
+            {
+                "name": "node-leaf",
+                "exports": {".": {"node": "./runtime.js"}},
+                "dependencies": {"fast-deep-equal": "1"},
+            }
+        ).encode(),
+        "node_modules/node-leaf/runtime.js": b"module.exports = true;",
+        "node_modules/fast-deep-equal/package.json": json.dumps(
+            {"name": "fast-deep-equal", "main": "index.js"}
+        ).encode(),
+        "node_modules/fast-deep-equal/index.js": b"module.exports = true;",
+        "node_modules/unpacked-leaf/package.json": json.dumps(
+            {"name": "unpacked-leaf", "main": "index.js"}
+        ).encode(),
+        "node_modules/unpacked-leaf/index.js": b"module.exports = true;",
+    }
+    files["package.json"] = json.dumps(
+        {
+            "main": "dist/main.js",
+            "dependencies": {"typed-leaf": "1", "node-leaf": "1", "unpacked-leaf": "1"},
+            "optionalDependencies": {"optional-leaf": "1"},
+        }
+    ).encode()
+    files["node_modules/node-leaf/package.json"] = json.dumps(
+        {
+            "name": "node-leaf",
+            "exports": {".": {"node": "./runtime.js"}},
+            "dependencies": {"fast-deep-equal": "1"},
+        }
+    ).encode()
+    unpacked = {
+        "node_modules/unpacked-leaf/package.json",
+        "node_modules/unpacked-leaf/index.js",
+    }
+    _write_asar(root, files, unpacked)
+    result = _check(root)
+    assert result.returncode == 0, result.stderr
+    assert "optional-not-shipped optional-leaf" in result.stdout
+    assert "entryless-type-only typed-leaf" in result.stdout
+    assert "fast-deep-equal" not in result.stderr
+
+    files["package.json"] = json.dumps(
+        {
+            "main": "dist/main.js",
+            "dependencies": {"typed-leaf": "1", "unpacked-leaf": "1"},
+            "optionalDependencies": {"optional-leaf": "1"},
+        }
+    ).encode()
+    files["node_modules/unpacked-leaf/package.json"] = json.dumps(
+        {"name": "unpacked-leaf", "main": "index.js"}
+    ).encode()
+    del files["node_modules/unpacked-leaf/index.js"]
+    unpacked = {"node_modules/unpacked-leaf/package.json"}
+    _write_asar(root, files, unpacked)
+    result = _check(root)
+    assert result.returncode == 1
+    assert "package unpacked-leaf" in result.stderr
+
+
+def test_checker_rejects_nonempty_unresolved_main(tmp_path: Path):
+    root = _synthetic_bundle(tmp_path)
+    files = {
+        "package.json": json.dumps(
+            {"main": "dist/main.js", "dependencies": {"bad-main": "1"}}
+        ).encode(),
+        "dist/main.js": b"module.exports = true;",
+        "node_modules/bad-main/package.json": json.dumps(
+            {"name": "bad-main", "main": "missing.js"}
+        ).encode(),
+    }
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 1
+    assert "package bad-main" in result.stderr and "missing.js" in result.stderr
+
+
+def test_checker_rejects_malformed_asar(tmp_path: Path):
+    root = _synthetic_bundle(tmp_path)
+    _write(root, "resources/app.asar", b"not an asar")
+    result = _check(root)
+    assert result.returncode == 1 and "invalid asar archive" in result.stderr
+
+
+def test_checker_rejects_invalid_node_modules_lookup_candidate(tmp_path: Path):
+    """Node never searches node_modules/node_modules/<dep>; a dependency that
+    exists ONLY at that invalid location must be rejected, and a dependency
+    nested at node_modules/a/node_modules/b must be accepted."""
+    root = _synthetic_bundle(tmp_path)
+    files = {
+        "package.json": json.dumps(
+            {"main": "dist/main.js", "dependencies": {"b": "1"}}
+        ).encode(),
+        "dist/main.js": b"module.exports = true;",
+        # The ONLY 'b' copy sits at the invalid node_modules/node_modules/b
+        # location: Node cannot resolve it from the application root, so the
+        # gate must reject instead of accepting the stray nested copy.
+        "node_modules/node_modules/b/package.json": json.dumps(
+            {"name": "b", "main": "index.js"}
+        ).encode(),
+        "node_modules/node_modules/b/index.js": b"module.exports = true;",
+    }
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 1, result.stderr
+    assert "module b" in result.stderr
+
+    # Positive control: the same package nested under a real requiring package
+    # resolves (nested instance accepted), while the invalid copy stays absent.
+    files["package.json"] = json.dumps(
+        {"main": "dist/main.js", "dependencies": {"a": "1"}}
+    ).encode()
+    files["node_modules/a/package.json"] = json.dumps(
+        {"name": "a", "main": "index.js", "dependencies": {"b": "1"}}
+    ).encode()
+    files["node_modules/a/index.js"] = b"module.exports = true;"
+    files["node_modules/a/node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/a/node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 0, result.stderr
+
+    # Negative scoped-root control: a scoped requiring package must NOT pull
+    # its dependency from node_modules/@scope/node_modules/b (Node never
+    # searches that location), but must still resolve it hoisted.
+    files["package.json"] = json.dumps(
+        {"main": "dist/main.js", "dependencies": {"@scope/pkg": "1"}}
+    ).encode()
+    for key in [k for k in files if k.startswith("node_modules/a/")]:
+        del files[key]
+    files["node_modules/@scope/pkg/package.json"] = json.dumps(
+        {"name": "@scope/pkg", "main": "index.js", "dependencies": {"b": "1"}}
+    ).encode()
+    files["node_modules/@scope/pkg/index.js"] = b"module.exports = true;"
+    files["node_modules/@scope/node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/@scope/node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "module b" in result.stderr
+
+    # Positive scoped control: hoisted resolution from the scoped package.
+    files["node_modules/b/package.json"] = json.dumps(
+        {"name": "b", "main": "index.js"}
+    ).encode()
+    files["node_modules/b/index.js"] = b"module.exports = true;"
+    _write_asar(root, files)
+    result = _check(root)
+    assert result.returncode == 0, result.stderr
+
+
+def test_checker_source_pins_runtime_resolution_legs():
+    source = _code(CHECKER.read_text(encoding="utf-8"))
+    for pin in [
+        "const readAsar = () => {",
+        "const packageEntry = (moduleName, pkg, packageDir) => {",
+        "const resolvePackageDir = (depName, fromDir) => {",
+        "moduleFailures.push(`module ${name}: required production dependency is absent`)",
+        "const optionalNotShipped = []",
+        "const entrylessTypeOnly = []",
+        "`package ${moduleName}: unresolved main entry ${main}`",
+        "`package ${moduleName}: no runtime entry`",
+        "verifyRuntimeDependencies();",
+    ]:
+        assert pin in source, f"runtime-resolution statement pin is missing: {pin}"
+
+
+def test_builder_source_pins_candidate_and_promotion_gates():
+    source = _code(BUILDER.read_text(encoding="utf-8"))
+    for pin in [
+        "const emitDistribution = args.includes('--emit-distribution');",
+        "const allowUnqualified = args.includes('--allow-unqualified');",
+        "const STAGING = path.join(ROOT, 'desktop/desktop-release/staging');",
+        "if (emitDistribution && allowUnqualified) fail('--allow-unqualified cannot be "
+        "combined with --emit-distribution');",
+        "validator.validatePortableAttempt(attempt, { expectedDigest: sidecarMatch[1]"
+        ".toLowerCase(), expectedHead: head.stdout.trim() });",
+        "if (joinedPartsHash.digest('hex') !== sidecarMatch[1].toLowerCase()) "
+        "failPromotion('verified parts do not join to the archive digest');",
+        "if (!fs.existsSync(partPath) || (await digestStream(partPath)) !== match[1]"
+        ".toLowerCase()) failPromotion(`part checksum mismatch: ${match[2]}`);",
+        "if (allowUnqualified) fs.writeFileSync(path.join(OUT, 'UNQUALIFIED-CANDIDATE.txt'",
+        "fs.renameSync(candidatePath, promoted);",
+    ]:
+        assert pin in source, f"candidate/promotion statement pin is missing: {pin}"
 
 
 def test_checker_accepts_complete_bundle(tmp_path: Path):
@@ -415,6 +663,31 @@ def test_checker_rejects_a_required_renderer_entry_without_a_path(tmp_path: Path
     assert "no usable path" in result.stderr
 
 
+def test_checker_rejects_a_renderer_path_escaping_the_models_root(tmp_path: Path):
+    """CS-1 mirror of the main-manifest escape control: a required renderer
+    entry whose path escapes the renderer models root must FAIL the gate, not
+    be satisfied by a same-named file OUTSIDE the bundle copy."""
+    root = _synthetic_bundle(tmp_path)
+    outside = tmp_path / "outside-ort.bin"
+    outside.write_bytes(b"x" * (16 * 1024 * 1024))
+    manifest = json.loads(
+        (root / "resources" / "web_ui" / "models" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    entry = manifest["models"][0]["files"][0]
+    # models/ -> web_ui/ -> resources/ -> win-unpacked/ -> tmp_path: four
+    # traversals land EXACTLY on the created outside file, so the control
+    # proves an existing outside asset cannot satisfy the check (not merely
+    # a missing file).
+    entry["path"] = "../../../../outside-ort.bin"
+    entry["sizeBytes"] = 16 * 1024 * 1024
+    _write(root, "resources/web_ui/models/manifest.json", json.dumps(manifest))
+    result = _check(root)
+    assert result.returncode == 1, result.stdout
+    assert "resolves outside the renderer models root" in result.stderr
+
+
 def test_checker_rejects_a_group_without_a_weight_file(tmp_path: Path):
     """A renamed or dropped model must fail, not skip the stub check."""
     root = _synthetic_bundle(tmp_path)
@@ -540,13 +813,12 @@ def test_the_roster_pin_catches_de_rostering_the_guard(tmp_path, monkeypatch):
     cip = _ci_paths_module()
 
     original = SECURITY_WORKFLOW.read_text(encoding="utf-8")
-    # The guard is the LAST roster entry in the pytest invocation, so
-    # de-rostering it means dropping its line and closing the previous line's
-    # continuation.
+    # The guard line moved when the PR #457 qualification guards joined the
+    # invocation; de-rostering it now means dropping its own line (the guard
+    # is no longer the -q-terminated last entry).
     mutated = original.replace(
-        "            tests/test_docs_migration_notes.py \\\n"
-        "            tests/test_release_bundle_contract.py -q",
-        "            tests/test_docs_migration_notes.py -q",
+        "            tests/test_release_bundle_contract.py \\\n",
+        "",
     )
     assert mutated != original, "the guard is not rostered in security.yml"
     workflow = tmp_path / "security.yml"

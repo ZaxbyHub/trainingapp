@@ -18,9 +18,10 @@ import {
   DEFAULT_UPDATE_FEED_URL,
   applyPackUpdate as applyVerifiedUpdate,
   downloadArtifactBytes,
-  fetchFeedText,
+  fetchSignedFeed,
   runUpdateCheck,
   type FeedVersionEntry,
+  type SignedFeedBytes,
   type TrustedKey,
   type UpdatesState,
 } from './pack-update-browser';
@@ -49,6 +50,21 @@ export interface UpdatesBridge {
   applyPackUpdate(packId: string): Promise<UpdateActionResult>;
   onUpdateAvailable(callback: (status: UpdateStatus) => void): () => void;
   openUpdateExternal?(url: string): Promise<{ ok: boolean; detail?: string }>;
+  /** #412 Electron-only local/HTTPS signed feed selection. */
+  setUpdateFeed?(url: string | null): Promise<{
+    ok: boolean;
+    source?: 'default' | 'https';
+    filename?: string;
+    cancelled?: true;
+    detail?: string;
+  }>;
+  pickUpdateFeed?(): Promise<{
+    ok: boolean;
+    source?: 'local';
+    filename?: 'pack-feed.json';
+    cancelled?: true;
+    detail?: string;
+  }>;
 }
 
 /**
@@ -66,7 +82,7 @@ export const AIRGAP_UPDATES_DETAIL = 'Update checks are not available in the air
 
 export interface BrowserUpdatesDeps {
   manager: () => Pick<BrowserPackManager, 'listPacks' | 'installPack'>;
-  fetchFeed: (url: string) => Promise<string>;
+  fetchFeed: (url: string) => Promise<SignedFeedBytes>;
   downloadArtifact: (url: string, expectedBytes: number) => Promise<Uint8Array>;
   trustedKeys: () => ReadonlyArray<TrustedKey>;
   storage: () => Pick<Storage, 'getItem' | 'setItem'> | null;
@@ -252,7 +268,7 @@ export function getBrowserUpdatesController(): BrowserUpdatesController {
   if (controller === null) {
     controller = new BrowserUpdatesController({
       manager: () => getBrowserPackManager(),
-      fetchFeed: fetchFeedText,
+      fetchFeed: fetchSignedFeed,
       downloadArtifact: downloadArtifactBytes,
       trustedKeys: updateFeedTrustedKeys,
       // A narrow adapter, never the raw localStorage handle: it can only read

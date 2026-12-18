@@ -66,6 +66,7 @@ export interface PackIndexEntry {
   path: string;
   schema_version: number;
   sqlite_vec_version: string;
+  sha256?: string;
 }
 
 export interface PackManifest {
@@ -125,6 +126,7 @@ export function serializePackJson(manifest: PackManifest): string {
             path: manifest.index.path,
             schema_version: manifest.index.schema_version,
             sqlite_vec_version: manifest.index.sqlite_vec_version,
+            ...(manifest.index.sha256 !== undefined ? { sha256: manifest.index.sha256 } : {}),
           },
         }
       : {}),
@@ -166,9 +168,11 @@ export const DEFAULT_PACK_EMBEDDING_MODEL_ID = 'bge-small-en-v1.5';
 export function modelIdMatches(declared: string, expected: string): boolean {
   const canonical = (value: string): string => {
     const slash = value.lastIndexOf('/');
-    return (slash >= 0 ? value.slice(slash + 1) : value).toLowerCase();
+    return (slash >= 0 ? value.slice(slash + 1) : value).trim().toLowerCase();
   };
-  return canonical(declared) === canonical(expected);
+  const declaredCanonical = canonical(declared);
+  const expectedCanonical = canonical(expected);
+  return declaredCanonical.length > 0 && declaredCanonical === expectedCanonical;
 }
 
 /** One trusted signing key: key_id selects it, public_key is base64 DER SPKI. */
@@ -236,22 +240,40 @@ export class CanonicalManifestError extends Error {
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      assertValidUnicode(key);
       sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
     }
     return sorted;
   }
-  // FAIL-CLOSED on non-integer numbers: the pack schema only permits integer
+  // FAIL-CLOSED on unsafe or non-integer numbers: the pack schema only permits integer
   // numerics (dims, chunking.size/overlap, index.schema_version), and float
   // repr is the one place Node and Python serialization could diverge — a
   // float makes the signature unverifiable rather than risking a mismatch.
-  if (typeof value === 'number' && !Number.isInteger(value)) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new CanonicalManifestError(
-      `manifest carries the non-integer number ${String(value)}; signature canonicalization is fail-closed`,
+      `manifest carries the unsafe or non-integer number ${String(value)}; signature canonicalization is fail-closed`,
     );
   }
+  if (typeof value === 'string') assertValidUnicode(value);
   return value;
+}
+
+function assertValidUnicode(value: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new CanonicalManifestError('manifest carries an unpaired surrogate');
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new CanonicalManifestError('manifest carries an unpaired surrogate');
+    }
+  }
 }
 
 /**
@@ -263,8 +285,10 @@ function sortKeysDeep(value: unknown): unknown {
  */
 export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   let parsed: unknown;
+  let rawText: string;
   try {
-    parsed = JSON.parse(Buffer.from(manifestBytes).toString('utf8'));
+    rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(manifestBytes);
+    parsed = JSON.parse(rawText);
   } catch (error) {
     throw new CanonicalManifestError(
       `manifest is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
@@ -273,9 +297,37 @@ export function canonicalManifestBytes(manifestBytes: Uint8Array): Buffer {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new CanonicalManifestError('manifest is not a JSON object');
   }
+  assertSafeIntegerTokens(rawText);
   const bare = { ...(parsed as Record<string, unknown>) };
   delete bare['signature'];
   return Buffer.from(JSON.stringify(sortKeysDeep(bare)), 'utf8');
+}
+
+/** JSON.parse loses number syntax before the signature payload is formed. */
+function assertSafeIntegerTokens(raw: string): void {
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char !== '-' && (char < '0' || char > '9')) continue;
+    let end = i + 1;
+    while (end < raw.length && /[0-9eE+.-]/.test(raw[end]!)) end += 1;
+    const token = raw.slice(i, end);
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(token) || !Number.isSafeInteger(Number(token))) {
+      throw new CanonicalManifestError(
+        `manifest carries the unsafe or non-integer number ${token}; signature canonicalization is fail-closed`,
+      );
+    }
+    i = end - 1;
+  }
 }
 
 export interface SignatureVerification {
@@ -329,6 +381,12 @@ export function verifyPackSignature(
   if (typeof value !== 'string' || value.length === 0) {
     return { ok: false, detail: 'signature value is missing' };
   }
+  if (value.length > 88) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    return { ok: false, detail: 'signature value is not valid base64' };
+  }
   let sig: Buffer;
   try {
     sig = Buffer.from(value, 'base64');
@@ -342,6 +400,13 @@ export function verifyPackSignature(
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
   try {
+    if (
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+        trusted.public_key,
+      )
+    ) {
+      return { ok: false, detail: `trusted key ${trusted.key_id} is not valid base64` };
+    }
     const key = createPublicKey({
       key: Buffer.from(trusted.public_key, 'base64'),
       format: 'der',
@@ -367,6 +432,42 @@ export function verifyPackSignature(
 export const PACK_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$/;
 export const SEMVER_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const PACK_REF_PATTERN = /^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+// Match ajv-formats "date-time" (full mode, strict time zone), which validates
+// contracts/pack.schema.json. Keep this mirror aligned with the browser twin.
+const DATE_RE = /^(\d\d\d\d)-(\d\d)-(\d\d)$/;
+const DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const TIME_RE = /^(\d\d):(\d\d):(\d\d(?:\.\d+)?)(z|([+-])(\d\d)(?::?(\d\d))?)?$/i;
+const isLeapYear = (year: number): boolean => year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+function isDate(value: string): boolean {
+  const match = DATE_RE.exec(value);
+  if (!match) return false;
+  const year = +match[1]!;
+  const month = +match[2]!;
+  const day = +match[3]!;
+  return month >= 1 && month <= 12 && day >= 1 && day <= (month === 2 && isLeapYear(year) ? 29 : (DAYS[month] ?? 0));
+}
+function isTime(value: string): boolean {
+  const match = TIME_RE.exec(value);
+  if (!match) return false;
+  const hour = +match[1]!;
+  const minute = +match[2]!;
+  const second = +match[3]!;
+  const timeZone = match[4];
+  const timeZoneSign = match[5] === '-' ? -1 : 1;
+  const timeZoneHour = +(match[6] || 0);
+  const timeZoneMinute = +(match[7] || 0);
+  if (timeZoneHour > 23 || timeZoneMinute > 59 || !timeZone) return false;
+  if (hour <= 23 && minute <= 59 && second < 60) return true;
+  const utcMinute = minute - timeZoneMinute * timeZoneSign;
+  const utcHour = hour - timeZoneHour * timeZoneSign - (utcMinute < 0 ? 1 : 0);
+  return (utcHour === 23 || utcHour === -1) && (utcMinute === 59 || utcMinute === -1) && second < 61;
+}
+function isDateTime(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const parts = value.split(/t|\s/i);
+  return parts.length === 2 && isDate(parts[0]!) && isTime(parts[1]!);
+}
 
 /**
  * Top-level fields the draft #68 manifest schema allows (required + the
@@ -462,14 +563,24 @@ export function validatePackManifest(value: unknown): ManifestProblems {
   if (typeof manifest['id'] !== 'string' || !PACK_ID_PATTERN.test(manifest['id'] as string)) {
     add('id is missing or does not match ^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$');
   }
-  if (typeof manifest['name'] !== 'string' || (manifest['name'] as string).length === 0) {
+  if (
+    typeof manifest['name'] !== 'string' ||
+    Array.from(manifest['name'] as string).length === 0 ||
+    Array.from(manifest['name'] as string).length > 200
+  ) {
     add('name is missing or empty');
   }
   if (typeof manifest['version'] !== 'string' || !SEMVER_PATTERN.test(manifest['version'] as string)) {
     add('version is missing or not semver 2.0.0');
   }
-  if (typeof manifest['published_at'] !== 'string' || (manifest['published_at'] as string).length === 0) {
+  if (!isDateTime(manifest['published_at'])) {
     add('published_at is missing or empty');
+  }
+  if (manifest['supersedes'] !== undefined && (
+    !Array.isArray(manifest['supersedes']) ||
+    !(manifest['supersedes'] as unknown[]).every((entry) => typeof entry === 'string' && PACK_REF_PATTERN.test(entry))
+  )) {
+    add('supersedes must contain id@version strings');
   }
   const sourceClass = manifest['source_class'];
   if (
@@ -484,6 +595,9 @@ export function validatePackManifest(value: unknown): ManifestProblems {
     add('embedding block is missing');
   } else {
     const emb = embedding as Record<string, unknown>;
+    for (const key of Object.keys(emb)) {
+      if (!['model_id', 'dims', 'normalize'].includes(key)) add(`embedding has unknown field "${key}"`);
+    }
     if (typeof emb['model_id'] !== 'string' || (emb['model_id'] as string).length === 0) {
       add('embedding.model_id is missing or empty');
     } else if (/[\u0000-\u001f\u007f-\u009f]/.test(emb['model_id'] as string)) {
@@ -492,7 +606,7 @@ export function validatePackManifest(value: unknown): ManifestProblems {
       // output. Printable non-ASCII stays legal.
       add('embedding.model_id contains a control character');
     }
-    if (typeof emb['dims'] !== 'number' || !Number.isInteger(emb['dims']) || (emb['dims'] as number) < 1) {
+    if (typeof emb['dims'] !== 'number' || !Number.isSafeInteger(emb['dims']) || (emb['dims'] as number) < 1) {
       add('embedding.dims must be a positive integer');
     }
     if (typeof emb['normalize'] !== 'boolean') {
@@ -505,16 +619,19 @@ export function validatePackManifest(value: unknown): ManifestProblems {
     add('chunking block is missing');
   } else {
     const chunk = chunking as Record<string, unknown>;
+    for (const key of Object.keys(chunk)) {
+      if (!['strategy', 'size', 'overlap'].includes(key)) add(`chunking has unknown field "${key}"`);
+    }
     if (
       typeof chunk['strategy'] !== 'string' ||
       !(CHUNKING_STRATEGIES as readonly string[]).includes(chunk['strategy'])
     ) {
       add(`chunking.strategy must be one of ${CHUNKING_STRATEGIES.join('|')}`);
     }
-    if (typeof chunk['size'] !== 'number' || (chunk['size'] as number) < 1) {
+    if (!Number.isSafeInteger(chunk['size']) || (chunk['size'] as number) < 1) {
       add('chunking.size must be a positive integer');
     }
-    if (typeof chunk['overlap'] !== 'number' || (chunk['overlap'] as number) < 0) {
+    if (!Number.isSafeInteger(chunk['overlap']) || (chunk['overlap'] as number) < 0) {
       add('chunking.overlap must be a non-negative integer');
     }
   }
@@ -529,6 +646,12 @@ export function validatePackManifest(value: unknown): ManifestProblems {
         return;
       }
       const doc = entry as Record<string, unknown>;
+      for (const key of Object.keys(doc)) {
+        if (!['path', 'sha256', 'title', 'mime', 'published_at'].includes(key)) add(`docs[${i}] has unknown field "${key}"`);
+      }
+      if (doc['published_at'] !== undefined && !isDateTime(doc['published_at'])) {
+        add(`docs[${i}].published_at must be a date-time`);
+      }
       if (typeof doc['path'] !== 'string' || (doc['path'] as string).length === 0) {
         add(`docs[${i}].path is missing or empty`);
       } else {
@@ -551,11 +674,14 @@ export function validatePackManifest(value: unknown): ManifestProblems {
   }
 
   const index = manifest['index'];
-  if (index !== undefined && index !== null) {
-    if (typeof index !== 'object') {
+  if (index !== undefined) {
+    if (typeof index !== 'object' || index === null || Array.isArray(index)) {
       add('index block must be an object');
     } else {
       const idx = index as Record<string, unknown>;
+      for (const key of Object.keys(idx)) {
+        if (!['path', 'schema_version', 'sqlite_vec_version', 'sha256'].includes(key)) add(`index has unknown field "${key}"`);
+      }
       if (typeof idx['path'] !== 'string' || (idx['path'] as string).length === 0) {
         add('index.path is missing or empty');
       } else {
@@ -567,11 +693,26 @@ export function validatePackManifest(value: unknown): ManifestProblems {
           add(`index.path refused: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (typeof idx['schema_version'] !== 'number' || (idx['schema_version'] as number) < 1) {
+      if (!Number.isSafeInteger(idx['schema_version']) || (idx['schema_version'] as number) < 1) {
         add('index.schema_version must be a positive integer');
       }
       if (typeof idx['sqlite_vec_version'] !== 'string' || (idx['sqlite_vec_version'] as string).length === 0) {
         add('index.sqlite_vec_version is missing or empty');
+      }
+      if (idx['sha256'] !== undefined && (typeof idx['sha256'] !== 'string' || !/^[0-9a-f]{64}$/u.test(idx['sha256']))) {
+        add('index.sha256 must be a lowercase SHA-256 hex digest');
+      }
+    }
+  }
+
+  const signature = manifest['signature'];
+  if (signature !== undefined) {
+    if (typeof signature !== 'object' || signature === null || Array.isArray(signature)) {
+      add('signature block must be an object');
+    } else {
+      const block = signature as Record<string, unknown>;
+      for (const key of ['algorithm', 'value', 'key_id']) {
+        if (block[key] !== undefined && typeof block[key] !== 'string') add(`signature.${key} must be a string`);
       }
     }
   }

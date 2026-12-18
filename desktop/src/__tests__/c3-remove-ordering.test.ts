@@ -75,9 +75,16 @@ describe('c3 remove ordering: rows before managed dirs (issue #278)', () => {
       embedder: new embedderMod.HashEmbedder({ dims: 8 }),
       packsRoot,
       repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
     });
     const fixture = path.join(root, 'fixture-copy');
     fs.cpSync(path.join(FIXTURES, 'versioned-a-1.0.0'), fixture, { recursive: true });
+    const manifestPath = path.join(fixture, 'pack.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      embedding: { model_id: string };
+    };
+    manifest.embedding.model_id = 'hash';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     await manager.install(fixture);
     const db = store.db as unknown as SqlDb;
     expect((db.prepare('SELECT COUNT(*) AS n FROM packs').get() as { n: number }).n).toBe(1);
@@ -102,11 +109,12 @@ describe('c3 remove ordering: rows before managed dirs (issue #278)', () => {
         },
         (err: unknown) => err,
       );
-      // The error names the failed directory path and discloses the retry
-      // semantics (rows gone -> a retry reports nothing installed).
+      // The error names the failed directory path and explains that the
+      // registry rows are gone, so the managed directory needs manual cleanup.
       expect(failure).toBeInstanceOf(managerMod.PackManagerError);
       expect(String(failure)).toContain(managedDir);
-      expect(String(failure)).toMatch(/retry reports nothing installed/);
+      expect(String(failure)).toMatch(/registry rows are already removed/);
+      expect(String(failure)).toMatch(/remove the listed managed directories manually/);
     } finally {
       rmSpy.mockRestore();
     }

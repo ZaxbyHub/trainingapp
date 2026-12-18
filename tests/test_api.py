@@ -100,7 +100,7 @@ class TestPostAsk:
             )
 
             request = QuestionRequest(question="What is Python?", n_results=3)
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 200
             data = response.json()
@@ -115,7 +115,7 @@ class TestPostAsk:
         """Test asking question when engine is not initialized."""
         with patch("api_server.engine", None):
             request = QuestionRequest(question="Test question")
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 503
             assert response.json()["detail"] == "Engine not initialized"
@@ -130,7 +130,7 @@ class TestPostAsk:
             mock_engine.query.side_effect = RuntimeError("LLM not initialized")
 
             request = QuestionRequest(question="Test question")
-            response = client.post("/ask", json=request.model_dump())
+            response = client.post("/ask", json=request.model_dump(exclude_unset=True))
 
             assert response.status_code == 503
             assert response.json()["detail"] == "No LLM backend available"
@@ -415,3 +415,18 @@ class TestValidateDirectory:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("sentinel", [-1, 0])
+def test_citations_omit_unknown_page_and_keep_positive_page(sentinel):
+    from types import SimpleNamespace
+
+    from api_server import _citations_for
+
+    result = SimpleNamespace(retrieved_chunks=[
+        {"source_display": "notes", "page": sentinel},
+        {"source_display": "manual", "page": 3},
+    ])
+    citations = _citations_for(result)
+    assert "page" not in citations[0].model_dump(exclude_unset=True)
+    assert citations[1].page == 3

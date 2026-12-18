@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { validateManifestSchema } from '../../../web_ui/src/lib/packs/pack-manifest';
 import { validateFeedDocument } from '../../../web_ui/src/lib/packs/pack-update-browser';
+import { validatePackManifest } from '../../../packtool/build/pack-json';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
@@ -122,10 +123,58 @@ describe('browser schema mirrors agree with ajv on the real schema files', () =>
       const want = ajv(doc);
       if (want) accepted += 1;
       if (validateManifestSchema(doc) !== want) diverged.push(`${JSON.stringify(doc).slice(0, 240)} (ajv ${want})`);
+      if (validatePackManifest(doc).ok !== want) diverged.push(`packtool ${JSON.stringify(doc).slice(0, 240)} (ajv ${want})`);
     }
     expect(docs.length).toBeGreaterThan(300);
     expect(accepted).toBeGreaterThan(5);
     expect(diverged, diverged.slice(0, 5).join('\n')).toEqual([]);
+  });
+
+  it('shared PC07 vectors agree across the browser mirror and the authoritative schema', () => {
+    const ajv = compile('pack.schema.json');
+    const corpus = JSON.parse(
+      fs.readFileSync(path.join(repo, 'contracts', 'pack-schema-parity-vectors.json'), 'utf8'),
+    ) as {
+      baseline: Record<string, unknown>;
+      cases: Array<{ id: string; expected: boolean; op: 'keep' | 'set'; path?: string[]; value?: unknown }>;
+    };
+    const apply = (pathParts: string[] | undefined, value: unknown): Record<string, unknown> => {
+      const result = structuredClone(corpus.baseline);
+      let target: Record<string, unknown> = result;
+      for (const key of pathParts?.slice(0, -1) ?? []) target = target[key] as Record<string, unknown>;
+      if (pathParts?.length) target[pathParts[pathParts.length - 1] as string] = value;
+      return result;
+    };
+    for (const vector of corpus.cases) {
+      const manifest = vector.op === 'keep' ? corpus.baseline : apply(vector.path, vector.value);
+      expect(ajv(manifest), `${vector.id}: authoritative schema`).toBe(vector.expected);
+      expect(validateManifestSchema(manifest), `${vector.id}: browser mirror`).toBe(vector.expected);
+    }
+  });
+
+  it('unknown properties remain rejected at each represented object level', () => {
+    const ajv = compile('pack.schema.json');
+    const corpus = JSON.parse(
+      fs.readFileSync(path.join(repo, 'contracts', 'pack-schema-parity-vectors.json'), 'utf8'),
+    ) as { baseline: Record<string, unknown> };
+    const targets: Array<[string, Record<string, unknown>]> = [
+      ['manifest', structuredClone(corpus.baseline)],
+      ['embedding', structuredClone(corpus.baseline.embedding as Record<string, unknown>)],
+      ['chunking', structuredClone(corpus.baseline.chunking as Record<string, unknown>)],
+      ['doc', structuredClone((corpus.baseline.docs as Record<string, unknown>[])[0] as Record<string, unknown>)],
+      ['index', { path: 'index.sqlite', schema_version: 3, sqlite_vec_version: '0.1.9' }],
+    ];
+    for (const [level, object] of targets) {
+      object['pc07_unknown_property'] = true;
+      const manifest = structuredClone(corpus.baseline);
+      if (level === 'manifest') Object.assign(manifest, object);
+      else if (level === 'embedding') manifest.embedding = object;
+      else if (level === 'chunking') manifest.chunking = object;
+      else if (level === 'doc') manifest.docs = [object];
+      else manifest.index = object;
+      expect(ajv(manifest), `${level}: authoritative schema`).toBe(false);
+      expect(validateManifestSchema(manifest), `${level}: browser mirror`).toBe(false);
+    }
   });
 
   it('pack-feed.schema.json: every generated feed gets the same verdict', () => {

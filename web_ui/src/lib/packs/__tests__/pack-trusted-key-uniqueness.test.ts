@@ -21,10 +21,10 @@ import { duplicateTrustedKeyId, verifyPackSignature } from '../pack-verify';
 import { parseTrustedKeys } from '../pack-policy';
 
 const AMBIGUOUS = [
-  { key_id: 'dup', public_key: 'not-a-key-1' },
-  { key_id: 'dup', public_key: 'not-a-key-2' },
+  { key_id: 'dup', public_key: 'AAAA' },
+  { key_id: 'dup', public_key: 'BBBB' },
 ];
-const UNIQUE_SHAPE = [{ key_id: 'dup', public_key: 'not-a-key-1' }];
+const UNIQUE_SHAPE = [{ key_id: 'dup', public_key: 'AAAA' }];
 const GOOD_SIG = { algorithm: 'ed25519', key_id: 'dup', value: 'AA==' };
 const MANIFEST = new TextEncoder().encode('{}');
 

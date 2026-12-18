@@ -76,6 +76,10 @@ function makeWorkspace(
 
   const stagedPack = path.join(root, 'manifest-root', 'packs', 'bundled-min-1.0.0');
   fs.cpSync(FIXTURE_PACK, stagedPack, { recursive: true });
+  const packJsonPath = path.join(stagedPack, 'pack.json');
+  const packJson = JSON.parse(fs.readFileSync(packJsonPath, 'utf8')) as { embedding: { model_id: string } };
+  packJson.embedding.model_id = 'hash';
+  fs.writeFileSync(packJsonPath, JSON.stringify(packJson, null, 2));
 
   const manifestPath = path.join(root, 'manifest-root', 'manifest.json');
   const manifest = {
@@ -121,6 +125,7 @@ async function launchApp(workspace: WizardWorkspace, extraEnv: Record<string, st
       TRAININGAPP_DESKTOP_DEV_ORIGINS: 'http://127.0.0.1:4173',
       TRAININGAPP_DESKTOP_ENGINE: 'stub',
       TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+      TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
       TRAININGAPP_DESKTOP_STORE_PATH: workspace.storePath,
       TRAININGAPP_DESKTOP_PACKS_DIR: workspace.packsRoot,
       TRAININGAPP_DESKTOP_MANIFEST: workspace.manifestPath,

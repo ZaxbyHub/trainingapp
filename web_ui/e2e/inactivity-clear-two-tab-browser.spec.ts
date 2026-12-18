@@ -183,12 +183,15 @@ test.describe('inactivity auto-clear across two tabs (issue #279)', () => {
     // Read the stored record through the page: the four seeded messages
     // SURVIVE the send (at base the record became [user:NEW-QUESTION,
     // assistant:...] — the emptied pane overwrote the intact store).
-    const stored = await tabB.evaluate(readStoredMessages, {
-      name: `${prefix}-doc-qa-conversations`,
-      id: conversationId,
-    });
-    const contents = (stored ?? []).map((m: { content: string }) => m.content);
-    expect(contents).toEqual([...SEED_CONTENTS, NEW_QUESTION, ASSISTANT_ANSWER]);
+    // Streamed text is visible before the asynchronous conversation save
+    // finishes. Wait for the durable record, which is this test's assertion.
+    await expect.poll(async () => {
+      const stored = await tabB.evaluate(readStoredMessages, {
+        name: `${prefix}-doc-qa-conversations`,
+        id: conversationId,
+      });
+      return (stored ?? []).map((m: { content: string }) => m.content);
+    }, { timeout: 15_000 }).toEqual([...SEED_CONTENTS, NEW_QUESTION, ASSISTANT_ANSWER]);
   });
 });
 

@@ -42,7 +42,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeForSearch } from '../ingest/normalize.js';
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 /** Structural subset of a better-sqlite3 Database this module needs. */
 export interface StoreDb {
@@ -497,6 +497,75 @@ function recoverChunksFts(db: StoreDb, cause: unknown): void {
   }
 }
 
+// v6 is the shared bootstrap for live stores and pack indexes. Only live
+// stores run this migration. Its side table leaves the artifact docs layout
+// unchanged and tracks replacements and actual user-claim transitions.
+const V7_UUID4_SQL = `
+lower(hex(randomblob(4))) || '-' ||
+    lower(hex(randomblob(2))) || '-4' ||
+    substr(lower(hex(randomblob(2))), 2, 3) || '-' ||
+    substr('89ab', (random() & 3) + 1, 1) ||
+    substr(lower(hex(randomblob(2))), 2, 3) || '-' ||
+    lower(hex(randomblob(6)))
+`;
+const V7_DOCUMENT_GENERATIONS_DDL = `
+CREATE TABLE document_generations (
+    doc_id TEXT PRIMARY KEY NOT NULL,
+    generation TEXT NOT NULL UNIQUE DEFAULT (__UUID4__),
+    CHECK (
+        length(generation) = 36
+        AND substr(generation, 9, 1) = '-'
+        AND substr(generation, 14, 1) = '-'
+        AND substr(generation, 19, 1) = '-'
+        AND substr(generation, 24, 1) = '-'
+        AND substr(generation, 15, 1) = '4'
+        AND substr(generation, 20, 1) IN ('8', '9', 'a', 'b')
+        AND length(replace(generation, '-', '')) = 32
+        AND replace(generation, '-', '') NOT GLOB '*[^0-9a-f]*'
+    )
+);
+
+INSERT INTO document_generations (doc_id) SELECT id FROM docs;
+
+CREATE TRIGGER document_generations_add
+AFTER INSERT ON docs
+BEGIN
+    INSERT INTO document_generations (doc_id) VALUES (NEW.id);
+END;
+
+CREATE TRIGGER document_generations_remove
+AFTER DELETE ON docs
+BEGIN
+    DELETE FROM document_generations WHERE doc_id = OLD.id;
+END;
+
+CREATE TRIGGER document_generations_acquire_user
+AFTER INSERT ON doc_claims
+WHEN NEW.claimant = 'user'
+BEGIN
+    UPDATE document_generations SET generation = __UUID4__ WHERE doc_id = NEW.doc_id;
+END;
+
+CREATE TRIGGER document_generations_release_user
+AFTER DELETE ON doc_claims
+WHEN OLD.claimant = 'user'
+BEGIN
+    UPDATE document_generations SET generation = __UUID4__ WHERE doc_id = OLD.doc_id;
+END;
+`;
+
+function migrateV6ToV7(db: StoreDb): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(V7_DOCUMENT_GENERATIONS_DDL.replaceAll('__UUID4__', V7_UUID4_SQL.trim()));
+    db.prepare("UPDATE meta SET value = '7' WHERE key = 'schema_version'").run();
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 /**
  * Bring the store to CURRENT_SCHEMA_VERSION. Returns the final version.
  * Future versions extend this ladder; a store from the future (version >
@@ -524,6 +593,20 @@ export function migrate(db: StoreDb): number {
     // Stores already at v5 re-attempt the manifest reconciliation on every
     // migrate() entry (heals a pending store once its manifest is readable).
     reconcileDocClaims(db);
+  }
+  if (version < 6) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE chunks ADD COLUMN page_number INTEGER');
+      db.prepare("UPDATE meta SET value = '6' WHERE key = 'schema_version'").run();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  if (version < 7) {
+    migrateV6ToV7(db);
   }
   return readSchemaVersion(db);
 }
