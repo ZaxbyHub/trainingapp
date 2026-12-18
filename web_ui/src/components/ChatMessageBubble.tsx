@@ -254,6 +254,13 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
           {!message.isStreaming && message.stopped && (
             <div className="chat-msg__note">Response stopped</div>
           )}
+          {/* #440: an affected answer that is not flagged degraded (e.g. vector-only)
+              still states the mode that actually ran. */}
+          {!message.retrievalDegraded && message.retrievalMode && message.retrievalMode !== 'hybrid' && (
+            <div role="status" aria-live="polite" className="chat-msg__retrieval-note">
+              <span data-testid="retrieval-mode">Retrieval mode: {message.retrievalMode}.</span>
+            </div>
+          )}
           {/* F4: non-blocking indicator when only keyword search was available. */}
           {message.retrievalDegraded && (
             <div role="status" aria-live="polite" className="chat-msg__degraded">

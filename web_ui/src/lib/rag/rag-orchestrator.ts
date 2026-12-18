@@ -266,7 +266,7 @@ export type RAGEvent =
         /** True when retrieval ran keyword-only (semantic search unavailable) (F4). */
         retrievalDegraded?: boolean;
         /** #440: the retrieval mode that ACTUALLY ran for this answer. */
-        retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only';
+        retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only' | 'unavailable';
         /** #440: first degradation cause for this answer (null when healthy). */
         degradationCause?: RetrievalDegradationCause | null;
         /** #440: true iff degraded (the preserved question can be retried). */
@@ -666,6 +666,7 @@ export class RAGOrchestrator {
     }
 
     const fusionStarted = Date.now();
+    let fusionStatus: StageTiming['status'] = 'skipped';
     try {
       if (vectorResults.length > 0 || keywordResults.length > 0) {
         // #35-B2: RRF dedups only exact identity keys; overlapping adjacent
@@ -674,11 +675,13 @@ export class RAGOrchestrator {
         // candidates HERE — the single choke point before the `retrieved`
         // event, rerank, and the top-K slice fallbacks.
         fusedResults = dedupeNearDuplicates(rrfFuse([vectorResults, keywordResults], 60));
+        fusionStatus = 'ran';
       } else {
         fusedResults = [];
       }
     } catch (err) {
       console.error('[RAGOrchestrator] RRF fusion failed:', err);
+      fusionStatus = 'failed';
       yield {
         type: 'error',
         data: {
@@ -688,7 +691,7 @@ export class RAGOrchestrator {
       };
     }
 
-    stageTimings.fusion = { ms: Date.now() - fusionStarted, status: 'ran' };
+    stageTimings.fusion = { ms: Date.now() - fusionStarted, status: fusionStatus };
 
     yield {
       type: 'retrieved',
@@ -823,7 +826,7 @@ export class RAGOrchestrator {
               ? 'retrieval_degraded'
               : 'insufficient_evidence',
           retrievalDegraded,
-          retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : 'keyword-only',
+          retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : keywordSearchSucceeded ? 'keyword-only' : 'unavailable',
           degradationCause,
           retryAvailable: retrievalDegraded,
           requestId,
@@ -922,7 +925,7 @@ export class RAGOrchestrator {
         grounding,
         learn,
         retrievalDegraded,
-        retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : 'keyword-only',
+        retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : keywordSearchSucceeded ? 'keyword-only' : 'unavailable',
         degradationCause,
         retryAvailable: retrievalDegraded,
         requestId,

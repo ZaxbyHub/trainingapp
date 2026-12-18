@@ -32,7 +32,7 @@ type DoneCallback = (data: {
   /** True when retrieval ran keyword-only (F4). */
   retrievalDegraded?: boolean;
   /** #440: actual retrieval mode for this answer. */
-  retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only';
+  retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only' | 'unavailable';
   /** #440: first degradation cause (null when healthy). */
   degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
   /** #440: true iff degraded and retryable. */
@@ -205,7 +205,7 @@ export class TokenStreamManager {
     abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
     retrievalDegraded?: boolean;
     /** #440: actual retrieval mode for this answer. */
-    retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only';
+    retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only' | 'unavailable';
     /** #440: first degradation cause (null when healthy). */
     degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
     /** #440: true iff degraded and retryable. */
