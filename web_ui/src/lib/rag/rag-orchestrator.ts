@@ -516,6 +516,7 @@ export class RAGOrchestrator {
     let retrievalDegraded = false;
     let degradationCause: RetrievalDegradationCause | null = null;
     let vectorSearchSucceeded = false;
+    let keywordSearchSucceeded = false;
     const requestId = `r${(requestCounter += 1)}`;
     const stageTimings: RetrievalStageTimings = {
       embedding: { ms: 0, status: 'skipped' },
@@ -624,6 +625,7 @@ export class RAGOrchestrator {
         // Issue #40 RC3: search on the contextualized query so pronoun-heavy
         // follow-ups carry topical signal into FlexSearch.
         keywordResults = this.keywordIndex.search(retrievalQuery, { limit: fetchK });
+        keywordSearchSucceeded = true;
         stageTimings.keywordSearch = { ms: Date.now() - keywordStarted, status: 'ran' };
       } else {
         console.warn('[RAGOrchestrator] KeywordIndex not ready, skipping keyword search');
@@ -821,7 +823,7 @@ export class RAGOrchestrator {
               ? 'retrieval_degraded'
               : 'insufficient_evidence',
           retrievalDegraded,
-          retrievalMode: vectorSearchSucceeded ? 'hybrid' : 'keyword-only',
+          retrievalMode: vectorSearchSucceeded && keywordSearchSucceeded ? 'hybrid' : 'keyword-only',
           degradationCause,
           retryAvailable: retrievalDegraded,
           requestId,
@@ -920,7 +922,7 @@ export class RAGOrchestrator {
         grounding,
         learn,
         retrievalDegraded,
-        retrievalMode: vectorSearchSucceeded ? 'hybrid' : 'keyword-only',
+        retrievalMode: vectorSearchSucceeded && keywordSearchSucceeded ? 'hybrid' : 'keyword-only',
         degradationCause,
         retryAvailable: retrievalDegraded,
         requestId,
