@@ -266,7 +266,7 @@ export type RAGEvent =
         /** True when retrieval ran keyword-only (semantic search unavailable) (F4). */
         retrievalDegraded?: boolean;
         /** #440: the retrieval mode that ACTUALLY ran for this answer. */
-        retrievalMode?: 'hybrid' | 'keyword-only';
+        retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only';
         /** #440: first degradation cause for this answer (null when healthy). */
         degradationCause?: RetrievalDegradationCause | null;
         /** #440: true iff degraded (the preserved question can be retried). */
@@ -823,7 +823,7 @@ export class RAGOrchestrator {
               ? 'retrieval_degraded'
               : 'insufficient_evidence',
           retrievalDegraded,
-          retrievalMode: vectorSearchSucceeded && keywordSearchSucceeded ? 'hybrid' : 'keyword-only',
+          retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : 'keyword-only',
           degradationCause,
           retryAvailable: retrievalDegraded,
           requestId,
@@ -922,7 +922,7 @@ export class RAGOrchestrator {
         grounding,
         learn,
         retrievalDegraded,
-        retrievalMode: vectorSearchSucceeded && keywordSearchSucceeded ? 'hybrid' : 'keyword-only',
+        retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : 'keyword-only',
         degradationCause,
         retryAvailable: retrievalDegraded,
         requestId,

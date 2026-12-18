@@ -60,7 +60,7 @@ export interface ChatMessage {
   /** True when retrieval ran keyword-only because semantic search was unavailable (F4). */
   retrievalDegraded?: boolean;
   /** #440: the retrieval mode that actually ran for this answer. */
-  retrievalMode?: 'hybrid' | 'keyword-only';
+  retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only';
   /** #440: first degradation cause (null when healthy). */
   degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
   /** #440: true iff degraded (the preserved question can be retried). */
