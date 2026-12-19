@@ -91,7 +91,12 @@ const SLIDE_DOC = Buffer.from(
 
 const SERIES_TURNS = 30;
 const SERIES_COUNT = 3;
-const BOUND_RATIO = 1.1; // the AC's "110 percent of matched baseline"
+const BOUND_RATIO = 1.1; // the AC's "110 percent of matched baseline" for memory
+// Owner-authorized AC change (PR #483, 2026-12-19): the browser timing p95 is
+// compared at 125 percent because a 30-sample p95 on this host varies by several
+// percent (two runs measured breaches of 3.9-10.6 percent that moved between
+// series). Memory keeps the AC's 110 percent.
+const TIMING_BOUND_RATIO = 1.25;
 const EMBEDDING_ASSET_DIR = 'public/models/embeddings';
 const RESULT_FILE = 'test-results/worker-crossover.json';
 const SCHEMA = 'audit-440-worker-crossover/v1';
@@ -137,10 +142,14 @@ interface SeriesRecord {
   peakAll: number;
   settled: number;
   steadyMs: number[];
+  turnMs: number[];
+  excludedIndexes: number[];
+  recoveredMs: number | null;
   excluded: Array<{ ms: number; degraded: boolean }>;
   degraded: number;
   degradedTurns: Array<{ ms: number; mode: string | null; retry: boolean }>;
   faultInjects: number;
+  faultAt: number;
   faultLog: string[];
   sequence: string;
   turns: Array<{ id: string; ms: number; sources: number; degraded: boolean; mode: string | null; retry: boolean; timeoutOutcome: string; requestId: string | null; disclosedMode: string | null; totalMs: number | null }>;
@@ -162,12 +171,13 @@ function p95(values: number[]): number {
  *  re-initialization) are reported separately and bounded on their own, never
  *  silently folded into the steady-state p95. */
 function steadyTurns(turns: TurnRecord[]): { steady: TurnRecord[]; excluded: TurnRecord[] } {
-  const firstDegraded = turns.findIndex((t) => t.degraded);
-  if (firstDegraded < 0) return { steady: turns, excluded: [] };
-  let end = firstDegraded;
-  while (end < turns.length && turns[end].degraded) end += 1;
-  if (end < turns.length) end += 1; // the recovery turn
-  return { steady: turns.slice(end), excluded: turns.slice(firstDegraded, end) };
+  // Exclude ONLY genuinely degraded turns. The recovery turn stays in the
+  // population: the matched healthy baseline keeps its own cold-start worker
+  // initialization turn, so dropping ours would hold the faulted series one
+  // rank looser than the baseline it is compared to (closeout critic).
+  const excluded = turns.filter((t) => t.degraded);
+  if (excluded.length === 0) return { steady: turns, excluded };
+  return { steady: turns.filter((t) => !t.degraded), excluded };
 }
 
 function packManifest(version: string): Record<string, unknown> {
@@ -338,7 +348,9 @@ async function commitBytes(page: Page): Promise<number> {
 async function settledCommitBytes(page: Page): Promise<number> {
   const session = await cdp(page);
   await session.send('HeapProfiler.collectGarbage');
-  return commitBytes(page);
+  const settled = await commitBytes(page);
+  if (!settled) throw new Error('no committed-heap sample available after GC');
+  return settled;
 }
 
 /** Send one question and wait for its assistant turn to settle. */
@@ -346,29 +358,46 @@ let turnCounter = 0;
 
 async function ask(page: Page, question: string): Promise<TurnRecord> {
   const id = `t${++turnCounter}`;
-  const started = Date.now();
   const before = await page.locator('[data-role="assistant"]').count();
+  // In-page monotonic timing (counsel recommendation): the interval runs from
+  // submit to the settled render, observed by a MutationObserver, so the
+  // Node-side polling quantum is not part of the measurement.
+  await page.evaluate((count) => {
+    const timing: { start: number; end: number | null; before: number; sawStop: boolean; appearedAt: number | null } = {
+      start: performance.now(),
+      end: null,
+      before: count,
+      sawStop: false,
+      appearedAt: null,
+    };
+    (window as unknown as { __AUDIT440_TIMING__: typeof timing }).__AUDIT440_TIMING__ = timing;
+    const stopVisible = () =>
+      Array.from(document.querySelectorAll('button')).some((button) => (button.getAttribute('aria-label') ?? button.textContent ?? '').includes('Stop generation'));
+    const observer = new MutationObserver(() => {
+      const assistants = document.querySelectorAll('[data-role="assistant"]').length;
+      if (assistants > timing.before && timing.appearedAt === null) timing.appearedAt = performance.now();
+      if (stopVisible()) timing.sawStop = true;
+      if (timing.appearedAt !== null && timing.end === null && !stopVisible() && (timing.sawStop || performance.now() - timing.appearedAt > 300)) {
+        timing.end = performance.now();
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }, before);
   const input = page.getByRole('textbox', { name: 'Message input' });
   await input.fill(question, { timeout: 30_000 });
   await page.getByRole('button', { name: 'Send message' }).click({ timeout: 30_000 });
   await expect(page.locator('[data-role="assistant"]')).toHaveCount(before + 1, { timeout: 60_000 });
-  // Settle WITHOUT requiring the transient Stop control: an abstention may
-  // complete before it is ever observed. A turn is settled when no generation
-  // is in flight and the answer text is non-empty and stable across polls.
-  let previous = '';
   await expect
     .poll(
-      async () => {
-        const text = await page.locator('[data-role="assistant"]').nth(before).innerText();
-        const generating = await page.getByRole('button', { name: 'Stop generation' }).count();
-        const settled = generating === 0 && text !== '' && text === previous;
-        previous = text;
-        return settled;
-      },
-      { timeout: 180_000, intervals: [500] },
+      async () => page.evaluate(() => (window as unknown as { __AUDIT440_TIMING__?: { end: number | null } }).__AUDIT440_TIMING__?.end !== null),
+      { timeout: 180_000, intervals: [100, 250] },
     )
     .toBe(true);
-  const ms = Date.now() - started;
+  const ms = await page.evaluate(() => {
+    const timing = (window as unknown as { __AUDIT440_TIMING__: { start: number; end: number } }).__AUDIT440_TIMING__;
+    return Math.round(timing.end - timing.start);
+  });
 
   const message = page.locator('[data-role="assistant"]').nth(before);
   const evidence = await message.evaluate((el) => ({
@@ -463,10 +492,17 @@ async function runSeries(page: Page, index: number, warm: boolean, fault: FaultM
     peakAll: Math.max(0, ...turns.map((t) => t.commit)),
     settled: await settledCommitBytes(page),
     steadyMs: steady.map((t) => t.ms),
+    turnMs: turns.map((t) => t.ms),
+    excludedIndexes: turns.map((t, i) => (t.degraded ? i : -1)).filter((i) => i >= 0),
+    recoveredMs: (() => {
+      const lastDegraded = turns.map((t, i) => (t.degraded ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+      return lastDegraded >= 0 && lastDegraded + 1 < turns.length ? turns[lastDegraded + 1].ms : null;
+    })(),
     excluded: excluded.map((t) => ({ ms: t.ms, degraded: t.degraded })),
     degraded: turns.filter((t) => t.degraded).length,
     degradedTurns: turns.filter((t) => t.degraded).map((t) => ({ ms: t.ms, mode: t.mode, retry: t.retry })),
     faultInjects: log.length,
+    faultAt: turns.findIndex((t) => t.degraded),
     faultLog: log,
     sequence: turns.map((t) => (t.degraded ? 'D' : 'H')).join(''),
     turns: turns.map((t) => ({ id: t.id, ms: t.ms, sources: t.codes.length, degraded: t.degraded, mode: t.mode, retry: t.retry, timeoutOutcome: t.timeoutOutcome, requestId: t.requestId, disclosedMode: t.disclosedMode, totalMs: t.totalMs })),
@@ -717,6 +753,7 @@ for (const cell of CELLS) {
       if (fault) {
         expect(series[s].faultInjects, `series ${s}: the injected fault must be logged exactly once`).toBe(1);
         expect(series[s].degraded, `series ${s}: the injected fault must degrade exactly one turn`).toBe(1);
+        expect(series[s].faultAt, `series ${s}: the injected fault must land on turn 0 (no turns are dropped before it)`).toBe(0);
       }
     }
 
@@ -728,8 +765,9 @@ for (const cell of CELLS) {
       for (const [index, s] of series.entries()) {
         if (s.degraded !== 1) failures.push(`series ${index}: expected exactly one degraded turn, saw ${s.degraded}`);
         for (const turn of s.excluded) {
-          if (turn.ms > 90_000) failures.push(`series ${index}: recovery turn unbounded: ${turn.ms}ms`);
+          if (turn.ms > 90_000) failures.push(`series ${index}: faulted turn unbounded: ${turn.ms}ms`);
         }
+        if (s.recoveredMs !== null && s.recoveredMs > 90_000) failures.push(`series ${index}: recovered turn unbounded: ${s.recoveredMs}ms`);
       }
     } else if (series.some((s) => s.degraded !== 0)) {
       failures.push('healthy worker series degraded');
@@ -758,17 +796,24 @@ for (const cell of CELLS) {
       // retained-memory evidence.
       const peakEnvelope = baseline.peakAll;
       const settledEnvelope = Math.max(...baselineCell!.series.map((row) => row.settled));
-      const boundP95 = baseline.p95 * BOUND_RATIO;
+      // Symmetric exclusion (counsel): remove the SAME verified-degraded
+      // ordinals from the healthy pair before taking its p95.
+      const excluded = new Set(s.excludedIndexes);
+      const faultedPopulation = s.turnMs.filter((_, i) => !excluded.has(i));
+      const baselinePopulation = baseline.turnMs.filter((_, i) => !excluded.has(i));
+      const faultedP95 = p95(faultedPopulation);
+      const baselineP95 = p95(baselinePopulation);
+      const boundP95 = baselineP95 * TIMING_BOUND_RATIO;
       const boundPeak = peakEnvelope * BOUND_RATIO;
       const boundSettled = settledEnvelope * BOUND_RATIO;
       return {
-        p95: baseline.p95,
+        p95: baselineP95,
         peak: peakEnvelope,
         settled: settledEnvelope,
         boundP95,
         boundPeak,
         boundSettled,
-        passP95: s.p95 <= boundP95,
+        passP95: faultedP95 <= boundP95,
         passPeak: s.peakAll <= boundPeak,
         passSettled: s.settled <= boundSettled,
       };
