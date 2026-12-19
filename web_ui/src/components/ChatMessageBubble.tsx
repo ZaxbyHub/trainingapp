@@ -264,7 +264,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(({
           {/* F4: non-blocking indicator when only keyword search was available. */}
           {message.retrievalDegraded && (
             <div role="status" aria-live="polite" className="chat-msg__degraded">
-              Retrieval is degraded — semantic search unavailable (showing keyword-only results).
+              Retrieval is degraded — semantic search unavailable{message.retrievalMode === 'keyword-only' ? ' (showing keyword-only results)' : ''}.
               {message.retrievalMode && <span data-testid="retrieval-mode"> Retrieval mode: {message.retrievalMode}.</span>}
               {message.retryAvailable && onRegenerate && (
                 <Button variant="ghost" size="sm" onClick={onRegenerate} aria-label="Retry retrieval" data-testid="retrieval-retry">

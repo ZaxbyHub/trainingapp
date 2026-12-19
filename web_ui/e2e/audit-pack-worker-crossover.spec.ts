@@ -122,6 +122,9 @@ interface TurnRecord {
   id: string;
   question: string;
   ms: number;
+  /** Committed JS heap sampled BEFORE the forced GC — the true per-turn peak. */
+  commitPreGc: number;
+  /** Committed JS heap sampled AFTER the forced GC — the settled value. */
   commit: number;
   abstained: boolean;
   degraded: boolean;
@@ -140,6 +143,9 @@ interface SeriesRecord {
   p95: number;
   peak: number;
   peakAll: number;
+  /** Max pre-GC committed heap across all turns — recorded as evidence of the
+   *  true high-water peak; the bounded memory statistic is the post-GC peak. */
+  peakPreGc: number;
   settled: number;
   steadyMs: number[];
   turnMs: number[];
@@ -418,9 +424,13 @@ async function ask(page: Page, question: string): Promise<TurnRecord> {
     mode = (await modeEl.count()) > 0 ? (await modeEl.innerText()).trim() : null;
     retry = (await message.getByTestId('retrieval-retry').count()) > 0;
   }
-  // GC before every heap sample: the bound is on the retained committed heap,
-  // not on GC timing noise.
-  return { id, question, ms, commit: await settledCommitBytes(page), abstained, degraded, mode, retry, codes, timeoutOutcome: degraded ? (ms >= 29_000 ? 'timeout' : 'error-reply') : 'none', requestId: evidence.requestId, disclosedMode: evidence.mode, totalMs: evidence.totalMs !== null && /^\d+(\.\d+)?$/.test(evidence.totalMs) ? Number(evidence.totalMs) : null };
+  // Sample the committed heap BEFORE the forced GC so the transient in-turn
+  // high-water peak is recorded (peakPreGc), then force GC for the settled value.
+  // The bounded memory statistic is the post-GC peak and settled value; the
+  // pre-GC maximum is evidence, not the gate.
+  const commitPreGc = await commitBytes(page);
+  if (!commitPreGc) throw new Error('no committed-heap sample available before GC');
+  return { id, question, ms, commitPreGc, commit: await settledCommitBytes(page), abstained, degraded, mode, retry, codes, timeoutOutcome: degraded ? (ms >= 29_000 ? 'timeout' : 'error-reply') : 'none', requestId: evidence.requestId, disclosedMode: evidence.mode, totalMs: evidence.totalMs !== null && /^\d+(\.\d+)?$/.test(evidence.totalMs) ? Number(evidence.totalMs) : null };
 }
 
 async function questionFor(page: Page, doc: DocFixture): Promise<TurnRecord> {
@@ -490,6 +500,7 @@ async function runSeries(page: Page, index: number, warm: boolean, fault: FaultM
     p95: p95(steady.map((t) => t.ms)),
     peak: Math.max(0, ...steady.map((t) => t.commit)),
     peakAll: Math.max(0, ...turns.map((t) => t.commit)),
+    peakPreGc: Math.max(0, ...turns.map((t) => t.commitPreGc)),
     settled: await settledCommitBytes(page),
     steadyMs: steady.map((t) => t.ms),
     turnMs: turns.map((t) => t.ms),
@@ -564,7 +575,7 @@ async function artifactMeta(page: Page, repoRoot: string): Promise<CrossoverArti
           sha256: createHash('sha256').update(await readFile(onnxPath)).digest('hex'),
         }
       : null,
-    peakCommitProxy: 'CDP Performance.getMetrics JSHeapTotalSize (renderer committed JS heap, excludes WASM/GPU memory): per-turn peak recorded, settled-after-GC value bounded at 110 percent of the paired baseline',
+    peakCommitProxy: 'CDP Performance.getMetrics JSHeapTotalSize (renderer committed JS heap, excludes WASM/GPU memory): per-turn pre-GC high-water peak recorded as evidence (peakPreGc); the bounded memory statistic is the post-GC peak and GC-settled value at 110 percent of the paired envelope; timing p95 bounded at 125 percent',
     generatedAt: new Date().toISOString(),
   };
   return metaCache.value;
@@ -588,15 +599,15 @@ async function readArtifact(path: string): Promise<CrossoverArtifact> {
 test.skip(({ browserName }) => browserName !== 'chromium', 'AC2 metrics (CDP Performance metrics) are measured on Chromium, the AC argv project');
 // Integration-lane opt-in (owner decision on PR #483 feedback K-05): default CI
 // deliberately does not stage the operator-acquired embedding weights, so the
-// ordinary suite must not collect a real-model acceptance run. The frozen check
-// argv sets TRAININGAPP_INTEGRATION_E2E=1; when it is set, missing assets are a
-// hard failure below, never a skip.
+// ordinary suite must not collect a real-model acceptance run. The AC2 integration
+// lane must set TRAININGAPP_INTEGRATION_E2E=1 (the frozen checkpoint argv does);
+// when it is set, missing assets are a hard failure below, never a skip.
 test.skip(process.env.TRAININGAPP_INTEGRATION_E2E !== '1', 'AC2 integration lane: set TRAININGAPP_INTEGRATION_E2E=1 with staged embedding assets');
 
 test.describe.configure({ timeout: 30 * 60_000 });
 
 for (const cell of CELLS) {
-  test(`${cellKey(cell)}: codes, disclosure, no alternating timeouts, Stop/reload recovery, 3x30-turn series within 110% of paired baseline`, async ({ page, baseURL }, testInfo: TestInfo) => {
+  test(`${cellKey(cell)}: codes, disclosure, no alternating timeouts, Stop/reload recovery, 3x30-turn series within 125% p95 / 110% peak-commit of paired baseline`, async ({ page, baseURL }, testInfo: TestInfo) => {
     const webRoot = resolve(testInfo.config.rootDir, '..');
     const repoRoot = resolve(webRoot, '..');
     const embeddingDir = resolve(webRoot, EMBEDDING_ASSET_DIR);
@@ -669,8 +680,10 @@ for (const cell of CELLS) {
       if (!controlFaulted?.degraded) failures.push('the faulted control did not degrade');
       if (!controlFaulted?.retry) failures.push('the degraded control offers no retry');
       if (!controlFaulted?.mode) failures.push('the degraded control does not name its mode');
-      // A degraded ABSTENTION is exercised on the empty library above; here the
-      // nonsense turn still returns keyword hits, so it is asserted for disclosure.
+      // Abstention is asserted on the empty-library degraded turn below (the
+      // genuine no-evidence surface). The populated control is asserted for
+      // disclosure, mode and retry; whether keyword retrieval returns hits for
+      // its token is not an abstention claim.
       if (!nonsenseTurn?.degraded) failures.push('the degraded nonsense turn is not disclosed');
       if (!nonsenseTurn?.retry) failures.push('the degraded nonsense turn offers no retry');
       if (!nonsenseTurn?.mode) failures.push('the degraded nonsense turn does not name its mode');
@@ -695,7 +708,9 @@ for (const cell of CELLS) {
     const control = await ask(page, CONTROL_QUESTION);
 
     // ---- 5. Stop recovery under a fault ------------------------------------
-    await setPlan(page, 'error-reply', 1);
+    // Only a faulted cell injects the fault here; a healthy cell exercises Stop
+    // recovery with its worker still healthy (no fault contradicts the cell state).
+    if (faulted) await setPlan(page, 'error-reply', 1);
     // Hold the generation explicitly (poll a flag) instead of hanging the route
     // forever: a hung route races the provider's own first-byte timeout, which
     // removes Stop before the click. The hold is released after Stop.
@@ -789,12 +804,11 @@ for (const cell of CELLS) {
     const pairedBaseline = series.map((s, index) => {
       const baseline = baselineCell?.series[index];
       if (!baseline) return null;
-      // Predeclared paired rule: the per-turn peak is bounded against the
-      // healthy cell's upper envelope (max over its three paired series), so a
-      // single noisy sample cannot decide a 10 percent question; the
-      // GC-settled value is bounded per series as supplementary
-      // retained-memory evidence.
-      const peakEnvelope = baseline.peakAll;
+      // Predeclared paired rule: both the per-turn peak and the GC-settled value
+      // are bounded against the healthy cell's upper envelope (max over its three
+      // paired series), so a single noisy sample cannot decide a 10 percent
+      // question. The two bounds use the same max-over-three rule.
+      const peakEnvelope = Math.max(...baselineCell!.series.map((row) => row.peakAll));
       const settledEnvelope = Math.max(...baselineCell!.series.map((row) => row.settled));
       // Symmetric exclusion (counsel): remove the SAME verified-degraded
       // ordinals from the healthy pair before taking its p95.
