@@ -566,10 +566,12 @@ for (const cell of CELLS) {
     const embeddingDir = resolve(webRoot, EMBEDDING_ASSET_DIR);
     // Hard failure, never a skip: the AC forbids treating a missing dependency
     // as the expected failure.
-    expect(
-      existsSync(embeddingDir),
-      `staged browser embedding assets are required for a real worker at ${embeddingDir} (gitignored; provision them in the integration lane)`,
-    ).toBe(true);
+    const embeddingOnnx = resolve(embeddingDir, 'snowflake-arctic-embed-m-v1.5/onnx/model_quantized.onnx');
+    const embeddingConfig = resolve(embeddingDir, 'snowflake-arctic-embed-m-v1.5/config.json');
+    // Fail closed on incomplete staging: a directory that exists but has no weights
+    // must never pass as provisioned.
+    expect(existsSync(embeddingOnnx), `staged embedding weights are required at ${embeddingOnnx} (gitignored; provision them in the integration lane)`).toBe(true);
+    expect(existsSync(embeddingConfig), `staged embedding config is required at ${embeddingConfig}`).toBe(true);
 
     const started = Date.now();
     const failures: string[] = [];
@@ -663,7 +665,8 @@ for (const cell of CELLS) {
     // removes Stop before the click. The hold is released after Stop.
     let held = true;
     await page.route('**/probe/v1/**', async (route) => {
-      while (held) await new Promise((settle) => setTimeout(settle, 250));
+      const holdDeadline = Date.now() + 120_000;
+      while (held && Date.now() < holdDeadline) await new Promise((settle) => setTimeout(settle, 250));
       await route
         .fulfill({
           status: 200,
@@ -753,7 +756,7 @@ for (const cell of CELLS) {
       // single noisy sample cannot decide a 10 percent question; the
       // GC-settled value is bounded per series as supplementary
       // retained-memory evidence.
-      const peakEnvelope = Math.max(...baselineCell!.series.map((row) => row.peakAll));
+      const peakEnvelope = baseline.peakAll;
       const settledEnvelope = Math.max(...baselineCell!.series.map((row) => row.settled));
       const boundP95 = baseline.p95 * BOUND_RATIO;
       const boundPeak = peakEnvelope * BOUND_RATIO;
