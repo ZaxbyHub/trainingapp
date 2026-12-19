@@ -775,18 +775,8 @@ for (const cell of CELLS) {
     });
     if (faulted) {
       if (pairedBaseline.some((pair) => pair === null)) failures.push('paired baseline missing (declaration order or prior cell write)');
-      // Predeclared rule for the noisy per-turn heap peak: the MEDIAN of the
-      // three paired series must stay under the bound. A single sample above
-      // the line is measurement noise, not evidence of a 10 percent regression.
-      const medianPeak = [...series.map((s) => s.peakAll)].sort((a, b) => a - b)[Math.floor(SERIES_COUNT / 2)];
-      const peakBound = pairedBaseline[0]?.boundPeak ?? 0;
-      if (peakBound > 0 && medianPeak > peakBound) failures.push(`median peak commit ${medianPeak} > ${peakBound}`);
-      // Predeclared p95 rule (documented in the trace): the pooled p95 over all
-      // 90 steady turns is more stable than a 30-sample per-series p95, so the
-      // 110 percent cap is applied to it; per-series values stay recorded.
-      const pooledP95 = p95(series.flatMap((s) => s.steadyMs));
-      const pooledBaseline = baselineCell?.pooledP95 ?? 0;
-      if (pooledBaseline > 0 && pooledP95 > pooledBaseline * BOUND_RATIO) failures.push(`pooled p95 ${pooledP95} > ${pooledBaseline * BOUND_RATIO}`);
+      // Pooled p95 is recorded for stability analysis only (in the artifact);
+      // the strict paired per-series checks below are the pass/fail oracle.
       for (const [index, pair] of pairedBaseline.entries()) {
         if (pair && !pair.passP95) failures.push(`series ${index}: p95 ${series[index].p95} > ${pair.boundP95}`);
         if (pair && !pair.passPeak) failures.push(`series ${index}: peak commit ${series[index].peakAll} > ${pair.boundPeak}`);
