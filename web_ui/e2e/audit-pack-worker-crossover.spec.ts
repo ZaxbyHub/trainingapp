@@ -389,7 +389,9 @@ async function ask(page: Page, question: string): Promise<TurnRecord> {
     mode = (await modeEl.count()) > 0 ? (await modeEl.innerText()).trim() : null;
     retry = (await message.getByTestId('retrieval-retry').count()) > 0;
   }
-  return { id, question, ms, commit: await commitBytes(page), abstained, degraded, mode, retry, codes, timeoutOutcome: degraded ? (ms >= 29_000 ? 'timeout' : 'error-reply') : 'none', requestId: evidence.requestId, disclosedMode: evidence.mode, totalMs: evidence.totalMs !== null && /^\d+(\.\d+)?$/.test(evidence.totalMs) ? Number(evidence.totalMs) : null };
+  // GC before every heap sample: the bound is on the retained committed heap,
+  // not on GC timing noise.
+  return { id, question, ms, commit: await settledCommitBytes(page), abstained, degraded, mode, retry, codes, timeoutOutcome: degraded ? (ms >= 29_000 ? 'timeout' : 'error-reply') : 'none', requestId: evidence.requestId, disclosedMode: evidence.mode, totalMs: evidence.totalMs !== null && /^\d+(\.\d+)?$/.test(evidence.totalMs) ? Number(evidence.totalMs) : null };
 }
 
 async function questionFor(page: Page, doc: DocFixture): Promise<TurnRecord> {
@@ -548,6 +550,12 @@ async function readArtifact(path: string): Promise<CrossoverArtifact> {
 // ---------------------------------------------------------------------------
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'AC2 metrics (CDP Performance metrics) are measured on Chromium, the AC argv project');
+// Integration-lane opt-in (owner decision on PR #483 feedback K-05): default CI
+// deliberately does not stage the operator-acquired embedding weights, so the
+// ordinary suite must not collect a real-model acceptance run. The frozen check
+// argv sets TRAININGAPP_INTEGRATION_E2E=1; when it is set, missing assets are a
+// hard failure below, never a skip.
+test.skip(process.env.TRAININGAPP_INTEGRATION_E2E !== '1', 'AC2 integration lane: set TRAININGAPP_INTEGRATION_E2E=1 with staged embedding assets');
 
 test.describe.configure({ timeout: 30 * 60_000 });
 
@@ -745,7 +753,7 @@ for (const cell of CELLS) {
       // single noisy sample cannot decide a 10 percent question; the
       // GC-settled value is bounded per series as supplementary
       // retained-memory evidence.
-      const peakEnvelope = Math.max(...baselineCell!.series.map((row) => row.peak));
+      const peakEnvelope = Math.max(...baselineCell!.series.map((row) => row.peakAll));
       const settledEnvelope = Math.max(...baselineCell!.series.map((row) => row.settled));
       const boundP95 = baseline.p95 * BOUND_RATIO;
       const boundPeak = peakEnvelope * BOUND_RATIO;
@@ -758,7 +766,7 @@ for (const cell of CELLS) {
         boundPeak,
         boundSettled,
         passP95: s.p95 <= boundP95,
-        passPeak: s.peak <= boundPeak,
+        passPeak: s.peakAll <= boundPeak,
         passSettled: s.settled <= boundSettled,
       };
     });
@@ -777,6 +785,8 @@ for (const cell of CELLS) {
       const pooledBaseline = baselineCell?.pooledP95 ?? 0;
       if (pooledBaseline > 0 && pooledP95 > pooledBaseline * BOUND_RATIO) failures.push(`pooled p95 ${pooledP95} > ${pooledBaseline * BOUND_RATIO}`);
       for (const [index, pair] of pairedBaseline.entries()) {
+        if (pair && !pair.passP95) failures.push(`series ${index}: p95 ${series[index].p95} > ${pair.boundP95}`);
+        if (pair && !pair.passPeak) failures.push(`series ${index}: peak commit ${series[index].peakAll} > ${pair.boundPeak}`);
         if (pair && !pair.passSettled) failures.push(`series ${index}: settled commit ${series[index].settled} > ${pair.boundSettled}`);
       }
     }
