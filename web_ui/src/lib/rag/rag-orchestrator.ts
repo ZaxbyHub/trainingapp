@@ -265,6 +265,16 @@ export type RAGEvent =
         abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
         /** True when retrieval ran keyword-only (semantic search unavailable) (F4). */
         retrievalDegraded?: boolean;
+        /** #440: the retrieval mode that ACTUALLY ran for this answer. */
+        retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only' | 'unavailable';
+        /** #440: first degradation cause for this answer (null when healthy). */
+        degradationCause?: RetrievalDegradationCause | null;
+        /** #440: true iff degraded (the preserved question can be retried). */
+        retryAvailable?: boolean;
+        /** #440: bounded synthetic per-answer request id. */
+        requestId?: string;
+        /** #440: per-stage readiness and timing evidence. */
+        stageTimings?: RetrievalStageTimings;
         /** Number of context chunks dropped to fit the token budget (F11). */
         contextTrimmed?: number;
         /** Issue #365 (WI4): present when the question was routed through the
@@ -281,6 +291,41 @@ export type RAGEvent =
  * Stages where errors can occur in the RAG pipeline.
  */
 type RAGStage = 'embedding' | 'vector_search' | 'keyword_search' | 'rrf_fusion' | 'reranking' | 'context' | 'generation';
+
+/** #440: the four distinct reasons browser retrieval can degrade. */
+export type RetrievalDegradationCause =
+  | 'embedding-unavailable'
+  | 'embedding-encode-failed'
+  | 'vector-index-not-ready'
+  | 'vector-search-failed';
+
+/** #440: per-stage readiness and timing. */
+export interface StageTiming {
+  ms: number;
+  status: 'ran' | 'skipped' | 'failed';
+}
+
+export interface RetrievalStageTimings {
+  embedding: StageTiming;
+  vectorSearch: StageTiming;
+  keywordSearch: StageTiming;
+  fusion: StageTiming;
+  rerank: StageTiming;
+  generation: StageTiming;
+  total: number;
+}
+
+/** #440: the finite total is the sum of the stage times. */
+function finishStageTimings(timings: RetrievalStageTimings): RetrievalStageTimings {
+  const total =
+    timings.embedding.ms +
+    timings.vectorSearch.ms +
+    timings.keywordSearch.ms +
+    timings.fusion.ms +
+    timings.rerank.ms +
+    timings.generation.ms;
+  return { ...timings, total };
+}
 
 /**
  * Default system prompt. Issue #40 RC1/RC2: enriched beyond the bare citation
@@ -317,6 +362,9 @@ const QUERY_INSTRUCTION = 'Represent this sentence for searching relevant passag
  */
 const MIN_CROSS_SCORE = 0.2;
 const MIN_RRF_SCORE = 0.005;
+
+/** #440: bounded synthetic per-answer request ids. */
+let requestCounter = 0;
 
 /**
  * Cosine-similarity floor applied to VECTOR hits in the degraded no-reranker
@@ -466,6 +514,19 @@ export class RAGOrchestrator {
     // True when semantic/vector search was unavailable for any reason; surfaces
     // as a non-blocking "retrieval degraded" indicator in the UI (F4).
     let retrievalDegraded = false;
+    let degradationCause: RetrievalDegradationCause | null = null;
+    let vectorSearchSucceeded = false;
+    let keywordSearchSucceeded = false;
+    const requestId = `r${(requestCounter += 1)}`;
+    const stageTimings: RetrievalStageTimings = {
+      embedding: { ms: 0, status: 'skipped' },
+      vectorSearch: { ms: 0, status: 'skipped' },
+      keywordSearch: { ms: 0, status: 'skipped' },
+      fusion: { ms: 0, status: 'skipped' },
+      rerank: { ms: 0, status: 'skipped' },
+      generation: { ms: 0, status: 'skipped' },
+      total: 0,
+    };
 
     // Issue #40 RC3: rewrite a pronoun-heavy / short / continuation follow-up
     // into a self-contained retrieval query using the conversation history.
@@ -489,11 +550,13 @@ export class RAGOrchestrator {
     // un-prefixed — only the query side changes, F8).
     let queryEmbedding: EmbeddingVector | null = null;
     if (semanticAvailable) {
+      const embeddingStarted = Date.now();
       try {
         const embeddingResult = await this.embeddingService.encodeWithMetadata(
           QUERY_INSTRUCTION + retrievalQuery
         );
         queryEmbedding = embeddingResult.vector;
+        stageTimings.embedding = { ms: Date.now() - embeddingStarted, status: 'ran' };
       } catch (err) {
         // Embedding failed at runtime even though the gate passed. Degrade
         // rather than abort the whole query (F4), and mark the SESSION
@@ -502,6 +565,8 @@ export class RAGOrchestrator {
         console.error('[RAGOrchestrator] Query embedding failed, degrading to keyword-only:', err);
         queryEmbedding = null;
         retrievalDegraded = true;
+        degradationCause ??= 'embedding-encode-failed';
+        stageTimings.embedding = { ms: Date.now() - embeddingStarted, status: 'failed' };
         setKeywordOnly(err instanceof Error ? err.message : 'Query embedding failed');
       }
     } else {
@@ -517,6 +582,7 @@ export class RAGOrchestrator {
       // line; the transition gate above keeps the warn once-per-session.
       setKeywordOnly(getLastEmbeddingInitFailure() ?? 'Embedding service unavailable');
       retrievalDegraded = true;
+      degradationCause ??= 'embedding-unavailable';
     }
 
     // Stage 2 & 3: Search both indexes. Vector search is gated on having a
@@ -525,12 +591,17 @@ export class RAGOrchestrator {
     let vectorResults: SearchResult[] = [];
 
     if (queryEmbedding !== null) {
+      const vectorStarted = Date.now();
       try {
         if (this.vectorIndex.isReady()) {
           vectorResults = await this.vectorIndex.search(queryEmbedding, { k: fetchK });
+          vectorSearchSucceeded = true;
+          stageTimings.vectorSearch = { ms: Date.now() - vectorStarted, status: 'ran' };
         } else {
           console.warn('[RAGOrchestrator] VectorIndex not ready, skipping vector search');
           retrievalDegraded = true;
+          degradationCause ??= 'vector-index-not-ready';
+          stageTimings.vectorSearch = { ms: Date.now() - vectorStarted, status: 'skipped' };
         }
       } catch (err) {
         console.error('[RAGOrchestrator] Vector search failed:', err);
@@ -542,15 +613,20 @@ export class RAGOrchestrator {
           },
         };
         retrievalDegraded = true;
+        degradationCause ??= 'vector-search-failed';
+        stageTimings.vectorSearch = { ms: Date.now() - vectorStarted, status: 'failed' };
       }
     }
 
     let keywordResults: SearchResult[] = [];
+    const keywordStarted = Date.now();
     try {
       if (this.keywordIndex.isReady()) {
         // Issue #40 RC3: search on the contextualized query so pronoun-heavy
         // follow-ups carry topical signal into FlexSearch.
         keywordResults = this.keywordIndex.search(retrievalQuery, { limit: fetchK });
+        keywordSearchSucceeded = true;
+        stageTimings.keywordSearch = { ms: Date.now() - keywordStarted, status: 'ran' };
       } else {
         console.warn('[RAGOrchestrator] KeywordIndex not ready, skipping keyword search');
       }
@@ -563,6 +639,7 @@ export class RAGOrchestrator {
           message: err instanceof Error ? err.message : 'Keyword search failed',
         },
       };
+      stageTimings.keywordSearch = { ms: Date.now() - keywordStarted, status: 'failed' };
     }
 
     // Stage 4: RRF fusion (harmless with a single non-empty list; no special-case).
@@ -588,6 +665,8 @@ export class RAGOrchestrator {
       }
     }
 
+    const fusionStarted = Date.now();
+    let fusionStatus: StageTiming['status'] = 'skipped';
     try {
       if (vectorResults.length > 0 || keywordResults.length > 0) {
         // #35-B2: RRF dedups only exact identity keys; overlapping adjacent
@@ -596,11 +675,13 @@ export class RAGOrchestrator {
         // candidates HERE — the single choke point before the `retrieved`
         // event, rerank, and the top-K slice fallbacks.
         fusedResults = dedupeNearDuplicates(rrfFuse([vectorResults, keywordResults], 60));
+        fusionStatus = 'ran';
       } else {
         fusedResults = [];
       }
     } catch (err) {
       console.error('[RAGOrchestrator] RRF fusion failed:', err);
+      fusionStatus = 'failed';
       yield {
         type: 'error',
         data: {
@@ -609,6 +690,8 @@ export class RAGOrchestrator {
         },
       };
     }
+
+    stageTimings.fusion = { ms: Date.now() - fusionStarted, status: fusionStatus };
 
     yield {
       type: 'retrieved',
@@ -619,6 +702,7 @@ export class RAGOrchestrator {
     // so the relevance floor is applied on the correct score scale (F3).
     let didRerank = false;
     if (doRerank && fusedResults.length > 0) {
+      const rerankStarted = Date.now();
       try {
         if (this.rerankerService.isReady() && this.rerankerService.canRerank(fusedResults.length)) {
           yield { type: 'reranking', data: { count: fusedResults.length } };
@@ -630,8 +714,10 @@ export class RAGOrchestrator {
           yield { type: 'reranked', data: { results: rerankedResults } };
           contextChunks = rerankedResults;
           didRerank = true;
+          stageTimings.rerank = { ms: Date.now() - rerankStarted, status: 'ran' };
         } else {
           contextChunks = fusedResults.slice(0, topK);
+          stageTimings.rerank = { ms: Date.now() - rerankStarted, status: 'skipped' };
         }
       } catch (err) {
         console.error('[RAGOrchestrator] Reranking failed, using fused results:', err);
@@ -643,6 +729,7 @@ export class RAGOrchestrator {
           },
         };
         contextChunks = fusedResults.slice(0, topK);
+        stageTimings.rerank = { ms: Date.now() - rerankStarted, status: 'failed' };
       }
     } else {
       contextChunks = fusedResults.slice(0, topK);
@@ -739,6 +826,11 @@ export class RAGOrchestrator {
               ? 'retrieval_degraded'
               : 'insufficient_evidence',
           retrievalDegraded,
+          retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : keywordSearchSucceeded ? 'keyword-only' : 'unavailable',
+          degradationCause,
+          retryAvailable: retrievalDegraded,
+          requestId,
+          stageTimings: finishStageTimings(stageTimings),
           contextTrimmed: droppedForBudget > 0 ? droppedForBudget : undefined,
         },
       };
@@ -780,6 +872,7 @@ export class RAGOrchestrator {
     // presets/LLMGenerateOptions never cross the orchestrator→service boundary
     // and the anti-repetition fix is a silent no-op.
     const generateOptions = { maxTokens, temperature, topP, repeatPenalty, frequencyPenalty, presencePenalty, signal };
+    const generationStarted = Date.now();
     try {
       if (streamTokens) {
         for await (const token of this.llmService.generate(contextMessages, generateOptions)) {
@@ -804,6 +897,7 @@ export class RAGOrchestrator {
       };
       return;
     }
+    stageTimings.generation = { ms: Date.now() - generationStarted, status: 'ran' };
 
     // Stage 9: Yield final complete event. `chunks` is the exact contextChunks
     // array passed to buildContext, in order — the model's [1],[2] citations map
@@ -831,6 +925,11 @@ export class RAGOrchestrator {
         grounding,
         learn,
         retrievalDegraded,
+        retrievalMode: vectorSearchSucceeded ? (keywordSearchSucceeded ? 'hybrid' : 'vector-only') : keywordSearchSucceeded ? 'keyword-only' : 'unavailable',
+        degradationCause,
+        retryAvailable: retrievalDegraded,
+        requestId,
+        stageTimings: finishStageTimings(stageTimings),
         contextTrimmed: droppedForBudget > 0 ? droppedForBudget : undefined,
       },
     };
