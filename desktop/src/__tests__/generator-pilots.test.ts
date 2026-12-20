@@ -233,6 +233,97 @@ describe('desktop generator pilots (#462)', () => {
     await engine.shutdown();
   });
 
+  it.each([
+    { free: 10, floor: 6, layers: 12 },
+    { free: 12, floor: 6, layers: 12 },
+    { free: 13, floor: 6, layers: 24 },
+    { free: 15, floor: 6, layers: 'max' },
+    { free: 14, floor: 10, layers: 12 },
+  ])('bounds medical offload at $free GiB with a $floor GiB floor', async ({free, floor, layers}) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'medical-layers-'));
+    roots.push(root);
+    const medical = path.join(root, 'medical.gguf');
+    fs.writeFileSync(medical, 'fixture');
+    const llamaFactory = vi.fn().mockResolvedValue({
+      pilot: 'quality', dispose: async () => {}, generate: vi.fn(),
+    });
+    const engine = new LlamaEngine({
+      models: { medical }, vulkan: true, profileThresholdGb: floor,
+      freeMemBytes: () => free * 1024 ** 3, llamaFactory,
+    });
+    await engine.startMedical('study');
+    expect(llamaFactory.mock.calls[0]?.[0]).toMatchObject({backend: 'vulkan', gpuLayers: layers});
+    expect(llamaFactory.mock.calls[0]?.[0]).not.toHaveProperty('ignoreMemorySafetyChecks');
+    await engine.shutdown();
+  });
+
+  it.each(['fast', 'quality'] as const)('reclaims Vulkan %s before measuring cold MedGemma headroom', async profile => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'medical-swap-'));
+    roots.push(root);
+    const chat = path.join(root, 'chat.gguf');
+    const medical = path.join(root, 'medical.gguf');
+    for (const file of [chat, medical]) fs.writeFileSync(file, 'fixture');
+    const events: string[] = [];
+    let free = 8;
+    const engine = new LlamaEngine({
+      profile, models: { [profile]: chat, medical }, vulkan: true,
+      freeMemBytes: () => free * 1024 ** 3,
+      llamaFactory: async ({ modelPath, backend, gpuLayers }) => {
+        expect(backend).toBe('vulkan');
+        const study = modelPath === medical;
+        expect(gpuLayers).toBe(study ? 12 : 'max');
+        events.push(study ? 'medical' : 'chat');
+        if (study) free = 7;
+        return {
+          ...(study ? { pilot: 'quality' as const } : {}),
+          generate: async () => ({ answer: 'ok', cancelled: false }),
+          dispose: async () => {
+            await Promise.resolve();
+            events.push(study ? 'end' : 'released');
+            free = 11;
+          },
+        };
+      },
+    });
+    await engine.query('Hello');
+    await engine.startMedical('study');
+    expect(events).toEqual(['chat', 'released', 'medical']);
+    await engine.endMedical('study');
+    await engine.query('Hello');
+    expect(events).toEqual(['chat', 'released', 'medical', 'end', 'chat']);
+    await engine.shutdown();
+  });
+
+  it.each(['low', 'revoked', 'missing'] as const)('rejects a %s medical swap and keeps Chat usable', async scenario => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-swap-'));
+    roots.push(root);
+    const fast = path.join(root, 'chat.gguf');
+    const medical = path.join(root, 'medical.gguf');
+    fs.writeFileSync(fast, 'fixture');
+    if (scenario !== 'missing') fs.writeFileSync(medical, 'fixture');
+    let free = 8;
+    const dispose = vi.fn(async () => {
+      if (scenario === 'revoked') {
+        free = 12;
+        engine.setProfileOverride('fast');
+      }
+    });
+    const llamaFactory = vi.fn(async () => ({ dispose, generate: async () => ({answer: 'ok', cancelled: false}) }));
+    const engine = new LlamaEngine({
+      profile: 'fast', models: { fast, medical }, vulkan: false, llamaFactory,
+      freeMemBytes: () => free * 1024 ** 3,
+    });
+    await engine.query('Hello');
+    await expect(engine.startMedical('study')).rejects.toThrow(
+      scenario === 'missing' ? /not installed/ : scenario === 'low' ? /Insufficient/ : /agreement/);
+    expect(engine.isMedicalActive('study')).toBe(false);
+    expect(llamaFactory).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledTimes(scenario === 'missing' ? 0 : 1);
+    expect(engine.residentLoadStatus().state).toBe(scenario === 'missing' ? 'ready' : 'idle');
+    expect((await engine.query('Hello')).answer).toBe('ok');
+    await engine.shutdown();
+  });
+
   it('invalidates a failed medical swap and reloads Chat after releasing the resident model', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swap-'));
     roots.push(root);

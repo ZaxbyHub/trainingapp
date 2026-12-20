@@ -2,6 +2,9 @@
 // packaged-smoke.mjs — packaged-boot CI smoke (issue #133 AC7, cf. #131 item 2;
 // CDP driver closes the #135 Playwright-launch handshake flake).
 //
+// Optional step 9 (--real-assets) probes installed BGE and all three generators.
+// See docs/releases/internal-three-model-test.md for build pins and --cpu.
+//
 // Boots the PACKAGED app (desktop-release/win-unpacked/TrainingApp.exe —
 // produced moments earlier by the fixture build in the same job, or passed
 // explicitly via TRAININGAPP_SMOKE_EXE) and asserts the first-run ladder
@@ -133,7 +136,8 @@ export function parseDriver(args) {
   if (idx !== -1) return idx + 1 < args.length ? args[idx + 1] : '';
   const eq = args.find((a) => a.startsWith('--driver='));
   if (eq !== undefined) return eq.slice('--driver='.length);
-  return 'playwright';
+  // Packaged builds disable the Node inspector used by _electron.launch.
+  return args.includes('--real-assets') ? 'cdp' : 'playwright';
 }
 
 /** The one parser the CDP boot and the selftest both run. */
@@ -196,7 +200,7 @@ export const withTimeout = (promise, ms, label) => {
 
 /** The ONLY site that touches a playwright evaluate handle (AC2): the bound
  *  carries its own timeout on this line. */
-export const boundEvaluate = (inner, fn, label, ms) => withTimeout(inner.evaluate(fn), ms, label);
+export const boundEvaluate = (inner, fn, label, ms, arg) => withTimeout(inner.evaluate(fn, arg), ms, label);
 
 // ---- run state + summary (AC4) ---------------------------------------------
 
@@ -524,14 +528,18 @@ export function evaluateGpuProbeSmokeRecord(record, { requireVulkan = false } = 
 // module-level process.env read let a programmatic caller inject it and still
 // get the legacy non-strict leg (review finding compatibility-delivery-002).
 
-const appEnv = (storePath, packsDir) => ({
-  ...process.env,
+export const appEnv = (storePath, packsDir, realAssets = false, parent = process.env) => ({
+  // Ignore inherited model, store, engine and dev overrides during installed QA.
+  ...(realAssets ? Object.fromEntries(Object.entries(parent)
+    .filter(([key]) => !/^(TRAININGAPP_|ELECTRON_START_URL$|ELECTRON_RUN_AS_NODE$|NODE_OPTIONS$)/i.test(key))) : parent),
   // Route the main process's console (degradation lines etc.) to stderr —
   // a packaged GUI app otherwise has NO stdout and CI-only stalls are
   // invisible. Proven safe for firstWindow locally.
   ELECTRON_ENABLE_LOGGING: '1',
-  TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
-  TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
+  ...(!realAssets && {
+    TRAININGAPP_DESKTOP_EMBEDDER: 'hash',
+    TRAININGAPP_PACKS_EMBEDDING_MODEL_ID: 'hash',
+  }),
   TRAININGAPP_DESKTOP_STORE_PATH: storePath,
   TRAININGAPP_DESKTOP_PACKS_DIR: packsDir,
   // issue #276 G3b: run one device-only GPU probe through the utilityProcess
@@ -554,7 +562,7 @@ async function bootPlaywright(ctx) {
     // operator's real %APPDATA%/TrainingApp userData (PRR-013).
     args: ['--disable-gpu', `--user-data-dir=${userDataDir}`],
     timeout: 300_000,
-    env: appEnv(storePath, packsDir),
+    env: appEnv(storePath, packsDir, ctx.realAssets),
   });
   // Register for reaping too (review PRR-005 note: Playwright's own exit
   // killer already reaps on harness exit; this keeps watchdog/signal parity).
@@ -565,7 +573,7 @@ async function bootPlaywright(ctx) {
   await win.waitForLoadState('domcontentloaded');
   const session = { closeAttempted: false };
   return {
-    run: (fn) => boundEvaluate(win, fn, 'ladder evaluate', EVAL_BOUND_LADDER_MS),
+    run: (fn, arg) => boundEvaluate(win, fn, 'ladder evaluate', EVAL_BOUND_LADDER_MS, arg),
     close: async () => {
       if (session.closeAttempted) return;
       session.closeAttempted = true;
@@ -585,7 +593,7 @@ async function bootCdp(ctx) {
     // own DevTools line, never guessed, so the attach is bound to this child's
     // endpoint.
     child = spawn(exe, ['--remote-debugging-port=0', '--disable-gpu', `--user-data-dir=${userDataDir}`], {
-      env: appEnv(storePath, packsDir),
+      env: appEnv(storePath, packsDir, ctx.realAssets),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
@@ -741,7 +749,7 @@ async function bootCdp(ctx) {
     await page.waitForLoadState('domcontentloaded');
     const session = { closeAttempted: false };
     return {
-      run: (fn) => boundEvaluate(page, fn, 'ladder evaluate', EVAL_BOUND_LADDER_MS),
+      run: (fn, arg) => boundEvaluate(page, fn, 'ladder evaluate', EVAL_BOUND_LADDER_MS, arg),
       close: () => closeCdpSession({
         session, child, alive, browser, page, kill,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -811,6 +819,10 @@ export async function main(argv, env, io) {
   }
 
   // ---- packaged exe resolution --------------------------------------------
+  const realAssets = argv.includes('--real-assets');
+  const cpu = argv.includes('--cpu');
+  const vulkan = argv.includes('--vulkan');
+  const repeatSwap = argv.includes('--repeat-swap');
   const exeEnv = env.TRAININGAPP_SMOKE_EXE;
   const explicitExe = exeEnv !== undefined && exeEnv.length > 0;
   const exe = explicitExe ? path.resolve(exeEnv) : path.join(desktopDir, 'desktop-release', 'win-unpacked', 'TrainingApp.exe');
@@ -832,9 +844,15 @@ export async function main(argv, env, io) {
   let watchdog = null;
   let signals = null;
 
+  let real, expected, receipt;
   const final = (code, line) => {
     if (watchdog) watchdog.disarm();
     if (signals) signals.dispose();
+    if (realAssets) {
+      log('SMOKE: real-assets ' + JSON.stringify({
+        ...receipt, driver, cpu, vulkan, passed: code === 0, failures: state.failures,
+      }));
+    }
     emitAttachSummary(log, state);
     log(line);
     removeWs();
@@ -852,7 +870,18 @@ export async function main(argv, env, io) {
   // local reuse of an old win-unpacked. SKIPPED when TRAININGAPP_SMOKE_EXE is
   // set explicitly: the operator asserts the path (and the check harness may
   // point a worktree-executed script at an exe built in another checkout).
-  if (!explicitExe) {
+  if (realAssets) {
+    try {
+      if (cpu && vulkan) throw Error('Choose either --cpu or --vulkan');
+      if (!explicitExe) throw Error('Real assets require TRAININGAPP_SMOKE_EXE');
+      real = await import('./real-assets-smoke.mjs');
+      expected = await real.inspectBuild(exe, env.TRAININGAPP_SMOKE_BUILD_SHA256);
+      log('SMOKE: verified real build ' + expected.build);
+    } catch (err) {
+      final(1, 'SMOKE: FAIL - ' + redact(err.message));
+      return;
+    }
+  } else if (!explicitExe) {
     const newestSource = (dirs) => {
       let newest = null;
       const walk = (dir) => {
@@ -947,10 +976,10 @@ export async function main(argv, env, io) {
 
   const boot = async (capture, bootTag) => {
     state.bootTag = bootTag;
-    log(`SMOKE: booting packaged exe (driver=${driver}, exe ${exe}, hash embedder, isolated store ${storePath})`);
+    log(`SMOKE: booting packaged exe (driver=${driver}, exe ${exe}, ${realAssets ? 'packaged' : 'hash'} embedder, isolated store ${storePath})`);
     return driver === 'cdp'
-      ? bootCdp({ exe, userDataDir, storePath, packsDir, capture, captures, state, io, watchdog, signals, log, cleanup: removeWs })
-      : bootPlaywright({ exe, userDataDir, storePath, packsDir, capture, log, state });
+      ? bootCdp({ realAssets, exe, userDataDir, storePath, packsDir, capture, captures, state, io, watchdog, signals, log, cleanup: removeWs })
+      : bootPlaywright({ realAssets, exe, userDataDir, storePath, packsDir, capture, log, state });
   };
 
   let session;
@@ -1118,6 +1147,26 @@ export async function main(argv, env, io) {
       ? 'GPU probe selected vulkan (strict) and /status/models gpu.backend is vulkan'
       : 'GPU probe utilityProcess child posted a structured report and exited 0', gpuOk, gpuDetail);
 
+    if (realAssets && !state.failures.length) {
+      try {
+        if (!requiredIds.includes('bundled-min')) throw Error('Missing required starter pack');
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(storePath, { readOnly: true });
+        let index;
+        try {
+          index = db.prepare("SELECT value FROM meta WHERE key='embedding_model_id'").get()?.value;
+        } finally { db.close(); }
+        receipt = { ...expected, index };
+        if (index !== expected.models.embedding.id) throw Error('Installed index does not match BGE');
+        Object.assign(receipt, await session.run(real.exerciseModels, { cpu, vulkan }));
+        if (!receipt.turns) throw Error('Missing real inference observations');
+        if (repeatSwap && !receipt.blocked) {
+          receipt.reverse = await session.run(real.exerciseModels, { cpu, vulkan, fromQuality: true });
+        }
+      } catch (err) {
+        check(9, 'installed inference', false, redact(err.message));
+      }
+    }
     await session.close();
 
     // 6. relaunch fresh on the SAME store: the wizard must stay completed.
@@ -1135,6 +1184,19 @@ export async function main(argv, env, io) {
       }
       check(6, 'completion persists across relaunch (needed === false)', next?.needed === false, `needed=${String(next?.needed)}`);
       await relaunch.close();
+      if (receipt?.turns) {
+        receipt.relaunched = next?.needed === false;
+        try {
+          real.validateReceipt(receipt, expected);
+          if (repeatSwap) {
+            real.validateReceipt({ ...expected, index: receipt.index, relaunched: receipt.relaunched,
+              ...receipt.reverse }, expected, true);
+          }
+          check(9, 'installed inference', true);
+        } catch (err) {
+          check(9, 'installed inference', false, redact(err.message));
+        }
+      }
     } catch (err) {
       await relaunch?.close().catch(() => {});
       // Round-1 gap: the relaunch catch dumped nothing, so the runner log for
