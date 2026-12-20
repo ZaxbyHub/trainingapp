@@ -33,14 +33,14 @@ sqlite-vec==0.1.9
 llama-cpp-python>=0.3.38,<1.0.0
 
 # Web server (for API mode)
-fastapi>=0.162.5,<1.0.0
+fastapi>=0.168.1,<1.0.0
 uvicorn>=0.27.0,<1.0.0
 sse-starlette>=3.5.1,<4.0.0  # required: /ask/stream route is gated on HAS_SSE
 PyYAML>=6.0.4,<7.0  # contracts route-drift check in contracts/tests/run_conformance.py
 python-jose[cryptography]>=3.5.0,<4.0.0  # JWT authentication
 cryptography>=50.0.2  # ed25519 pack-signature verification (C8); direct import in pack_extract.py
 pydantic-settings>=2.0.0,<3.0.0  # Pydantic v2 settings management
-python-multipart>=0.0.32  # FastAPI form data parsing
+python-multipart>=0.0.34  # FastAPI form data parsing
 
 # GUI
 customtkinter>=6.0.0,<7.0.0
