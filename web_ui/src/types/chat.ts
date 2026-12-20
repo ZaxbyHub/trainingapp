@@ -59,6 +59,16 @@ export interface ChatMessage {
   abstainReason?: 'insufficient_evidence' | 'retrieval_degraded';
   /** True when retrieval ran keyword-only because semantic search was unavailable (F4). */
   retrievalDegraded?: boolean;
+  /** #440: the retrieval mode that actually ran for this answer. */
+  retrievalMode?: 'hybrid' | 'vector-only' | 'keyword-only' | 'unavailable';
+  /** #440: first degradation cause (null when healthy). */
+  degradationCause?: 'embedding-unavailable' | 'embedding-encode-failed' | 'vector-index-not-ready' | 'vector-search-failed' | null;
+  /** #440: true iff degraded (the preserved question can be retried). */
+  retryAvailable?: boolean;
+  /** #440: bounded synthetic per-answer request id. */
+  requestId?: string;
+  /** #440: per-stage readiness/timing evidence. */
+  stageTimings?: { total?: number };
   /** Issue #365 (WI4): set when this answer is a safety-branch refusal (the
    *  question was detected as out-of-scope clinical advice). Persisted so a
    *  reloaded conversation still renders the safety notice instead of the
