@@ -31,7 +31,7 @@
     "validate-build:no-llm": "node scripts/validate-build.mjs --no-llm"
   },
   "dependencies": {
-    "@fontsource/inter": "^5.2.8",
+    "@fontsource/inter": "^5.3.2",
     "@huggingface/transformers": "^4.3.2",
     "@wllama/wllama": "4.0.0",
     "@wllama/wllama-compat": "4.0.0",
@@ -59,10 +59,10 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "@webgpu/types": "^0.1.74",
     "fake-indexeddb": "^6.2.8",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "typescript": "^7.0.2",
     "typescript-compiler-api": "npm:typescript@5.9.3",
     "vite": "^8.4.0",
