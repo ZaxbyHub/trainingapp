@@ -357,12 +357,32 @@ describe('ChatMessageBubble', () => {
         content: 'Grounded answer text',
         timestamp: Date.now(),
         retrievalDegraded: true,
+        retrievalMode: 'keyword-only',
       };
       const degradedView = render(<ChatMessageBubble message={degraded} />);
       expect(
         screen.getByText('Retrieval is degraded — semantic search unavailable (showing keyword-only results).')
       ).toBeInTheDocument();
       degradedView.unmount();
+
+      // F-2: when the mode is 'unavailable' the keyword-only parenthetical must
+      // not contradict the mode; the base line renders without it.
+      const unavailable: ChatMessage = {
+        id: 'msg-unavailable',
+        role: 'assistant',
+        content: 'Grounded answer text',
+        timestamp: Date.now(),
+        retrievalDegraded: true,
+        retrievalMode: 'unavailable',
+      };
+      const unavailableView = render(<ChatMessageBubble message={unavailable} />);
+      expect(
+        screen.getByText('Retrieval is degraded — semantic search unavailable.')
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText(/showing keyword-only results/)
+      ).not.toBeInTheDocument();
+      unavailableView.unmount();
 
       // With the flag explicitly false: none.
       const healthy: ChatMessage = {
