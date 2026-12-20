@@ -23,13 +23,40 @@ async function digest(file) {
   return hash.digest('hex');
 }
 
-// Pin the executable, packaged code and resource manifest from the *build*
-// independently of the installation. Never accept a path override as proof.
+// Deterministic digest of a directory tree (sorted relative paths + each file's
+// sha256). The native llama.cpp backends are unpacked to app.asar.unpacked by
+// electron-builder.yml, so their .node/DLL bytes live outside app.asar; digesting
+// the tree pins them too. A missing tree hashes as empty, never throws.
+async function digestTree(dir) {
+  const entries = [];
+  const walk = async (rel) => {
+    const abs = path.join(dir, rel);
+    const st = await fs.promises.stat(abs);
+    if (st.isDirectory()) {
+      for (const name of await fs.promises.readdir(abs)) await walk(path.join(rel, name));
+    } else {
+      entries.push([rel, await digest(abs)]);
+    }
+  };
+  if (fs.existsSync(dir)) await walk('');
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  return createHash('sha256').update(entries.map(([p, h]) => p + ':' + h).join('\n')).digest('hex');
+}
+
+// Pin the executable, packaged code, resource manifest and the unpacked native
+// engine from the *build* independently of the installation. Never accept a path
+// override as proof.
 export async function fingerprint(exe) {
   const resources = path.join(path.dirname(exe), 'resources');
-  const hashes = await Promise.all([exe, path.join(resources, 'app.asar'),
-    path.join(resources, 'manifest.json'), path.join(resources, 'web_ui/index.html')].map(digest));
-  return createHash('sha256').update(hashes.join(':')).digest('hex');
+  const engine = path.join(resources, 'app.asar.unpacked', 'node_modules', '@node-llama-cpp');
+  const [exeHash, asarHash, manifestHash, htmlHash, engineHash] = await Promise.all([
+    digest(exe),
+    digest(path.join(resources, 'app.asar')),
+    digest(path.join(resources, 'manifest.json')),
+    digest(path.join(resources, 'web_ui/index.html')),
+    digestTree(engine),
+  ]);
+  return createHash('sha256').update([exeHash, asarHash, manifestHash, htmlHash, engineHash].join(':')).digest('hex');
 }
 
 // The app selects the first entry for each group and first required

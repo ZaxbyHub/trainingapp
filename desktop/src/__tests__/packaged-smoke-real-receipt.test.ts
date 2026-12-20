@@ -1,5 +1,8 @@
 import { expect, it } from 'vitest';
-import { weights, validateReceipt, selectedWeight } from '../../scripts/real-assets-smoke.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { weights, validateReceipt, selectedWeight, fingerprint } from '../../scripts/real-assets-smoke.mjs';
 
 const expected = {
   build: 'a'.repeat(64),
@@ -68,4 +71,31 @@ it.each(['embedding', 'llm-medical'])('rejects ambiguous %s entries and files', 
   expect(read([entry])).toEqual(entry.files[0]);
   expect(() => read([{ ...entry, id: 'other' }, entry])).toThrow();
   expect(() => read([{ ...entry, files: [{ path: 'other/' + suffix, required: true }, ...entry.files] }])).toThrow();
+});
+
+// issue #481 finding 1: the native llama.cpp backends are unpacked to
+// app.asar.unpacked, outside app.asar, so the fingerprint must digest that tree
+// or the engine bytes are unpinned. Mutating an engine file must change it.
+it('fingerprint covers the unpacked native engine tree', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fp481-'));
+  try {
+    const exe = path.join(root, 'app.exe');
+    const resources = path.join(root, 'resources');
+    fs.mkdirSync(path.join(resources, 'web_ui'), { recursive: true });
+    const engineDir = path.join(resources, 'app.asar.unpacked', 'node_modules', '@node-llama-cpp', 'win-x64-vulkan');
+    fs.mkdirSync(engineDir, { recursive: true });
+    fs.writeFileSync(exe, 'exe');
+    fs.writeFileSync(path.join(resources, 'app.asar'), 'asar');
+    fs.writeFileSync(path.join(resources, 'manifest.json'), '{}');
+    fs.writeFileSync(path.join(resources, 'web_ui/index.html'), '<html>');
+    const engine = path.join(engineDir, 'llama.node');
+    fs.writeFileSync(engine, 'v1');
+    const before = await fingerprint(exe);
+    fs.writeFileSync(engine, 'v2');
+    const after = await fingerprint(exe);
+    expect(before).toMatch(/^[a-f0-9]{64}$/);
+    expect(after).not.toEqual(before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
