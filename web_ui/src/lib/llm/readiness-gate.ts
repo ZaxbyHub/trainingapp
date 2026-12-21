@@ -7,10 +7,9 @@
  * event that the hook listens to in order to drive `isModelReady`.
  */
 
-import { ModelReadinessGate, type ReadinessResult } from './model-readiness';
-import { getPreferredBrowserEngine } from './llm-factory';
+import type { ModelReadinessGate, ReadinessResult } from './model-readiness';
 import { LLM_MODEL_DIR } from '../models/model-manifest';
-import { WEBLLM_DEFAULT_MODEL_ID } from './web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
 import type { BrowserEngine } from '../../types/llm';
 import { READINESS_IN_FLIGHT_EVENT, type ReadinessInFlightDetail } from './readiness-events';
 
@@ -128,7 +127,7 @@ export function resetReadinessCache(): void {
 export async function ensureReadinessGateChecked(
   engineArg?: BrowserEngine
 ): Promise<ReadinessResult | null> {
-  const engine = engineArg ?? getPreferredBrowserEngine();
+  const engine = engineArg ?? (await import('./llm-factory')).getPreferredBrowserEngine();
 
   // Cache is engine-specific: a different engine must be re-evaluated (e.g. wllama
   // does not need WebGPU, webllm does).
@@ -159,6 +158,7 @@ export async function ensureReadinessGateChecked(
   let thisPromise: Promise<ReadinessResult | null>;
   const run = async (): Promise<ReadinessResult | null> => {
     try {
+      const { ModelReadinessGate } = await import('./model-readiness');
       readinessGateInstance.current = new ModelReadinessGate();
       const readinessResult = await readinessGateInstance.current.checkReadiness(
         modelIdForEngine(engine),

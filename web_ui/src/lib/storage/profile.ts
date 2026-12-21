@@ -388,8 +388,67 @@ export async function listStalePrefixes(): Promise<string[]> {
   }
 }
 
+/** Delete one profile's native EdgeVec blob without deleting the shared database. */
+export async function deleteEdgeVecKey(prefix: string): Promise<void> {
+  if (
+    typeof indexedDB === 'undefined' ||
+    typeof indexedDB.open !== 'function' ||
+    !/^[a-z0-9]{3,8}$/.test(prefix)
+  ) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    let db: IDBDatabase | undefined;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      db?.close();
+      if (error !== undefined && error !== null) reject(error instanceof Error ? error : new Error(String(error)));
+      else resolve();
+    };
+    try {
+      const request = indexedDB.open('edgevec-db', 1);
+      timer = setTimeout(() => finish(new Error('EdgeVec key deletion timed out')), 5000);
+      request.onupgradeneeded = () => {
+        try {
+          if (!request.result.objectStoreNames.contains('data')) request.result.createObjectStore('data');
+        } catch (error) {
+          finish(error);
+        }
+      };
+      request.onerror = () => finish(request.error ?? new Error('EdgeVec database open failed'));
+      request.onblocked = () => finish(new Error('EdgeVec database open blocked'));
+      request.onsuccess = () => {
+        db = request.result;
+        if (settled) {
+          db.close();
+          return;
+        }
+        try {
+          if (!db.objectStoreNames.contains('data')) {
+            finish();
+            return;
+          }
+          const tx = db.transaction('data', 'readwrite');
+          tx.objectStore('data').delete(`${prefix}-doc-qa-index`);
+          tx.oncomplete = () => finish();
+          tx.onerror = () => finish(tx.error ?? new Error('EdgeVec transaction failed'));
+          tx.onabort = () => finish(tx.error ?? new Error('EdgeVec key deletion aborted'));
+        } catch (error) {
+          finish(error);
+        }
+      };
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
 /**
- * Delete a profile prefix's IndexedDB databases. Best-effort. TWO contracts
+ * Delete a profile prefix's IndexedDB databases with bounded failure handling. TWO contracts
  * share this function (reviewer round 2, F1 — they must not be conflated):
  *
  *  - Clear Cache (SettingsPage) calls it for the CURRENT profile and PROMISES
@@ -401,14 +460,10 @@ export async function listStalePrefixes(): Promise<string[]> {
  *    destroying outright — there the conversations db goes with the rest
  *    (PRR-107: an orphan Delete previously left the chat history behind).
  *
- * NOTE (PRR-008): this cannot delete the native EdgeVec HNSW blob for the
- * prefix — that blob
- * is stored as a VALUE keyed by `${prefix}-doc-qa-index` inside the shared
- * `edgevec-db` database (see vite.config.ts IndexedDbBackend stub), not in a
- * per-profile database. Clearing it requires deleting the key from
- * `edgevec-db`'s data store (or deleting `edgevec-db` entirely, which would
- * affect ALL profiles). PR-5's Clear Cache UI must handle the EdgeVec blob
- * separately; deleting only these DBs leaves the vector blob orphaned.
+ * When a namespace is fully destroyed, its vector-mapping value is removed
+ * from the shared `edgevec-db` database without deleting that database or any
+ * other profile's key. Clear Cache keeps conversation and audit data in this
+ * function; its separate vector step deletes only the current profile's key.
  */
 export async function deleteNamespace(
   prefix: string,
@@ -442,6 +497,7 @@ export async function deleteNamespace(
       ? [`${prefix}-doc-qa-conversations`, `${prefix}-doc-qa-audit`]
       : []),
   ];
+  if (options.includeConversations === true) await deleteEdgeVecKey(prefix);
   await Promise.all(
     names.map(
       (name) =>

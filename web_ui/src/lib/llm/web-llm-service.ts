@@ -16,6 +16,9 @@ import type {
 } from '@/types/llm';
 import { WebGPUWatchdog, createRecoveryHandler } from './webgpu-watchdog';
 import { IS_AIRGAP } from './airgap';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
+
+export { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
 
 // Dynamic import to avoid loading the WebGPU machinery until needed.
 // The API surface we're using:
@@ -73,8 +76,6 @@ let prebuiltMLCAppConfig: unknown = null;
  * service/download path uses another). Exported so every consumer reads the
  * same constant instead of hardcoding a string that can drift.
  */
-export const WEBLLM_DEFAULT_MODEL_ID = 'Llama-3.2-3B-Instruct-q4f16_1-MLC';
-
 const DEFAULT_MODEL_ID = WEBLLM_DEFAULT_MODEL_ID;
 
 const ALLOWED_MODEL_IDS: readonly string[] = [

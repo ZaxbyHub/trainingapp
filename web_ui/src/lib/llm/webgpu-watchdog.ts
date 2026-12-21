@@ -17,9 +17,7 @@
  * Recovery is handled by the callback (typically createRecoveryHandler).
  */
 
-import { WebLLMService, WEBLLM_DEFAULT_MODEL_ID } from './web-llm-service';
-import { ModelReadinessGate } from './model-readiness';
-import { resetReadinessCache, ensureReadinessGateChecked } from './readiness-gate';
+import type { WebLLMService } from './web-llm-service';
 
 /**
  * Information about a detected context loss event.
@@ -240,6 +238,12 @@ export class WebGPUWatchdog {
  */
 export function createRecoveryHandler(service: WebLLMService): (reason: string) => void {
   return async (reason: string): Promise<void> => {
+    const [{ WEBLLM_DEFAULT_MODEL_ID }, { ModelReadinessGate }, { resetReadinessCache, ensureReadinessGateChecked }] =
+      await Promise.all([
+        import('./web-llm-service'),
+        import('./model-readiness'),
+        import('./readiness-gate'),
+      ]);
     console.error('[WebGPUWatchdog] Recovery triggered. Context loss reason:', reason);
 
     // Step 1: Dispose the invalidated service

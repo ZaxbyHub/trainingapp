@@ -130,14 +130,16 @@
 
   function isExcludedPath(path) {
     if (
-      path.indexOf('/models/') === 0 ||
-      path.indexOf('/training/') === 0 ||
-      path.indexOf('/api/') === 0 ||
-      path.indexOf('/auth/') === 0
+      path.indexOf(SCOPE_ROOT_PATH + 'models/') === 0 ||
+      path.indexOf(SCOPE_ROOT_PATH + 'training/') === 0 ||
+      path.indexOf(SCOPE_ROOT_PATH + 'api/') === 0 ||
+      path.indexOf(SCOPE_ROOT_PATH + 'auth/') === 0
     ) {
       return true;
     }
-    return path === '/player-origin.json' || path === '/training-boot.html' || path === '/training-boot.js';
+    return path === SCOPE_ROOT_PATH + 'player-origin.json' ||
+      path === SCOPE_ROOT_PATH + 'training-boot.html' ||
+      path === SCOPE_ROOT_PATH + 'training-boot.js';
   }
 
   /**

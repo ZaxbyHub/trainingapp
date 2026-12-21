@@ -215,7 +215,14 @@ export function migrationReady(name: string = db.name): Promise<void> {
   const existing = migrationStates.get(name);
   if (existing !== undefined) return existing;
   const run = withExclusiveLock(CONV_WRITE_LOCK, async () => {
-    await migrateUnderLock(openDbByName(name));
+    const target = openDbByName(name);
+    try {
+      await migrateUnderLock(target);
+    } finally {
+      // migrationReady accepts arbitrary profile names. Close the temporary
+      // Dexie connection it opened instead of leaking it until the next adopt.
+      if (target !== db) target.close();
+    }
   });
   const tracked = run.then(
     () => undefined,

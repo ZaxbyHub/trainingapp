@@ -37,7 +37,7 @@ function packZip(version: string, opts: { id?: string; media?: number; supersede
   return new File([zip], `course-a-${version}.zip`, { type: 'application/zip' });
 }
 
-function setup(quota = 1024 * 1024 * 1024, usage = 0) {
+function setup(quota = 1024 * 1024 * 1024, usage = 0, nonce?: () => string) {
   const files = new MemoryPackFileStore();
   const registry = new MemoryPackRegistry();
   const persist = vi.fn(async () => true);
@@ -51,7 +51,7 @@ function setup(quota = 1024 * 1024 * 1024, usage = 0) {
     storage: { estimate, persist, persisted: async () => true },
     gateConfig: () => ({ requireSignature: false, trustedKeys: [], embeddingModelId: 'bge-small-en-v1.5' }),
     capabilities: () => [],
-    nonce: () => `n${(n += 1)}`,
+    nonce: nonce ?? (() => `n${(n += 1)}`),
   });
   return { manager, files, registry, persist, estimate, hooks };
 }
@@ -214,5 +214,149 @@ describe('BrowserPackManager', () => {
     const rows = await manager.listPacks();
     expect(rows.filter((r) => r.active)).toHaveLength(1);
     expect(rows.find((r) => r.active)?.version).toBe('1.1.0');
+  });
+
+  it('a failed document index rolls back the install and can be retried', async () => {
+    const { manager, files, registry, hooks } = setup();
+    await manager.installPack(packZip('1.0.0'));
+    const failedDir = (await registry.list()).find((row) => row.version === '1.0.0')?.dir;
+    hooks.onInstalled = vi.fn(async () => {
+      throw new Error('PDF extraction failed');
+    });
+
+    await expect(manager.installPack(packZip('1.1.0'))).rejects.toThrow(
+      /could not index course-a-1\.1\.0\.zip.*docs\/slide-001-AAAAAAAAAAA\.json.*PDF extraction failed/,
+    );
+    expect((await registry.list()).map((row) => [row.version, row.active])).toEqual([['1.0.0', true]]);
+    expect([...files.files.keys()].some((key) => key.includes('1.1.0-'))).toBe(false);
+    expect([...files.files.keys()].some((key) => key.includes(failedDir ?? 'missing'))).toBe(true);
+
+    hooks.onInstalled = vi.fn(async () => undefined);
+    await expect(manager.installPack(packZip('1.1.0'))).resolves.toEqual({ packId: 'course-a', version: '1.1.0' });
+    expect((await registry.list()).filter((row) => row.active).map((row) => row.version)).toEqual(['1.1.0']);
+  });
+
+  it('a failed first install leaves no registry rows or files', async () => {
+    const { manager, files, registry, hooks } = setup();
+    hooks.onInstalled = vi.fn(async () => {
+      throw new Error('unsupported binary document');
+    });
+
+    await expect(manager.installPack(packZip('1.0.0'))).rejects.toThrow(/unsupported binary document/);
+    expect(await registry.list()).toEqual([]);
+    expect(files.files.size).toBe(0);
+  });
+
+  it('remove and clear propagate hook failures without destroying retryable state', async () => {
+    const removeSetup = setup();
+    await removeSetup.manager.installPack(packZip('1.0.0'));
+    removeSetup.hooks.onRemoved = vi.fn(async () => {
+      throw new Error('vector index unavailable');
+    });
+
+    await expect(removeSetup.manager.removePack('course-a', '1.0.0')).rejects.toThrow(
+      /could not remove course-a.*docs\/slide-001-AAAAAAAAAAA\.json.*vector index unavailable/,
+    );
+    expect((await removeSetup.registry.list()).map((row) => row.version)).toEqual(['1.0.0']);
+    expect(removeSetup.hooks.onActivated).toHaveBeenCalled();
+    expect([...removeSetup.files.files.keys()].some((key) => key.includes('1.0.0-'))).toBe(true);
+
+    const clearSetup = setup();
+    await clearSetup.manager.installPack(packZip('1.0.0'));
+    clearSetup.hooks.onRemoved = vi.fn(async () => {
+      throw new Error('vector index unavailable');
+    });
+    await expect(clearSetup.manager.clearAll()).rejects.toThrow(/could not clear pack documents.*vector index unavailable/);
+    expect(await clearSetup.registry.list()).toHaveLength(1);
+    expect(clearSetup.files.files.size).toBeGreaterThan(0);
+    expect(clearSetup.hooks.onActivated).toHaveBeenCalled();
+  });
+
+  it('restores same-version files when a reinstall hook fails with a reused directory', async () => {
+    const { manager, files, registry, hooks } = setup(1024 * 1024 * 1024, 0, () => 'fixed');
+    await manager.installPack(packZip('1.0.0'));
+    const [prior] = await registry.list();
+    expect(prior).toBeDefined();
+    await registry.commit([{ ...prior!, active: false }], []);
+    hooks.onInstalled = vi.fn(async () => {
+      throw new Error('index failed');
+    });
+
+    await expect(manager.installPack(packZip('1.0.0'))).rejects.toThrow(/index failed/);
+    const restored = await registry.list();
+    expect(restored).toHaveLength(1);
+    expect(restored[0]?.dir).toBe(prior!.dir);
+    expect([...files.files.keys()].some((key) => key.includes(prior!.dir))).toBe(true);
+
+    hooks.onInstalled = vi.fn(async () => undefined);
+    await expect(manager.installPack(packZip('1.0.0'))).resolves.toEqual({ packId: 'course-a', version: '1.0.0' });
+  });
+
+  it('restores the prior active row when rollback hooks fail', async () => {
+    const { manager, registry, hooks } = setup();
+    await manager.installPack(packZip('1.0.0'));
+    await manager.installPack(packZip('1.1.0'));
+    hooks.onActivated = vi.fn()
+      .mockImplementationOnce(async () => {
+        throw new Error('activation failed');
+      })
+      .mockImplementation(async () => undefined);
+
+    await expect(manager.rollbackPack('course-a', '1.0.0')).rejects.toThrow(/could not activate.*activation failed/);
+    let rows = await registry.list();
+    expect(rows.find((row) => row.version === '1.1.0')?.active).toBe(true);
+    expect(rows.find((row) => row.version === '1.0.0')?.active).toBe(false);
+
+    hooks.onActivated = vi.fn(async () => undefined);
+    await expect(manager.rollbackPack('course-a', '1.0.0')).resolves.toBeUndefined();
+    rows = await registry.list();
+    expect(rows.find((row) => row.version === '1.0.0')?.active).toBe(true);
+  });
+
+  it('rebuilds indexes and preserves rows when the remove registry commit fails', async () => {
+    const { manager, registry, hooks } = setup();
+    await manager.installPack(packZip('1.0.0'));
+    hooks.onRemoved = vi.fn(async () => undefined);
+    hooks.onActivated = vi.fn(async () => undefined);
+    const originalCommit = registry.commit.bind(registry);
+    let failOnce = true;
+    vi.spyOn(registry, 'commit').mockImplementation(async (puts, deletes) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('registry commit failed');
+      }
+      return originalCommit(puts, deletes);
+    });
+
+    await expect(manager.removePack('course-a', '1.0.0')).rejects.toThrow(/could not remove.*registry commit failed/);
+    expect(await registry.list()).toHaveLength(1);
+    expect(hooks.onActivated).toHaveBeenCalled();
+    await expect(manager.removePack('course-a', '1.0.0')).resolves.toBe(1);
+  });
+
+  it('rebuilds indexes when clear registry cleanup fails and retries file cleanup separately', async () => {
+    const registrySetup = setup();
+    await registrySetup.manager.installPack(packZip('1.0.0'));
+    registrySetup.hooks.onRemoved = vi.fn(async () => undefined);
+    registrySetup.hooks.onActivated = vi.fn(async () => undefined);
+    const originalClear = registrySetup.registry.clear.bind(registrySetup.registry);
+    vi.spyOn(registrySetup.registry, 'clear').mockImplementationOnce(async () => {
+      throw new Error('registry clear failed');
+    }).mockImplementation(originalClear);
+
+    await expect(registrySetup.manager.clearAll()).rejects.toThrow(/could not clear pack documents.*registry clear failed/);
+    expect(await registrySetup.registry.list()).toHaveLength(1);
+    expect(registrySetup.hooks.onActivated).toHaveBeenCalled();
+    await expect(registrySetup.manager.clearAll()).resolves.toBeUndefined();
+
+    const fileSetup = setup();
+    await fileSetup.manager.installPack(packZip('1.0.0'));
+    const originalFilesClear = fileSetup.files.clear.bind(fileSetup.files);
+    vi.spyOn(fileSetup.files, 'clear').mockImplementationOnce(async () => {
+      throw new Error('file clear failed');
+    }).mockImplementation(originalFilesClear);
+    await expect(fileSetup.manager.clearAll()).rejects.toThrow(/registry is already cleared.*retry clearAll/);
+    expect(await fileSetup.registry.list()).toEqual([]);
+    await expect(fileSetup.manager.clearAll()).resolves.toBeUndefined();
   });
 });

@@ -722,7 +722,7 @@ describe('TextChunker token budget guard (#35-B3 / AC2)', () => {
 
   it(
     'token budget guard: pack slide chunks (bypassing TextChunker) are split to fit 512 actual tokens with the leading marker preserved',
-    () => {
+    async () => {
     // Critic finding 4 (scope completion): pack slide docs are emitted as a
     // single chunk directly from pack-ingest (buildPackChunks ->
     // chunks.push({text, ...}) for docs/slide-*.json), bypassing TextChunker
@@ -765,7 +765,7 @@ describe('TextChunker token budget guard (#35-B3 / AC2)', () => {
       ['docs/slide-3-ab12.json', new TextEncoder().encode(JSON.stringify(slidePayload))],
     ]);
 
-    const chunks = buildPackChunks(manifest, docs);
+    const chunks = await buildPackChunks(manifest, docs);
     expect(chunks.length).toBeGreaterThanOrEqual(1);
 
     // Every emitted slide chunk fits the window in ACTUAL tokens...

@@ -24,6 +24,7 @@ import { getVectorIndex } from '../search/vector-index';
 import { getEmbeddingService } from '../embeddings/embedding-service';
 import type { PackManifest } from './pack-manifest';
 import type { PackVersionRecord } from './pack-store-opfs';
+import { PackManagerError } from './pack-extract-browser';
 
 /** The stable search-index document id of one pack document (version-independent). */
 export function packDocId(packId: string, docPath: string): string {
@@ -32,13 +33,42 @@ export function packDocId(packId: string, docPath: string): string {
 
 const sanitizeMarkerValue = (value: unknown): string => String(value).replace(/\|/g, '/').replace(/\n/g, ' ').trim();
 
+function packErrorDetail(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null && 'error' in error) {
+    const detail = (error as { error?: unknown }).error;
+    if (typeof detail === 'string') return detail;
+  }
+  return String(error);
+}
+
+async function extractBinaryPackDoc(bytes: Uint8Array, mime: string, path: string): Promise<string> {
+  const fileName = path.split('/').pop() ?? path;
+  try {
+    const { extractDocument } = await import('../processing/extractor-factory');
+    const data = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(data).set(bytes);
+    const file = new File([data], fileName, { type: mime });
+    const result = await extractDocument(file);
+    if (result.fullText.trim() === '') {
+      throw new Error('no text could be extracted from the binary document');
+    }
+    return result.fullText;
+  } catch (error) {
+    throw new PackManagerError(`${path}: ${packErrorDetail(error)}`);
+  }
+}
+
 /**
- * The searchable text of one pack document, or null when the browser cannot
- * index it. Mirrors document_processor.py extract_json_document for Storyline
- * slide docs (marker line + on-screen text + transcript) and the desktop
- * extractDocText rule for JSON {text} and text/* docs.
+ * The searchable text of one pack document. JSON, text and Storyline slide
+ * behavior is preserved; PDF/DOCX/XLSX use the browser's existing extractor
+ * factory. Unsupported or corrupt binary documents fail with their path.
  */
-export function packDocText(bytes: Uint8Array, mime: string): string | null {
+export async function packDocText(bytes: Uint8Array, mime: string, path = 'pack document'): Promise<string | null> {
+  const extension = path.toLowerCase().match(/\.[^.]+$/)?.[0];
+  if (extension === '.pdf' || extension === '.docx' || extension === '.xlsx') {
+    return extractBinaryPackDoc(bytes, mime, path);
+  }
   if (mime === 'application/json') {
     let payload: unknown;
     try {
@@ -65,19 +95,19 @@ export function packDocText(bytes: Uint8Array, mime: string): string | null {
       return null;
     }
   }
-  return null;
+  throw new PackManagerError(`${path}: unsupported pack document type ${JSON.stringify(mime)}`);
 }
 
 const isSlideDocPath = (path: string): boolean => /^docs\/slide-\d+-.+\.json$/.test(path);
 
 /** Build the search chunks of a pack version (every chunk stamped with packId). */
-export function buildPackChunks(manifest: PackManifest, docs: ReadonlyMap<string, Uint8Array>): DocumentChunk[] {
+export async function buildPackChunks(manifest: PackManifest, docs: ReadonlyMap<string, Uint8Array>): Promise<DocumentChunk[]> {
   const chunks: DocumentChunk[] = [];
   const chunker = new TextChunker();
   for (const entry of manifest.docs) {
     const bytes = docs.get(entry.path);
     if (bytes === undefined) continue;
-    const text = packDocText(bytes, entry.mime);
+    const text = await packDocText(bytes, entry.mime, entry.path);
     if (text === null || text.trim() === '') continue;
     const docId = packDocId(manifest.id, entry.path);
     if (isSlideDocPath(entry.path)) {
@@ -143,7 +173,7 @@ export async function indexPackKeywords(
   docs: ReadonlyMap<string, Uint8Array>,
   targets: { keyword: PackIndexTargets['keyword'] } = defaultTargets(),
 ): Promise<DocumentChunk[]> {
-  const chunks = buildPackChunks(manifest, docs);
+  const chunks = await buildPackChunks(manifest, docs);
   await targets.keyword.initialize();
   for (const entry of manifest.docs) targets.keyword.removeByDocId(packDocId(manifest.id, entry.path));
   if (chunks.length > 0) targets.keyword.addDocuments(chunks);
@@ -178,13 +208,14 @@ export async function embedPackChunks(chunks: DocumentChunk[], targets: PackInde
 /** Remove every indexed chunk of the given pack versions' documents. */
 export async function unindexPackDocs(records: ReadonlyArray<Pick<PackVersionRecord, 'packId' | 'docPaths'>>, targets: PackIndexTargets = defaultTargets()): Promise<void> {
   await targets.keyword.initialize();
+  await targets.vector.initialize();
   for (const record of records) {
     for (const path of record.docPaths) {
       const docId = packDocId(record.packId, path);
       targets.keyword.removeByDocId(docId);
-      if (targets.vector.isReady()) await targets.vector.removeByDocId(docId);
+      await targets.vector.removeByDocId(docId);
     }
   }
   await targets.keyword.save();
-  if (targets.vector.isReady()) await targets.vector.save();
+  await targets.vector.save();
 }

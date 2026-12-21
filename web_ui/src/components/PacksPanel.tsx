@@ -42,6 +42,7 @@ import type { DragEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ApiClient, PackInfo } from '../lib/api';
 import type { StorageReport } from '../lib/packs/browser-pack-manager';
+import { compareVersions } from '../lib/packs/pack-manifest';
 import { desktopPackClient, type PackClient } from '../lib/packs/pack-client';
 import type { UpdateStatus } from '../types/desktop';
 import { useToast } from './ToastProvider';
@@ -402,7 +403,7 @@ export function PacksPanel({
   const sorted = [...packs].sort((a, b) => {
     if (a.packId !== b.packId) return a.packId.localeCompare(b.packId);
     if (a.active !== b.active) return a.active ? -1 : 1;
-    return a.version.localeCompare(b.version);
+    return compareVersions(b.version, a.version);
   });
 
   // First load gates the mount: the panel (heading + rows) appears together

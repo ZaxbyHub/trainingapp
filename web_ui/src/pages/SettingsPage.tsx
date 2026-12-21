@@ -27,7 +27,7 @@ import type { ModelStatus, SettingsResponse } from '../lib/api/types';
 import { useTheme, type ThemePreference } from '../lib/theme';
 import { ModelDownloadManager, type DownloadProgress } from '../lib/llm/model-download';
 import { ModelReadinessGate } from '../lib/llm/model-readiness';
-import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/model-constants';
 import {
   resetReadinessCache,
   ensureReadinessGateChecked,
@@ -1164,9 +1164,11 @@ function SettingsPageInner({ initialSection, sectionRequest, reloadPage }: Setti
     detectEngineCapability().then((cap) => {
       if (!cancelled) setCapability(cap);
     });
-    checkPackagedModels().then((report) => {
-      if (!cancelled) setPackagesReady(report);
-    });
+    if (!isElectron()) {
+      checkPackagedModels().then((report) => {
+        if (!cancelled) setPackagesReady(report);
+      });
+    }
     return () => {
       cancelled = true;
     };

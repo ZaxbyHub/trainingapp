@@ -193,7 +193,7 @@ async function runEnsurePackIndexHealth(
     // heal from; leave the record alone.
     if (stored === null) continue;
 
-    const chunks = ingest.buildPackChunks(stored.manifest, stored.docs);
+    const chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
     // A zero-chunk pack is healthy: no re-trigger on a second health run.
     if (chunks.length === 0) continue;
 

@@ -1022,14 +1022,12 @@ async function deleteLegacyDbAfterReadopt(target: string): Promise<void> {
       }
     }
   } catch (error) {
-    // Keep the legacy db (and its rows) for a later retry.
-    console.warn('[conv-protocol] legacy re-adoption before delete failed:', error);
-    legacy.close();
+    console.warn('[conv-protocol] legacy re-adoption failed; preserving legacy database:', error);
     return;
-  }
-  await legacy.delete().catch(() => {
+  } finally {
     legacy.close();
-  });
+  }
+  await legacy.delete().catch(() => undefined);
 }
 
 /**
@@ -1074,16 +1072,12 @@ export async function adoptLegacyConversations(target: string): Promise<AdoptRes
   // Reviewer round 2 F-b (same class as PRR-103): resolve the target by
   // NAME — never the module-bound singleton's import-time binding.
   const profileDb = targetDbName === db.name ? db : openProfileDb(target);
-  // #367 (PC-06 family, executed probe — see the adoption spec): the claim
-  // transaction awaits profileDb reads inside its scope. If the first of
-  // those awaits triggers profileDb's OPEN (a v2->v3 upgrade on a fresh
-  // target), the macrotask gap lets the legacy IndexedDB transaction
-  // auto-commit (TransactionInactiveError) BEFORE the claim decides.
-  // Pre-opening both databases makes every in-tx read resolve within the
-  // same microtask chain, and the claim keeps its legacy-side atomicity.
-  await legacy.open();
-  await profileDb.open();
+  // Open both connections inside the cleanup scope. Profile reads happen
+  // before the legacy claim transaction under the conversation write lock;
+  // no foreign await is needed inside that transaction.
   try {
+    await legacy.open();
+    await profileDb.open();
     // ONE rw transaction over BOTH legacy stores decides the claim (PRR-101)
     // and resolves to the epoch the copy is bound to.
     // #367 (PC-06): the target-db reads (profileCount / epoch) happen BEFORE
@@ -1106,47 +1100,47 @@ export async function adoptLegacyConversations(target: string): Promise<AdoptRes
       const profileCount = await profileDb.conversations.count();
       const profileEpoch = await readEpochOf(profileDb);
       const boundEpoch = await legacy.transaction(
-      'rw',
-      [legacy.conversations, legacy.meta],
-      async (): Promise<number> => {
-        const claimRow = await legacy.meta.get(LEGACY_CLAIM_META_KEY);
-        const claim = claimRow?.value;
-        if (claim !== undefined && typeof claim === 'object' && claim !== null && 'target' in claim) {
-          const existing = claim as LegacyAdoptClaim;
-          if (existing.target !== target) {
-            throw new AdoptRefusal('in-flight', existing.target);
+        'rw',
+        [legacy.conversations, legacy.meta],
+        async (): Promise<number> => {
+          const claimRow = await legacy.meta.get(LEGACY_CLAIM_META_KEY);
+          const claim = claimRow?.value;
+          if (claim !== undefined && typeof claim === 'object' && claim !== null && 'target' in claim) {
+            const existing = claim as LegacyAdoptClaim;
+            if (existing.target !== target) {
+              throw new AdoptRefusal('in-flight', existing.target);
+            }
+            // Same target: RESUME the protocol (the copy below is idempotent —
+            // reviewer round 2 F3: the adoption's own partial rows are not a
+            // refusal). Bind the epoch: a pre-F3 claim row has none, so re-bind
+            // it to the current epoch; rows a crashed run wrote before any clear
+            // are safe to re-copy over.
+            if (typeof existing.epoch === 'number') return existing.epoch;
+            const rebound = profileEpoch;
+            await legacy.meta.put({
+              key: LEGACY_CLAIM_META_KEY,
+              value: { ...existing, epoch: rebound },
+            });
+            return rebound;
           }
-          // Same target: RESUME the protocol (the copy below is idempotent —
-          // reviewer round 2 F3: the adoption's own partial rows are not a
-          // refusal). Bind the epoch: a pre-F3 claim row has none, so re-bind
-          // it to the current epoch; rows a crashed run wrote before any clear
-          // are safe to re-copy over.
-          if (typeof existing.epoch === 'number') return existing.epoch;
-          const rebound = await readEpochOf(profileDb);
+          // Fresh claim: the emptiness guards — legacy emptiness INSIDE the tx
+          // (racing adopters cannot pass it and write a claim of their own);
+          // profile emptiness/epoch pre-read OUTSIDE (PC-06, re-verified
+          // page-by-page by the copy's epoch gate).
+          const legacyCount = await legacy.conversations.count();
+          if (legacyCount === 0) {
+            throw new AdoptRefusal('nothing');
+          }
+          if (profileCount > 0) {
+            throw new AdoptRefusal('profile-not-empty');
+          }
           await legacy.meta.put({
             key: LEGACY_CLAIM_META_KEY,
-            value: { ...existing, epoch: rebound },
+            value: { target, phase: 'copying', epoch: profileEpoch },
           });
-          return rebound;
-        }
-        // Fresh claim: the emptiness guards — legacy emptiness INSIDE the tx
-        // (racing adopters cannot pass it and write a claim of their own);
-        // profile emptiness/epoch pre-read OUTSIDE (PC-06, re-verified
-        // page-by-page by the copy's epoch gate).
-        const legacyCount = await legacy.conversations.count();
-        if (legacyCount === 0) {
-          throw new AdoptRefusal('nothing');
-        }
-        if (profileCount > 0) {
-          throw new AdoptRefusal('profile-not-empty');
-        }
-        await legacy.meta.put({
-          key: LEGACY_CLAIM_META_KEY,
-          value: { target, phase: 'copying', epoch: profileEpoch },
-        });
-        return profileEpoch;
-      },
-    );
+          return profileEpoch;
+        },
+      );
 
       // Copy (PRR-106/PRR-121 + reviewer round 2 F3): page-by-page, every
       // page gated on the claim-bound epoch.
@@ -1181,6 +1175,7 @@ export async function adoptLegacyConversations(target: string): Promise<AdoptRes
     console.warn('[conv-protocol] legacy adoption failed (retryable):', error);
     return { outcome: 'refused', reason: 'in-flight', inFlightTarget: undefined };
   } finally {
+    legacy.close();
     if (profileDb !== db) profileDb.close();
   }
 }

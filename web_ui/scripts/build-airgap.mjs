@@ -58,10 +58,13 @@ export function airgapSteps({ npm, node }) {
 
 /** Run one step with VITE_AIRGAP=1; returns an exit code (0 = OK). */
 export function runStep(step, { env, cwd = WEB_UI, spawnSyncImpl = spawnSync, logError = console.error } = {}) {
-  const result = spawnSyncImpl(step.args[0], step.args.slice(1), {
+  const isWin = process.platform === 'win32';
+  const command = isWin && step.args[0].includes(' ') ? `"${step.args[0]}"` : step.args[0];
+  const result = spawnSyncImpl(command, step.args.slice(1), {
     cwd,
     stdio: 'inherit',
     env,
+    shell: isWin,
   });
   if (result.error) {
     logError(`[build:airgap] ${step.label} failed to spawn: ${result.error.message}`);

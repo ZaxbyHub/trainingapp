@@ -115,7 +115,8 @@ export class IndexedDbPackRegistry implements PackRegistry {
       const tx = db.transaction(STORE, 'readwrite');
       tx.objectStore(STORE).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error ?? new Error('pack registry clear failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('pack registry clear aborted'));
     });
   }
 }

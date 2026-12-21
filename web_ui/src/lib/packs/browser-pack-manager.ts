@@ -40,7 +40,7 @@ export interface StorageReport {
   persisted: boolean | null;
 }
 
-/** Hooks the manager calls after a committed install / removal (search-index ingestion, AC6). */
+/** Lifecycle indexing hooks. Failures are surfaced and compensated (AC6). */
 export interface PackIndexHooks {
   onInstalled(record: PackVersionRecord, manifest: PackManifest, docs: Map<string, Uint8Array>): Promise<void>;
   onRemoved(records: PackVersionRecord[]): Promise<void>;
@@ -74,6 +74,29 @@ export function missingPackCapabilities(): string[] {
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function hookFailure(operation: string, error: unknown): PackManagerError {
+  const message = error instanceof Error ? error.message : String(error);
+  return new PackManagerError(`${operation} failed while updating pack documents: ${message}`);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function rowKey(record: Pick<PackVersionRecord, 'packId' | 'version'>): string {
+  return `${record.packId}@${record.version}`;
+}
+
+function withRollbackErrors(failure: PackManagerError, errors: string[]): PackManagerError {
+  if (errors.length === 0) return failure;
+  return new PackManagerError(`${failure.message}; rollback also failed: ${errors.join('; ')}`);
+}
+
+function docPaths(records: readonly PackVersionRecord[]): string {
+  const paths = [...new Set(records.flatMap((record) => record.docPaths))];
+  return paths.length > 0 ? ` (documents: ${paths.join(', ')})` : '';
 }
 
 function randomNonce(): string {
@@ -250,6 +273,7 @@ export class BrowserPackManager {
     // 3. Lifecycle under the per-pack lock (single flight across tabs).
     const result = await withPackLock(`pack:${manifest.id}`, async () => {
       const rows = await this.deps.registry.list();
+      const priorRows = rows.map((row) => ({ ...row, supersedes: [...row.supersedes], docPaths: [...row.docPaths] }));
       const ownActive = rows.filter((r) => r.packId === manifest.id && r.active);
       for (const active of ownActive) {
         const order = compareVersions(manifest.version, active.version);
@@ -307,81 +331,256 @@ export class BrowserPackManager {
         // The atomic pointer flip: new row active + every outgoing row inactive, one transaction.
         await this.deps.registry.commit([record, ...outgoing.map((r) => ({ ...r, active: false }))], []);
       } catch (error) {
-        await this.deps.files.removeVersionDir(manifest.id, dir).catch(() => undefined);
+        // A reused nonce can make the new directory identical to a retained
+        // row's directory. Never delete files that the prior row still needs.
+        if (!priorRows.some((row) => row.packId === manifest.id && row.dir === dir)) {
+          await this.deps.files.removeVersionDir(manifest.id, dir).catch(() => undefined);
+        }
         throw new PackManagerError(
           `${filename}: could not record the installed pack: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      if (replaced !== null && replaced.dir !== dir) {
-        await this.deps.files.removeVersionDir(manifest.id, replaced.dir).catch(() => undefined);
-      }
-      if (outgoing.length > 0) await this.deps.hooks?.onRemoved(outgoing).catch(() => undefined);
-      return record;
+      return { record, priorRows, outgoing, replaced };
     });
 
-    // Issue #366 (WI5): pack_install audit - emitted at the renderer-owned
-    // COMMIT point (the registry transaction has resolved), AFTER the lock
-    // callback returns and BEFORE the onInstalled hook / notify, so an
-    // audit-write failure can never enter install cleanup or misreport the
-    // pack result (recordAuditEvent swallows; the operation proceeds).
-    recordAuditEvent('pack_install', `${result.packId}@${result.version}`);
+    // Index hooks run after the per-pack lock is released. Besides avoiding
+    // re-entrant manager locks, this keeps a cross-pack supersession hook from
+    // running while only the new pack's lock is held.
+    try {
+      if (result.outgoing.length > 0) await this.deps.hooks?.onRemoved(result.outgoing);
+    } catch (error) {
+      const failure = hookFailure(
+        `could not remove previous pack documents for ${filename} (${result.record.packId}@${result.record.version}${docPaths([...result.outgoing, result.record])})`,
+        error,
+      );
+      const rollbackErrors = await this.restoreFailedInstall(result.record, result.priorRows, result.outgoing);
+      throw withRollbackErrors(failure, rollbackErrors);
+    }
 
     try {
-      await this.deps.hooks?.onInstalled(result, manifest, docs);
+      await this.deps.hooks?.onInstalled(result.record, manifest, docs);
     } catch (error) {
-      // Indexing is best-effort: the pack is installed and plays; retrieval
-      // simply lacks its slide docs until a re-install.
-      console.warn(`[packs] indexing ${result.packId}@${result.version} failed:`, error);
+      const failure = hookFailure(`could not index ${filename} (${result.record.packId}@${result.record.version}${docPaths([result.record])})`, error);
+      const rollbackErrors = await this.restoreFailedInstall(result.record, result.priorRows, result.outgoing);
+      throw withRollbackErrors(failure, rollbackErrors);
+    }
+
+    // Audit only after both indexing hooks succeed. A failed index must not
+    // emit a successful pack_install audit event.
+    recordAuditEvent('pack_install', `${result.record.packId}@${result.record.version}`);
+    if (result.replaced !== null && result.replaced.dir !== result.record.dir) {
+      await this.deps.files.removeVersionDir(result.record.packId, result.replaced.dir).catch(() => undefined);
     }
     this.notify();
-    return { packId: result.packId, version: result.version };
+    return { packId: result.record.packId, version: result.record.version };
+  }
+
+  /** Rebuild indexes for rows that were active before a failed lifecycle operation. */
+  private async restoreIndexes(records: PackVersionRecord[]): Promise<string[]> {
+    const errors: string[] = [];
+    if (this.deps.hooks === undefined) return errors;
+    for (const row of records) {
+      try {
+        if (this.deps.hooks.onActivated !== undefined) {
+          await this.deps.hooks.onActivated({ ...row, active: true });
+          continue;
+        }
+        const stored = await storedVersionDocs(this, row);
+        if (stored === null) continue;
+        const { embedPackChunks, indexPackKeywords } = await import('./pack-ingest');
+        const chunks = await indexPackKeywords(stored.manifest, stored.docs);
+        await embedPackChunks(chunks);
+      } catch (error) {
+        errors.push(`index restore for ${rowKey(row)}: ${errorMessage(error)}`);
+      }
+    }
+    return errors;
+  }
+
+  private async restoreFailedInstall(
+    record: PackVersionRecord,
+    priorRows: PackVersionRecord[],
+    outgoing: PackVersionRecord[],
+  ): Promise<string[]> {
+    const errors: string[] = [];
+    const affectedKeys = new Set([rowKey(record), ...outgoing.map(rowKey)]);
+    const priorKeys = new Set(priorRows.map(rowKey));
+    const restoreRows = priorRows.filter((row) => affectedKeys.has(rowKey(row)));
+    const restoredDirs = new Set(restoreRows.map((row) => `${row.packId}@${row.dir}`));
+    const deletes = [record]
+      .filter((row) => !priorKeys.has(rowKey(row)))
+      .map((row) => ({ packId: row.packId, version: row.version }));
+    let registryRestored = false;
+
+    try {
+      await withPackLock(`pack:${record.packId}`, async () => {
+        try {
+          await this.deps.registry.commit(restoreRows, deletes);
+          registryRestored = true;
+        } catch (error) {
+          errors.push(`registry restore: ${errorMessage(error)}`);
+        }
+        // Never delete the new directory while its registry row may still be
+        // live. A failed registry restore leaves both rows and files retryable.
+        if (registryRestored && !restoredDirs.has(`${record.packId}@${record.dir}`)) {
+          try {
+            await this.deps.files.removeVersionDir(record.packId, record.dir);
+          } catch (error) {
+            errors.push(`file cleanup: ${errorMessage(error)}`);
+          }
+        }
+      });
+    } catch (error) {
+      errors.push(`lock: ${errorMessage(error)}`);
+    }
+
+    if (!registryRestored) {
+      this.notify();
+      return errors;
+    }
+
+    // Doc IDs are version-independent. Remove the new version first, then
+    // rebuild every outgoing active version so rollback restores its indexes.
+    if (this.deps.hooks !== undefined) {
+      try {
+        await this.deps.hooks.onRemoved([record]);
+      } catch (error) {
+        errors.push(`index cleanup: ${errorMessage(error)}`);
+      }
+      errors.push(...await this.restoreIndexes(outgoing));
+    }
+    this.notify();
+    return errors;
+  }
+
+  private async restoreFailedRollback(
+    packId: string,
+    flipped: {
+      activated: PackVersionRecord;
+      deactivated: PackVersionRecord[];
+      priorRows: PackVersionRecord[];
+    },
+  ): Promise<string[]> {
+    const errors: string[] = [];
+    const expectedRows = [flipped.activated, ...flipped.deactivated];
+    const expectedKeys = new Set(expectedRows.map(rowKey));
+    const restoreRows = flipped.priorRows.filter((row) => expectedKeys.has(rowKey(row)));
+    let registryRestored = false;
+
+    try {
+      await withPackLock(`pack:${packId}`, async () => {
+        const current = await this.deps.registry.list();
+        const currentByKey = new Map(current.map((row) => [rowKey(row), row]));
+        const unchanged = expectedRows.every((row) => {
+          const currentRow = currentByKey.get(rowKey(row));
+          return currentRow?.active === row.active && currentRow?.dir === row.dir;
+        });
+        if (!unchanged) {
+          errors.push('registry changed during rollback; registry restore skipped');
+          return;
+        }
+        try {
+          await this.deps.registry.commit(restoreRows, []);
+          registryRestored = true;
+        } catch (error) {
+          errors.push(`registry restore: ${errorMessage(error)}`);
+        }
+      });
+    } catch (error) {
+      errors.push(`lock: ${errorMessage(error)}`);
+    }
+
+    if (registryRestored) {
+      if (this.deps.hooks !== undefined) {
+        try {
+          await this.deps.hooks.onRemoved([flipped.activated]);
+        } catch (error) {
+          errors.push(`index cleanup: ${errorMessage(error)}`);
+        }
+        errors.push(...await this.restoreIndexes(flipped.deactivated));
+      }
+    }
+    this.notify();
+    return errors;
   }
 
   async rollbackPack(packId: string, toVersion: string): Promise<void> {
     const flipped = await withPackLock(`pack:${packId}`, async () => {
       const rows = await this.deps.registry.list();
+      const priorRows = rows.map((row) => ({ ...row, supersedes: [...row.supersedes], docPaths: [...row.docPaths] }));
       const target = rows.find((r) => r.packId === packId && r.version === toVersion);
       if (target === undefined) throw new PackManagerError(`${packId}@${toVersion} is not installed`);
       if (target.active) throw new PackManagerError(`${packId}@${toVersion} is already the active version`);
       const actives = rows.filter((r) => r.packId === packId && r.active);
-      await this.deps.registry.commit([{ ...target, active: true }, ...actives.map((r) => ({ ...r, active: false }))], []);
-      return { activated: { ...target, active: true }, deactivated: actives };
+      try {
+        await this.deps.registry.commit([{ ...target, active: true }, ...actives.map((r) => ({ ...r, active: false }))], []);
+      } catch (error) {
+        throw new PackManagerError(
+          `could not roll back ${packId}@${toVersion}${docPaths([target, ...actives])}: ${errorMessage(error)}`,
+        );
+      }
+      return {
+        activated: { ...target, active: true },
+        deactivated: actives.map((row) => ({ ...row, active: false })),
+        priorRows,
+      };
     });
     // Index hooks run AFTER the per-pack lock is released, as on install: the
     // activation hook re-enters the manager (markEmbedded takes the same
     // lock), and neither Web Locks nor the in-tab chain is re-entrant, so
     // calling it under the lock deadlocked every rollback.
-    if (flipped.deactivated.length > 0) await this.deps.hooks?.onRemoved(flipped.deactivated).catch(() => undefined);
-    await this.deps.hooks?.onActivated?.(flipped.activated).catch(() => undefined);
+    try {
+      if (flipped.deactivated.length > 0) await this.deps.hooks?.onRemoved(flipped.deactivated);
+      await this.deps.hooks?.onActivated?.(flipped.activated);
+    } catch (error) {
+      const failure = hookFailure(`could not activate ${packId}@${toVersion}${docPaths([flipped.activated, ...flipped.deactivated])}`, error);
+      const rollbackErrors = await this.restoreFailedRollback(packId, flipped);
+      throw withRollbackErrors(failure, rollbackErrors);
+    }
     this.notify();
   }
 
   async removePack(packId: string, version?: string): Promise<number> {
-    const removed = await withPackLock(`pack:${packId}`, async () => {
-      const rows = (await this.deps.registry.list()).filter(
-        (r) => r.packId === packId && (version === undefined || r.version === version),
-      );
-      if (rows.length === 0) {
-        throw new PackManagerError(`nothing installed matches ${packId}${version === undefined ? '' : `@${version}`}`);
-      }
-      // Registry first: once the rows are gone nothing can serve the files,
-      // and a failed directory removal is collected by the orphan sweep.
-      await this.deps.registry.commit([], rows.map((r) => ({ packId: r.packId, version: r.version })));
-      for (const row of rows) await this.deps.files.removeVersionDir(row.packId, row.dir).catch(() => undefined);
-      // Only the ACTIVE version's documents are in the search indexes (doc
-      // ids are version-independent), so removing a superseded version must
-      // not unindex the active one's slides.
-      const activeRemoved = rows.filter((r) => r.active);
-      if (activeRemoved.length > 0) await this.deps.hooks?.onRemoved(activeRemoved).catch(() => undefined);
-      return rows.length;
-    });
-    // Issue #366 (WI5): pack_remove audit - only after the registry commit
-    // resolved with rows actually deleted (the nothing-matched case throws
-    // above and produces no row). Directory-cleanup failures are collected by
-    // the orphan sweep and do not change the commit truth.
-    if (removed > 0) recordAuditEvent('pack_remove', packId);
-    this.notify();
-    return removed;
+    let removedRows: PackVersionRecord[] = [];
+    let activeRemoved: PackVersionRecord[] = [];
+    let registryCommitted = false;
+    try {
+      const removed = await withPackLock(`pack:${packId}`, async () => {
+        const rows = (await this.deps.registry.list()).filter(
+          (r) => r.packId === packId && (version === undefined || r.version === version),
+        );
+        if (rows.length === 0) {
+          throw new PackManagerError(`nothing installed matches ${packId}${version === undefined ? '' : `@${version}`}`);
+        }
+        removedRows = rows;
+        // Only the ACTIVE version's documents are in the search indexes (doc
+        // ids are version-independent), so removing a superseded version must
+        // not unindex the active one's slides.
+        activeRemoved = rows.filter((r) => r.active);
+        if (activeRemoved.length > 0) await this.deps.hooks?.onRemoved(activeRemoved);
+        await this.deps.registry.commit([], rows.map((r) => ({ packId: r.packId, version: r.version })));
+        registryCommitted = true;
+        // File cleanup is best-effort. Any residual directory is owned by the
+        // orphan sweep; registry and index state are already consistent.
+        for (const row of rows) await this.deps.files.removeVersionDir(row.packId, row.dir).catch(() => undefined);
+        return rows.length;
+      });
+      // Issue #366 (WI5): pack_remove audit - only after the registry commit
+      // resolved with rows actually deleted.
+      if (removed > 0) recordAuditEvent('pack_remove', packId);
+      this.notify();
+      return removed;
+    } catch (error) {
+      if (removedRows.length === 0) throw error;
+      // A hook or registry commit can fail after partial index removal. The
+      // rows/files are still present, so rebuild the prior active indexes and
+      // leave the operation retryable. If the registry commit did land, do
+      // not resurrect indexes for rows that are already gone.
+      const rollbackErrors = registryCommitted ? [] : await this.restoreIndexes(activeRemoved);
+      const failure = hookFailure(`could not remove ${packId}${docPaths(removedRows)}`, error);
+      this.notify();
+      throw withRollbackErrors(failure, rollbackErrors);
+    }
   }
 
   /** Ask the browser to keep pack storage (surfaced in the Packs panel). */
@@ -398,10 +597,28 @@ export class BrowserPackManager {
   async clearAll(): Promise<void> {
     // A browser without the pack runtime never stored packs.
     if (this.missingCapabilities().length > 0) return;
-    const rows = await this.deps.registry.list();
-    await this.deps.registry.clear();
-    await this.deps.files.clear();
-    if (rows.length > 0) await this.deps.hooks?.onRemoved(rows).catch(() => undefined);
+    let rows: PackVersionRecord[] = [];
+    let activeRows: PackVersionRecord[] = [];
+    let registryCleared = false;
+    try {
+      rows = await this.deps.registry.list();
+      activeRows = rows.filter((row) => row.active);
+      if (rows.length > 0) await this.deps.hooks?.onRemoved(rows);
+      await this.deps.registry.clear();
+      registryCleared = true;
+      // Registry and files are separate persistence domains. If file cleanup
+      // fails after the registry clear, a later clear can retry just the files.
+      await this.deps.files.clear();
+    } catch (error) {
+      // Before the registry clear, rows/files remain and the prior active
+      // indexes can be rebuilt. After it, do not resurrect deleted rows.
+      const rollbackErrors = registryCleared ? [] : await this.restoreIndexes(activeRows);
+      const failure = registryCleared
+        ? new PackManagerError(`could not clear pack files${docPaths(rows)}: ${errorMessage(error)}; the pack registry is already cleared; retry clearAll to finish file cleanup`)
+        : hookFailure(`could not clear pack documents${docPaths(rows)}`, error);
+      this.notify();
+      throw withRollbackErrors(failure, rollbackErrors);
+    }
     this.notify();
   }
 }
@@ -460,7 +677,7 @@ async function runEmbedPendingPass(manager: BrowserPackManager): Promise<void> {
   for (const record of await manager.pendingEmbeddings()) {
     const stored = await storedVersionDocs(manager, record);
     if (stored === null) continue;
-    const chunks = ingest.buildPackChunks(stored.manifest, stored.docs);
+    const chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
     if (await ingest.embedPackChunks(chunks)) await manager.markEmbedded(record.packId, record.version, true);
   }
   // A version became pending mid-run (install/activate during the pass): run
