@@ -31,6 +31,10 @@ NOT_A_CHECK = {
     "contracts/tests/store-interop/normalize_search.py": "module that migrate.py imports",
 }
 
+# The only pytest options that a step here can use. Others, such as
+# --collect-only, --setup-only and -k, can make pytest skip the check.
+PYTEST_OPTIONS = {"-q", "-v", "-x"}
+
 
 def _check_files() -> list[str]:
     return sorted(
@@ -76,15 +80,22 @@ def _commands(workflows: dict[str, dict]) -> list[list[str]]:
 def _starts(command: list[str], check: str) -> bool:
     """True for `python <check>`, `node <check>` and `[python -m] pytest <check>`.
 
-    False for `echo <check>`, and for `<check> || true`, which hides a failure.
+    False for `echo <check>`, for a pytest option not in PYTEST_OPTIONS, and for a
+    line with `|`, `;` or `&`, which can hide a failure (`<check> || true`). Also
+    False for `python <check>` if the file has no __main__ block: no test runs.
     """
-    if "||" in command:
+    if any(re.search(r"[|;&]", token) for token in command):
         return False
     if command[0] in ("python", "python3") and command[1:3] == ["-m", "pytest"]:
-        return check in command[3:]
+        command = command[2:]
     if command[0] == "pytest":
-        return check in command[1:]
-    return command[0] in ("python", "python3", "node") and command[1:2] == [check]
+        options = {token for token in command[1:] if token.startswith("-")}
+        return check in command[1:] and options <= PYTEST_OPTIONS
+    if command[1:2] != [check]:
+        return False
+    if command[0] in ("python", "python3"):
+        return "__main__" in (REPO_ROOT / check).read_text(encoding="utf-8")
+    return command[0] == "node"
 
 
 def _missing(checks: list[str], workflows: dict[str, dict]) -> list[str]:
@@ -128,7 +139,7 @@ def test_each_contract_check_runs_in_a_workflow():
     assert not missing, (
         "no workflow step runs these files. Add a step (the store-interop job in "
         "desktop-build.yml has the tools), or add the file to NOT_A_CHECK with a "
-        f"reason: {missing}"
+        f"reason. _starts gives the accepted commands: {missing}"
     )
 
 
@@ -155,7 +166,17 @@ def test_guard_names_a_check_whose_step_is_removed(step_end, expected):
         {"run": f"# python {V6_TEST}"},
         {"run": f"echo {V6_TEST}"},
         {"run": f"python -m pytest {V6_TEST} || true"},
+        {"run": f"python -m pytest {V6_TEST} -q; true"},
+        {"run": f"python -m pytest {V6_TEST} | tee log.txt"},
+        {"run": f"python -m pytest {V6_TEST} &"},
+        {"run": f"python -m pytest {V6_TEST} -q&"},
+        {"run": f"python -m pytest --collect-only {V6_TEST} -q"},
+        {"run": f"pytest {V6_TEST} --co"},
+        {"run": f"pytest --setup-only {V6_TEST}"},
+        {"run": f"pytest {V6_TEST} -k nothing"},
+        {"run": f"pytest {V6_TEST} --help"},
         {"run": f"python -m py_compile {V6_TEST}"},
+        {"run": f"python {V6_TEST}"},
         {"name": V6_TEST, "run": "python other.py"},
         {"with": {"key": f"hashFiles('{V6_TEST}')"}},
         {"run": f"python -m pytest {V6_TEST}", "continue-on-error": True},
@@ -165,6 +186,12 @@ def test_guard_names_a_check_whose_step_is_removed(step_end, expected):
 def test_guard_does_not_accept_a_mention_or_a_disabled_step(step):
     workflows = {"example.yml": {"jobs": {"example": {"steps": [step]}}}}
     assert _missing([V6_TEST], workflows) == [V6_TEST]
+
+
+@pytest.mark.parametrize("run", [f"python -m pytest {V6_TEST} -q", f"pytest {V6_TEST}"])
+def test_guard_accepts_a_step_that_runs_the_check(run):
+    workflows = {"example.yml": {"jobs": {"example": {"steps": [{"run": run}]}}}}
+    assert _missing([V6_TEST], workflows) == []
 
 
 def test_guard_names_a_new_file():
