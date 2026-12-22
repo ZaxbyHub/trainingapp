@@ -47,18 +47,18 @@ RUN Invoke-WebRequest -UseBasicParsing $env:PWSH_URL -OutFile C:\Tools\pwsh.zip;
 RUN $containerPath = 'C:\Tools\node;C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;C:\Tools\pwsh;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
-COPY requirements.txt .github/ci/llama-cpp-constraints.txt .github/ci/llama-cpp-wheel.txt ./
+COPY src/requirements.txt src/.github/ci/llama-cpp-constraints.txt src/.github/ci/llama-cpp-wheel.txt ./
 RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes --index-url https://abetlen.github.io/llama-cpp-python/whl/cpu -r llama-cpp-wheel.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip install --no-cache-dir -r requirements.txt -c llama-cpp-constraints.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip install --no-cache-dir pytest==9.2.0 pytest-cov==7.1.0 pytest-asyncio==1.5.0 pytest-timeout==2.4.0 httpx==0.29.0; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-COPY scripts/ci/windows-container/av.txt ./av.txt
-RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r av.txt; `
+COPY wheelhouse/ C:/wheelhouse/
+RUN python -m pip install --no-cache-dir --force-reinstall --no-deps --no-index --find-links=C:/wheelhouse --only-binary=:all: --require-hashes -r C:/wheelhouse/av.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-COPY . .
+COPY src/ .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
 RUN $version = pwsh.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'; `

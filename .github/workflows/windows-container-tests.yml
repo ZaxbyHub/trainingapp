@@ -15,7 +15,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  avdevice:
+    name: Build CI-only lavfi input library
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Same-run transfer only. No binary artifact, cache, or release.
+    outputs:
+      first: ${{ steps.device.outputs.first }}
+      second: ${{ steps.device.outputs.second }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.13'
+      - id: device
+        run: python -B scripts/ci/windows-container/pyav/build.py build
+
   pytest:
+    needs: avdevice
+    defaults:
+      run:
+        working-directory: context/src
     name: Python ${{ matrix.python }} / Server Core container
     runs-on: windows-2022
     timeout-minutes: 240
@@ -31,12 +53,24 @@ jobs:
             coverage: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: context/src
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.13'
+      - name: Verify and stage only the matching Server Core wheel
+        shell: pwsh
+        env:
+          AV_FIRST: ${{ needs.avdevice.outputs.first }}
+          AV_SECOND: ${{ needs.avdevice.outputs.second }}
+        run: python -B scripts/ci/windows-container/pyav/build.py stage '${{ matrix.python }}' ../wheelhouse
       - name: Require cold Docker store
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
       - name: Build pinned test image
         shell: pwsh
-        run: docker build --isolation process --no-cache --pull --build-arg PYTHON_IMAGE='${{ matrix.image }}' --tag trainingapp-windows-tests:${{ matrix.python }} --file scripts/ci/windows-container/Dockerfile .
+        run: docker build --isolation process --no-cache --pull --build-arg PYTHON_IMAGE='${{ matrix.image }}' --tag trainingapp-windows-tests:${{ matrix.python }} --file scripts/ci/windows-container/Dockerfile ..
       - name: Verify non-admin test identity
         shell: pwsh
         run: docker run --rm --isolation process trainingapp-windows-tests:${{ matrix.python }} python -c "import getpass; assert getpass.getuser() == 'ContainerUser', getpass.getuser(); print('identity=ContainerUser')"
@@ -95,8 +129,8 @@ jobs:
         with:
           name: trainingapp-windows-py${{ matrix.python }}-receipt
           path: |
-            pytest-junit.xml
-            windows-report.json
-            coverage.xml
+            context/src/pytest-junit.xml
+            context/src/windows-report.json
+            context/src/coverage.xml
           if-no-files-found: warn
           retention-days: 14
