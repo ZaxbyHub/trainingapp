@@ -61,6 +61,8 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps --no-index 
 COPY src/ .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
+RUN C:\venv\Scripts\python.exe scripts/ci/windows-container/stage_bge.py; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 RUN $version = pwsh.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'; `
     if ($LASTEXITCODE -ne 0 -or $version -cne '7.7.1') { throw 'Expected PowerShell Core 7.7.1' }; `
     python -c 'import av, httpx'; if ($LASTEXITCODE -ne 0) { `
