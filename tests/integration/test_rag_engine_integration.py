@@ -14,7 +14,12 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 # Mark all tests in this module as integration tests
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_data(monkeypatch, tmp_path):
+    monkeypatch.setattr("app_paths._user_data_dir_cache", tmp_path)
 
 
 @pytest.fixture
@@ -400,14 +405,27 @@ class TestRAGPipelineRemediation:
             assert 'n_results' in retrieval_args
             assert retrieval_args['n_results'] == 10
 
-    def test_neighbor_chunks_survive_reranking(self, temp_db_path, mock_llm):
+    def test_neighbor_chunks_survive_reranking(self, temp_db_path, mock_llm, monkeypatch):
         """Test that neighbor chunks are included via retrieval_window."""
         from rag_engine import RAGEngine, RAGConfig
-        from document_processor import DocumentChunk
+        import reranking
 
-        # Create engine with retrieval_window=2
-        config = RAGConfig(db_path=str(temp_db_path), retrieval_window=2, n_results=1, chunk_size=64, chunk_overlap=10)
+        # A single seed means any extra results must come from expansion.
+        config = RAGConfig(
+            db_path=str(temp_db_path), retrieval_window=2, n_results=1,
+            initial_retrieval_top_k=1, reranking_enabled=True, rerank_top_k=3,
+            chunk_size=64, chunk_overlap=10,
+        )
         engine = RAGEngine(config=config)
+        # Exercise the real reranker without loading cross-encoder weights.
+        monkeypatch.setattr(reranking, "_shared_instance", None)
+        monkeypatch.setattr(reranking, "_shared_model_name", None)
+        engine.reranker = reranking.CrossEncoderReranker(config.reranker_model)
+        scorer = MagicMock()
+        scorer.predict.side_effect = lambda pairs: [
+            len(set(q.lower().split()) & set(text.lower().split())) for q, text in pairs
+        ]
+        engine.reranker.model = scorer
 
         # Create a document where chunks are numbered (at least 1000 chars with clear topical sections)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -429,6 +447,10 @@ class TestRAGPipelineRemediation:
 
             # Verify that neighbor chunks were included (chunks_retrieved >= 2)
             assert result.chunks_retrieved >= 2
+            scorer.predict.assert_called_once()
+            assert result.retrieved_chunks
+            assert len({c["chunk_index"] for c in result.retrieved_chunks}) >= 2
+            assert all("score" in c for c in result.retrieved_chunks)
 
     def test_procedural_answer_contains_all_steps(self, temp_db_path, mock_llm):
         """Test that procedural content returns all steps in answer."""

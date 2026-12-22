@@ -97,10 +97,6 @@ _LEGACY_SKIP_REASON = (
 # (file, reason prefix) -> audited site count. Every entry must keep matching
 # at least one live site; a new unlisted site fails.
 MODULE_ALLOWLIST = {
-    "integration/test_rag_engine_integration.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "regression/test_defect_001_gui_gguf_wiring.py": {
         "count": 2,
         "reason": _LEGACY_SKIP_REASON,
