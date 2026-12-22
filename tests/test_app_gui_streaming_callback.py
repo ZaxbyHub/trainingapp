@@ -312,9 +312,6 @@ class TestTypingIndicatorShownDuringStreaming:
 class TestStreamingFinalizedWhenMessageArrives:
     """Task 4.2 Criterion 5: streaming message refs cleared when final message tuple arrives."""
 
-    @pytest.mark.skip(
-        reason="Attribute cleared via message queue in UI modernization (PR #10), not directly in _ask_question"
-    )
     def test_query_clears_streaming_ref_on_completion(self):
         """
         In _ask_question, after engine.query() returns, the query() inner function

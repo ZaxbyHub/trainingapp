@@ -129,10 +129,6 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "test_app_paths.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_main_gguf_path.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -179,7 +175,7 @@ DECORATOR_ALLOWLIST = {
     "test_app_gui_streaming_callback.py": {
         "Attribute cleared via message queue in UI modernization (PR ": {
             "reason": "Attribute cleared via message queue in UI modernization (PR ",
-            "sites": 2,
+            "sites": 1,
         },
         "Attribute initialized in __init__, not _create_widgets, in U": {
             "reason": "Attribute initialized in __init__, not _create_widgets, in U",
@@ -189,7 +185,7 @@ DECORATOR_ALLOWLIST = {
     "test_app_paths.py": {
         "Required model directories not present in CI": {
             "reason": "Required model directories not present in CI",
-            "sites": 3,
+            "sites": 1,
         },
     },
     "test_main_gguf_path.py": {
@@ -269,9 +265,6 @@ INLINE_ALLOWLIST = {
     "test_accessibility.py": _inline_entry("MockCTkEntry missing ", 1),
     "test_engine_factory.py": _inline_entry(
         "OS null-byte env var behavior differs on CI — DID NOT RAISE ValueError", 1
-    ),
-    "test_full_council_adversarial.py": _inline_entry(
-        "Source code inspection test — bare CTkButton found in _create_widgets", 1
     ),
     "test_llm_load_api_diagnostic.py": _inline_entry(
         "/ask/stream route not registered (no sse-starlette)", 1
