@@ -8,7 +8,8 @@ command `pytest tests/`) never collected them. This check fails when a
 
 Allowed extra roots come from pytest.ini's `testpaths` (parsed with a small
 regex, no pytest import needed). Files under node_modules/.agents/etc. are
-ignored via the same excludes as the corpus.
+ignored via the same excludes as the corpus. contracts/ is ignored too:
+tests/test_contract_checks_run_in_ci.py guards the checks in contracts/tests.
 """
 import re
 import sys

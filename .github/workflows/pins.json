@@ -33,8 +33,8 @@
     },
     {
       "action": "softprops/action-gh-release",
-      "sha": "88b783939ccdbabad21b9a37510aed7fad5f2e60",
-      "versions": ["v3", "v3.0.5"]
+      "sha": "76df9a0d4636bcedaa4271df5a97749b18adabf5",
+      "versions": ["v3.0.6"]
     },
     {
       "action": "benc-uk/workflow-dispatch",

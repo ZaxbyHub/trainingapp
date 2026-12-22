@@ -208,6 +208,8 @@ def test_python_empty_diff_fails_open():
         # matrix along (security.yml stays python-safe-false).
         ("conformance", [".github/workflows/security.yml"], True),
         ("python", [".github/workflows/security.yml"], False),
+        # issue #526: the contract-check guard must run when a step is deleted
+        ("conformance", [".github/workflows/desktop-build.yml"], True),
         ("pack", ["packtool/src/x.ts", "contracts/pack.schema.json"], True),
         ("pack", ["contracts/fixtures/source-docs/a.md"], True),
         ("pack", ["web_ui/src/lib/x.ts"], False),
@@ -503,6 +505,19 @@ def test_conformance_runs_the_wiring_guardrail():
     assert (
         "if" not in guard_steps[0]
     ), "conformance.yml: the wiring-guardrail step must be unconditional"
+
+
+def test_conformance_runs_the_contract_check_guard():
+    """Issue #526: the Tests matrix skips contracts/tests/** and
+    desktop-build.yml diffs, so the guard must run in python-conformance."""
+    job = _load_workflow("conformance.yml")["jobs"]["python-conformance"]
+    steps = [
+        step
+        for step in job["steps"]
+        if "pytest tests/test_contract_checks_run_in_ci.py" in str(step.get("run", ""))
+    ]
+    assert steps, "conformance.yml: python-conformance lost the contract-check guard"
+    assert "if" not in steps[0]
 
 
 def test_security_workflow_carries_the_contract_gate():
