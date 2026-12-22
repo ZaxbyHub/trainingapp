@@ -1,8 +1,9 @@
 # Harness contract guards (PR #220 review PRR-002): the five contract specs
 # added by issues #216/#219 police subjects that desktop-build.yml's paths
-# filters do not trigger on — bench/** (the harness runners),
-# scripts/** (the shared kill wrapper), web_ui/scripts/**, and
-# .github/workflows/** + pins.json (the action-pin record). This workflow runs
+# filters do not all trigger on — bench/** (the harness runners) and
+# scripts/** (the shared kill wrapper). It also covers web_ui/scripts/** and
+# .github/workflows/** + pins.json (the action-pin record), which
+# desktop-build.yml triggers on too (issue #507). This workflow runs
 # exactly those specs whenever a governed subject or the specs themselves
 # change, so the guards are never inert on the surface they govern.
 #

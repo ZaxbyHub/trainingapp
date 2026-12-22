@@ -19,6 +19,9 @@ def test_v6_column_is_rolled_back_when_version_update_fails(monkeypatch):
     with sqlite3.connect(":memory:") as conn:
         conn.executescript("""
             CREATE TABLE chunks (id TEXT PRIMARY KEY);
+            CREATE TABLE docs (id TEXT PRIMARY KEY);
+            CREATE TABLE doc_claims (doc_id TEXT NOT NULL, claimant TEXT NOT NULL);
+            INSERT INTO docs VALUES ('doc-1');
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
             INSERT INTO meta VALUES ('schema_version', '5');
             CREATE TRIGGER reject_version BEFORE UPDATE ON meta
@@ -30,5 +33,6 @@ def test_v6_column_is_rolled_back_when_version_update_fails(monkeypatch):
 
         assert [column[1] for column in conn.execute("PRAGMA table_info(chunks)")] == ["id"]
         conn.execute("DROP TRIGGER reject_version")
-        assert migration.migrate(conn) == 6
+        assert migration.migrate(conn) == migration.CURRENT_SCHEMA_VERSION
         assert [column[1] for column in conn.execute("PRAGMA table_info(chunks)")] == ["id", "page_number"]
+        assert conn.execute("SELECT doc_id FROM document_generations").fetchall() == [("doc-1",)]
