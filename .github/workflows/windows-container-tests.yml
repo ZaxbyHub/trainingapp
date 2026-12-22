@@ -52,7 +52,12 @@ jobs:
           $coverageExit = $LASTEXITCODE
           docker rm trainingapp-tests | Out-Null
           $removeExit = $LASTEXITCODE
+          $checkout = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          python scripts/ci/windows-container/receipt.py pytest-junit.xml windows-report.json '${{ matrix.python }}' $nativeExit $checkout
+          $receiptExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($receiptExit -ne 0) { throw 'Windows JUnit gate failed; inspect windows-report.json' }
           if ($junitExit -ne 0 -or -not (Test-Path -LiteralPath pytest-junit.xml -PathType Leaf)) { throw 'JUnit receipt copy failed' }
           if ($coverageExit -ne 0 -or -not (Test-Path -LiteralPath coverage.xml -PathType Leaf)) { throw 'Coverage receipt copy failed' }
           if ($removeExit -ne 0) { throw 'Test container removal failed' }
@@ -71,7 +76,12 @@ jobs:
           $junitExit = $LASTEXITCODE
           docker rm trainingapp-tests | Out-Null
           $removeExit = $LASTEXITCODE
+          $checkout = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          python scripts/ci/windows-container/receipt.py pytest-junit.xml windows-report.json '${{ matrix.python }}' $nativeExit $checkout
+          $receiptExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($receiptExit -ne 0) { throw 'Windows JUnit gate failed; inspect windows-report.json' }
           if ($junitExit -ne 0 -or -not (Test-Path -LiteralPath pytest-junit.xml -PathType Leaf)) { throw 'JUnit receipt copy failed' }
           if ($removeExit -ne 0) { throw 'Test container removal failed' }
           [xml]$j = Get-Content pytest-junit.xml
@@ -86,6 +96,7 @@ jobs:
           name: trainingapp-windows-py${{ matrix.python }}-receipt
           path: |
             pytest-junit.xml
+            windows-report.json
             coverage.xml
           if-no-files-found: warn
           retention-days: 14

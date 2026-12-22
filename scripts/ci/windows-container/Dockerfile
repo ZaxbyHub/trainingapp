@@ -37,7 +37,14 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv | Out-Null; `
     python -m venv C:\venv; `
     C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
 
-RUN $containerPath = 'C:\Tools\node;C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
+# test_windows_cold_pull.py runs its Docker stub under PowerShell Core.
+ENV PWSH_URL=https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip `
+    PWSH_SHA256=8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48
+RUN Invoke-WebRequest -UseBasicParsing $env:PWSH_URL -OutFile C:\Tools\pwsh.zip; `
+    if ((Get-FileHash C:\Tools\pwsh.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:PWSH_SHA256) { throw 'PowerShell digest mismatch' }; `
+    Expand-Archive C:\Tools\pwsh.zip C:\Tools\pwsh; Remove-Item C:\Tools\pwsh.zip
+
+RUN $containerPath = 'C:\Tools\node;C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;C:\Tools\pwsh;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY requirements.txt .github/ci/llama-cpp-constraints.txt .github/ci/llama-cpp-wheel.txt ./
@@ -45,10 +52,23 @@ RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip install --no-cache-dir -r requirements.txt -c llama-cpp-constraints.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
-    python -m pip install --no-cache-dir pytest pytest-cov pytest-asyncio pytest-timeout; `
+    python -m pip install --no-cache-dir pytest==9.2.0 pytest-cov==7.1.0 pytest-asyncio==1.5.0 pytest-timeout==2.4.0 httpx==0.29.0; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+COPY scripts/ci/windows-container/av.txt ./av.txt
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r av.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY . .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
+RUN $version = pwsh.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'; `
+    if ($LASTEXITCODE -ne 0 -or $version -cne '7.7.1') { throw 'Expected PowerShell Core 7.7.1' }; `
+    python -c 'import av, httpx'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Compile from the lockfile without Electron/native install hooks. The seam uses pure JS.
+RUN C:\Tools\node\npm.cmd --prefix desktop ci --ignore-scripts --no-audit --no-fund; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    C:\Tools\node\npm.cmd --prefix desktop run compile; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    if (-not (Test-Path desktop\dist\main\backend\dev-server.js -PathType Leaf)) { throw 'Desktop compile missing output' }
+ENV RUN_EVAL_INTEGRATION=1
 CMD ["python", "-m", "pytest", "tests/", "-q", "--tb=short", "-ra", "--durations=25", "--timeout=600", "--timeout-method=thread"]
