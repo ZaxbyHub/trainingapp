@@ -63,7 +63,9 @@ RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
 RUN $version = pwsh.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'; `
     if ($LASTEXITCODE -ne 0 -or $version -cne '7.7.1') { throw 'Expected PowerShell Core 7.7.1' }; `
-    python -c 'import av, httpx'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    python -c 'import av, httpx'; if ($LASTEXITCODE -ne 0) { `
+        $importExit = $LASTEXITCODE; python scripts/ci/windows-container/diagnose_av.py; exit $importExit `
+    }
 # Compile from the lockfile without Electron/native install hooks. The seam uses pure JS.
 RUN C:\Tools\node\npm.cmd --prefix desktop ci --ignore-scripts --no-audit --no-fund; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
