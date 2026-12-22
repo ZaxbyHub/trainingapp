@@ -1,7 +1,7 @@
 """
 Regression tests for Defect 003: URL Validation Restrictions
 
-Defect: api_server.validate_url() rejects legitimate URLs including:
+Historical defect: api_server.validate_url() rejects legitimate URLs including:
 - localhost and 127.0.0.1
 - Private IP addresses (192.168.x.x, 10.x.x.x)
 - Non-standard ports
@@ -13,10 +13,11 @@ Expected fix:
 - Update lifespan to pass appropriate flags for different URL types
 """
 
+import ipaddress
+
 import pytest
 
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
-import ipaddress
+pytestmark = pytest.mark.usefixtures("validator_dns")
 
 
 def test_validate_url_accepts_localhost_when_allowed():
@@ -165,7 +166,7 @@ def test_lifespan_allows_localhost_for_ollama():
     Ollama typically runs on localhost:11434, which should be allowed
     for the RAG_OLLAMA_URL environment variable.
 
-    Fix applied in Phase 16: lifespan now passes allow_local=True for Ollama URLs.
+    This checks the shared validator, not application startup.
     """
     from api_server import validate_url
 

@@ -408,3 +408,28 @@ types of content for document processing tests.
 The third paragraph provides additional data for testing."""
     file_path.write_text(content, encoding="utf-8")
     yield file_path
+
+
+@pytest.fixture
+def validator_dns(monkeypatch):
+    """Resolve only the legacy URL examples, keeping real IP policy checks."""
+    import socket
+    from types import SimpleNamespace
+
+    import security
+
+    hosts = {
+        "localhost": "127.0.0.1",
+        "example.com": "93.184.216.34",
+        "api.openai.com": "93.184.216.34",
+    }
+
+    def resolve(host, port, *, type):
+        return socket.getaddrinfo(
+            hosts.get(host, host), port, type=type, flags=socket.AI_NUMERICHOST
+        )
+
+    resolver = SimpleNamespace(
+        getaddrinfo=resolve, SOCK_STREAM=socket.SOCK_STREAM, gaierror=socket.gaierror
+    )
+    monkeypatch.setattr(security, "socket", resolver)

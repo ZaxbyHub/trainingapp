@@ -113,10 +113,6 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "regression/test_defect_003_url_validation.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "regression/test_defect_004_upload_source.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -221,7 +217,7 @@ DECORATOR_ALLOWLIST = {
     "test_rag_pipeline_edge_cases.py": {
         "Requires real embedding model — incompatible with conftest m": {
             "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 8,
+            "sites": 3,
         },
     },
     "test_security.py": {

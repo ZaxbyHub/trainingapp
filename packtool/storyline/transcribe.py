@@ -354,7 +354,6 @@ def default_runner(media_path: str, spec: RunnerSpec) -> dict:
     honest ASR result for silence — instead of a decoder error."""
     try:
         import av
-        from faster_whisper import WhisperModel
     except ImportError as exc:  # pragma: no cover - exercised only without dep
         raise TranscribeError(
             "faster-whisper is not installed; install it on the build machine: "
@@ -365,6 +364,15 @@ def default_runner(media_path: str, spec: RunnerSpec) -> dict:
         if len(container.streams.audio) == 0:
             duration_ms = int(container.duration / 1000) if container.duration else None
             return {"cues": [], "duration_ms": duration_ms, "note": "no audio stream"}
+
+    # Silent bumpers need only the container probe, not the ASR runtime.
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise TranscribeError(
+            "faster-whisper is not installed; install it on the build machine: "
+            "pip install faster-whisper (docs/training-transcription.md)"
+        ) from exc
 
     key = (spec.model_id, spec.compute_type, spec.cpu_threads)
     model = _MODEL_CACHE.get(key)
