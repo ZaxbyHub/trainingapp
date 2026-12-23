@@ -346,17 +346,43 @@ def collect_prior_test_cycles():
     gc.collect()
 
 
+def _release_benchmark_db(db_path):
+    # Chroma 0.4.16 keeps Systems alive after the last client dies. Never
+    # clear the process-wide cache: other fixtures may own active clients.
+    from chromadb.api.client import SharedSystemClient
+    from chromadb.segment.impl.manager.local import LocalSegmentManager
+    from chromadb.segment.impl.vector.local_persistent_hnsw import (
+        PersistentLocalHnswSegment,
+    )
+
+    system = SharedSystemClient._identifer_to_system.pop(str(db_path), None)
+    if system is not None:
+        system.stop()
+        # stop() unsubscribes segments but does not close HNSW files.
+        for manager in system.components():
+            if isinstance(manager, LocalSegmentManager):
+                for segment in manager._instances.values():
+                    if isinstance(segment, PersistentLocalHnswSegment):
+                        segment.close_persistent_index()
+
+
 @pytest.fixture
 def temp_benchmark_db(tmp_path):
     """Clean, isolated ChromaDB directory for each benchmark."""
+    import re
+    import shutil
+    from contextlib import ExitStack
+
     db_path = tmp_path / "bench_db"
     db_path.mkdir()
     yield str(db_path)
-    # Explicit cleanup
-    import shutil
-
-    if db_path.exists():
-        shutil.rmtree(db_path, ignore_errors=True)
+    # Only numeric siblings belong to the per-count and per-batch loops.
+    # A locked directory must not prevent cleanup of the other Systems.
+    with ExitStack() as cleanup:
+        for path in tmp_path.iterdir():
+            if path == db_path or re.fullmatch(r"bench_db_(?:mp|bs)[0-9]+", path.name):
+                cleanup.callback(shutil.rmtree, path)
+                cleanup.callback(_release_benchmark_db, path)
 
 
 @pytest.fixture
@@ -902,6 +928,7 @@ class TestMemoryProfiling:
                 )
 
             del store
+            _release_benchmark_db(db_path)
             gc.collect()
 
         if len(mem_deltas) >= 2 and chunk_counts[-1] > chunk_counts[0]:

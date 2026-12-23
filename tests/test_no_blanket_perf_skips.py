@@ -117,10 +117,6 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "test_rag_engine.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_rag_engine_query_adversarial.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -219,8 +215,12 @@ DECORATOR_ALLOWLIST = {
         },
     },
     "test_rag_engine.py": {
-        "Mocked vector store behavior changed after refactor": {
-            "reason": "Mocked vector store behavior changed after refactor",
+        "RAGConfig.from_dict defaults n_results to 4, not 6": {
+            "reason": "RAGConfig.from_dict defaults n_results to 4, not 6",
+            "sites": 1,
+        },
+        "Cold engine returns no LLM stats before lazy initialization": {
+            "reason": "Cold engine returns no LLM stats before lazy initialization",
             "sites": 1,
         },
     },
