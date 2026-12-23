@@ -6,20 +6,17 @@ SHELL ["powershell", "-NoLogo", "-NoProfile", "-Command", "$ErrorActionPreferenc
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 `
     MINGIT_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-busybox-64-bit.zip `
     MINGIT_SHA256=baa40c1b8d5897826f47c2b819156553b89833bc52cb42cdfca7d1f0faeed34a `
-    VS_BUILDTOOLS_URL=https://download.visualstudio.microsoft.com/download/pr/818333a1-5ddd-4c7f-90ab-8c5c9d9fe944/83fd908a87523ed6430a7ab69473ff075ee55f04b69d7c6ee0cee1b9a30aa2f0/vs_BuildTools.exe `
-    VS_BUILDTOOLS_SHA256=83fd908a87523ed6430a7ab69473ff075ee55f04b69d7c6ee0cee1b9a30aa2f0
+    VC_REDIST_URL=https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe `
+    VC_REDIST_SHA256=cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b
 
-# VS 17.14.47 Build Tools (VC++ x64 workload) — pinned by digest; required by
-# source-built wheels such as chroma-hnswlib on CPython 3.12 (no win_amd64 wheel).
+# Only the runtime (including OpenMP) belongs in the test image.
 RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
-    Invoke-WebRequest -UseBasicParsing $env:VS_BUILDTOOLS_URL -OutFile C:\Tools\vs_buildtools.exe; `
-    if ((Get-FileHash C:\Tools\vs_buildtools.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:VS_BUILDTOOLS_SHA256) { throw 'VS Build Tools digest mismatch' }; `
-    $p = Start-Process -FilePath C:\Tools\vs_buildtools.exe -ArgumentList '--quiet','--wait','--norestart','--add','Microsoft.VisualStudio.Workload.VCTools','--includeRecommended' -Wait -PassThru; `
-    if ($p.ExitCode -ne 0) { throw "VS Build Tools install failed: $($p.ExitCode)" }; `
-    Remove-Item -LiteralPath C:\Tools\vs_buildtools.exe -Force; `
-    $cl = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; `
-    if (-not $cl) { throw 'cl.exe missing after VS install' }; `
-    Write-Host "VS Build Tools OK: $($cl.FullName)"
+    Invoke-WebRequest -UseBasicParsing $env:VC_REDIST_URL -OutFile C:\Tools\redist.exe; `
+    if ((Get-FileHash C:\Tools\redist.exe -Algorithm SHA256).Hash -ne $env:VC_REDIST_SHA256) { throw 'VC runtime digest mismatch' }; `
+    $p = Start-Process -FilePath C:\Tools\redist.exe -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru; `
+    if ($p.ExitCode -notin 0,3010) { throw "VC runtime install failed: $($p.ExitCode)" }; `
+    Remove-Item -LiteralPath C:\Tools\redist.exe -Force; `
+    foreach ($dll in 'msvcp140.dll','vcruntime140.dll','vcomp140.dll') { if (-not (Test-Path -PathType Leaf C:\Windows\System32\$dll)) { throw "Missing VC runtime: $dll" } }
 
 # Pinned Node 22 (digest-verified): the release-bundle checker and the
 # quality harness are Node scripts required by the documented suite.
@@ -47,6 +44,10 @@ RUN Invoke-WebRequest -UseBasicParsing $env:PWSH_URL -OutFile C:\Tools\pwsh.zip;
 RUN $containerPath = 'C:\Tools\node;C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;C:\Tools\pwsh;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
+COPY hnsw/ C:/hnsw/
+RUN python -m pip install --no-cache-dir --force-reinstall --no-deps --no-index --find-links=C:/hnsw --only-binary=:all: --require-hashes -r C:/hnsw/hnsw.txt; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+ENV PIP_ONLY_BINARY=chroma-hnswlib
 COPY src/requirements.txt src/.github/ci/llama-cpp-constraints.txt src/.github/ci/llama-cpp-wheel.txt ./
 RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes --index-url https://abetlen.github.io/llama-cpp-python/whl/cpu -r llama-cpp-wheel.txt; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
@@ -61,6 +62,8 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps --no-index 
 COPY src/ .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null
 USER ContainerUser
+RUN C:\venv\Scripts\python.exe -I scripts/ci/windows-container/smoke_hnsw.py; `
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 RUN C:\venv\Scripts\python.exe scripts/ci/windows-container/stage_bge.py; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 RUN $version = pwsh.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'; `

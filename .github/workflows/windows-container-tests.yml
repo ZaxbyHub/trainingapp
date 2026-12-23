@@ -65,6 +65,26 @@ jobs:
           AV_FIRST: ${{ needs.avdevice.outputs.first }}
           AV_SECOND: ${{ needs.avdevice.outputs.second }}
         run: python -B scripts/ci/windows-container/pyav/build.py stage '${{ matrix.python }}' ../wheelhouse
+      - name: Stage the published CP311 HNSW wheel
+        if: matrix.python == '3.11'
+        shell: pwsh
+        run: python -B scripts/ci/windows-container/hnsw.py '${{ matrix.python }}' ../hnsw
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python == '3.12'
+        id: hnsw_python
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Build CP312 HNSW on the hosted runner, not in Server Core
+        if: matrix.python == '3.12'
+        shell: cmd
+        env:
+          HNSW_PYTHON: ${{ steps.hnsw_python.outputs.python-path }}
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44
+          if errorlevel 1 exit /b 1
+          "%HNSW_PYTHON%" -I -B scripts\ci\windows-container\hnsw.py "${{ matrix.python }}" ..\hnsw
+          exit /b %errorlevel%
       - name: Require cold Docker store
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
