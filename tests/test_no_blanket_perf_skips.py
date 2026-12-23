@@ -101,10 +101,6 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "regression/test_defect_004_upload_source.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_app_gui_role_header_timestamp.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -175,6 +171,10 @@ DECORATOR_ALLOWLIST = {
         },
     },
     "regression/test_defect_004_upload_source.py": {
+        "Existing filename contract mismatch; unresolved and not coun": {
+            "reason": "Existing filename contract mismatch; unresolved and not coun",
+            "sites": 1,
+        },
         "tkinter.tclError — no GUI in CI environment": {
             "reason": "tkinter.tclError — no GUI in CI environment",
             "sites": 2,
