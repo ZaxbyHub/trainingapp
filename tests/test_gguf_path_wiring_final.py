@@ -19,15 +19,8 @@ def _get_last_call_args(mock):
 class TestGGUFPathWiring:
     """Tests for GGUF path wiring functionality."""
 
-    def setup_method(self):
-        """Reset SmartLLM mock state before each test to avoid test pollution."""
-        # Clear any cached imports that might have SmartLLM references
-        import sys
-        # Force re-import of rag_engine to get fresh references
-        if 'rag_engine' in sys.modules:
-            import importlib
-            import rag_engine
-            importlib.reload(rag_engine)
+    # Each patch creates a fresh SmartLLM mock. Reloading rag_engine would
+    # replace the public classes other tests imported during collection.
 
     def test_rag_engine_accepts_gguf_path_parameter(self):
         """Test that RAGEngine accepts gguf_path parameter without error."""
