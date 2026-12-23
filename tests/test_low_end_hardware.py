@@ -645,7 +645,7 @@ class TestSlowDisk:
         ), "Slow disk should increase load time"
         assert slow_load_time >= 0.1, "Should include simulated delay"
 
-    def test_large_vector_db_operations_slow_io(self, tmp_path):
+    def test_large_vector_db_operations_slow_io(self, tmp_path, request):
         """Test operations on large vector database with slow I/O."""
         from vector_store import VectorStore
 
@@ -665,6 +665,11 @@ class TestSlowDisk:
             for i in range(chunk_count)
         ]
 
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            from scripts.ci.windows_benchmark import snapshot
+
+            snapshot(request, "before", store)
+
         # Measure add operation
         start = time.time()
         added = store.add_chunks(chunks)
@@ -676,6 +681,15 @@ class TestSlowDisk:
         start = time.time()
         results = store.search("document chunk number 100", n_results=10)
         search_time = time.time() - start
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            snapshot(
+                request,
+                "after",
+                store,
+                add_seconds=add_time,
+                search_seconds=search_time,
+            )
 
         assert len(results) > 0, "Should return search results"
 

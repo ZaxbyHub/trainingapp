@@ -542,6 +542,7 @@ class TestDocumentIngestionPerformance:
         chromadb_available,
         psutil_available,
         batch_size,
+        request,
     ):
         """Batch ingestion of N small documents."""
         from document_processor import DocumentProcessor
@@ -559,6 +560,11 @@ class TestDocumentIngestionPerformance:
             p = Path(temp_doc_dir) / f"batch_doc_{i:04d}.txt"
             _create_test_txt(p, text)
             doc_paths.append(p)
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            from scripts.ci.windows_benchmark import snapshot
+
+            snapshot(request, "before", store)
 
         sampler = MemorySampler(interval_ms=50)
         if psutil_available:
@@ -588,6 +594,16 @@ class TestDocumentIngestionPerformance:
             latencies_ms=[total_latency_ms],
             memory_samples_mb=sampler.samples + [mem_after],
         )
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            snapshot(
+                request,
+                "after",
+                store,
+                baseline_mb=mem_before,
+                final_mb=mem_after,
+                peak_mb=result.peak_memory_mb,
+            )
 
         assert len(all_chunks) >= batch_size
         assert (
@@ -760,7 +776,12 @@ class TestMemoryProfiling:
     """Detailed memory profiling across operations."""
 
     def test_peak_memory_during_ingestion(
-        self, temp_benchmark_db, temp_doc_dir, chromadb_available, psutil_available
+        self,
+        temp_benchmark_db,
+        temp_doc_dir,
+        chromadb_available,
+        psutil_available,
+        request,
     ):
         """Track peak RSS memory during document ingestion."""
         if not psutil_available:
@@ -779,6 +800,11 @@ class TestMemoryProfiling:
         doc_path = Path(temp_doc_dir) / "mem_test.txt"
         _create_test_txt(doc_path, text)
 
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            from scripts.ci.windows_benchmark import snapshot
+
+            snapshot(request, "before", store)
+
         sampler = MemorySampler(interval_ms=20)
         sampler.start()
 
@@ -791,6 +817,16 @@ class TestMemoryProfiling:
         mem_samples = sampler.stop()
         peak = max(mem_samples) if mem_samples else baseline
         delta = peak - baseline
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            snapshot(
+                request,
+                "after",
+                store,
+                baseline_mb=baseline,
+                peak_mb=peak,
+                delta_mb=delta,
+            )
 
         assert delta < 1500, f"Memory spike too large during ingestion: {delta:.0f}MB"
 

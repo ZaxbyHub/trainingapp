@@ -127,6 +127,8 @@ jobs:
         run: python scripts/ci/windows-container/stage_bge.py
 
       - name: Run tests
+        env:
+          WINDOWS_BENCH_DIAG: "1"
         # -q + -ra: quiet output with a skip/fail summary (full -v logs of a
         # ~2800-test suite are unreadable and slower). --durations=25 names
         # the true per-test stragglers so optimization is data-driven.
