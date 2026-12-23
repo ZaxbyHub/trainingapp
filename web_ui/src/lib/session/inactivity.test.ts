@@ -230,7 +230,11 @@ describe('inactivity auto-clear (AC6)', () => {
     frame.focus();
     await vi.advanceTimersByTimeAsync(20 * MIN);
     expect(h.persistedClear).not.toHaveBeenCalled();
-    frame.blur();
+    // jsdom ignores blur() on a focused iframe, so focus an app control.
+    const control = document.createElement('button');
+    document.body.append(control);
+    control.focus();
+    expect(document.activeElement).toBe(control);
     await vi.advanceTimersByTimeAsync(INACTIVITY_REARM_POLL_MS);
     expect(h.persistedClear).toHaveBeenCalledTimes(1);
   });
