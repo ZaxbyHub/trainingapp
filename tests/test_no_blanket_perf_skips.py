@@ -206,32 +206,16 @@ DECORATOR_ALLOWLIST = {
             "sites": 1,
         },
     },
-    "test_rag_pipeline_edge_cases.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 3,
-        },
-    },
     "test_security.py": {
         "DEFAULT_ALLOWED_PORTS is {80, 443}, 11434 is not included by": {
             "reason": "DEFAULT_ALLOWED_PORTS is {80, 443}, 11434 is not included by",
             "sites": 2,
         },
     },
-    "test_vector_store.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 5,
-        },
-        "Mock embeddings produce unexpected similarity ordering — win": {
-            "reason": "Mock embeddings produce unexpected similarity ordering — win",
-            "sites": 1,
-        },
-    },
     "test_vector_store_hardening.py": {
         "Requires real embedding model — incompatible with conftest m": {
             "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 8,
+            "sites": 3,
         },
     },
 }
@@ -247,7 +231,6 @@ def _inline_entry(reason: str, sites: int) -> dict:
 # Two-sided like the other registers: a new unlisted site fails, and an entry
 # that no longer matches any live site fails as stale.
 INLINE_ALLOWLIST = {
-    "integration/test_gguf_wiring.py": _inline_entry("ChromaDB KeyError ", 1),
     "integration/test_workflows.py": {
         **_inline_entry("Engine not initialized - skipping ingestion tests", 1),
         **_inline_entry("Engine not initialized", 2),
@@ -259,12 +242,8 @@ INLINE_ALLOWLIST = {
     "test_llm_load_api_diagnostic.py": _inline_entry(
         "/ask/stream route not registered (no sse-starlette)", 1
     ),
-    "test_gguf_path_wiring_final.py": _inline_entry("ChromaDB KeyError ", 2),
     "test_phase1_adversarial.py": _inline_entry(
         "Windows 8.3 short name path mismatch on CI — temp path case differs", 2
-    ),
-    "test_vector_store.py": _inline_entry(
-        "Embedding similarity is non-deterministic across Python versions", 1
     ),
 }
 

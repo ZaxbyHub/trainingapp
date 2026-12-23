@@ -121,13 +121,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c .github/ci/llama-cpp-constraints.txt
           pip install pytest pytest-cov pytest-asyncio pytest-timeout
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --force-reinstall --no-deps --only-binary=:all: --require-hashes -r scripts/ci/windows-container/av.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
+
+      - name: Verify PyAV and eval imports
+        run: python -c 'import av, httpx'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Compile desktop for the retrieval seam
+        run: |
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix desktop run compile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path desktop/dist/main/backend/dev-server.js -PathType Leaf)) { throw 'Desktop compile missing output' }
 
       - name: Stage and verify pinned BGE weights
         run: python scripts/ci/windows-container/stage_bge.py
 
       - name: Run tests
         env:
+          RUN_EVAL_INTEGRATION: "1"
           WINDOWS_BENCH_DIAG: "1"
         # -q + -ra: quiet output with a skip/fail summary (full -v logs of a
         # ~2800-test suite are unreadable and slower). --durations=25 names

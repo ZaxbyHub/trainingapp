@@ -60,9 +60,13 @@ class TestGGUFPathWiring:
 
             assert engine.gguf_path == "/path/to/model.gguf"
 
-    def test_create_engine_from_env_reads_env_var(self):
+    def test_create_engine_from_env_reads_env_var(
+        self, monkeypatch, temp_chroma_db
+    ):
         """Test that create_engine_from_env reads RAG_GGUF_PATH env var correctly."""
-        pytest.skip("ChromaDB KeyError '_type' on CI — collection config incompatibility")
+        from config import get_settings  # Resolve the same module as the factory.
+
+        monkeypatch.setattr(get_settings(), "rag_db_path", str(temp_chroma_db))
         # Set the environment variable
         with patch.dict(os.environ, {"RAG_GGUF_PATH": "/env/path/to/model.gguf"}):
             # Mock the SmartLLM to avoid actual LLM instantiation
@@ -71,6 +75,7 @@ class TestGGUFPathWiring:
                 mock_smart_llm.return_value = mock_smart_llm_instance
 
                 engine = create_engine_from_env()
+                engine._ensure_llm()  # SmartLLM is created lazily.
 
                 # Verify that SmartLLM was called with the correct gguf_path from env
                 # Check LAST call for robustness
@@ -79,9 +84,13 @@ class TestGGUFPathWiring:
                 assert call_args is not None
                 assert call_args['gguf_path'] == "/env/path/to/model.gguf"
 
-    def test_create_engine_from_env_passes_gguf_path_to_rag_engine(self):
+    def test_create_engine_from_env_passes_gguf_path_to_rag_engine(
+        self, monkeypatch, temp_chroma_db
+    ):
         """Test that create_engine_from_env passes gguf_path to RAGEngine."""
-        pytest.skip("ChromaDB KeyError '_type' on CI — collection config incompatibility")
+        from config import get_settings  # Resolve the same module as the factory.
+
+        monkeypatch.setattr(get_settings(), "rag_db_path", str(temp_chroma_db))
         # Set the environment variable
         with patch.dict(os.environ, {"RAG_GGUF_PATH": "/env/path/to/model.gguf"}):
             # Mock the SmartLLM to avoid actual LLM instantiation

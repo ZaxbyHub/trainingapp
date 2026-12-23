@@ -727,9 +727,6 @@ class TestVectorStoreEdgeCases:
         chunks = store.get_chunks("", n_results=3)
         assert isinstance(chunks, list)
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
     def test_add_chunks_with_none_metadata(self, temp_chroma_db):
         """Chunks with None metadata should not crash."""
         pytest.importorskip("chromadb")
@@ -1081,7 +1078,7 @@ class TestResourceExhaustion:
         importlib.util.find_spec("sentence_transformers") is None,
         reason="sentence-transformers not installed (pip install sentence-transformers)",
     )
-    def test_embedding_model_not_found(self, temp_chroma_db):
+    def test_embedding_model_not_found(self, temp_chroma_db, tmp_path, monkeypatch):
         """A model name that resolves to nothing must fail loudly at first use.
 
         VectorStore construction is deliberately lazy (and a staged default
@@ -1092,15 +1089,10 @@ class TestResourceExhaustion:
         pytest.importorskip("sentence_transformers")
         from vector_store import VectorStore
 
-        staged_default = (
-            Path(__file__).resolve().parent.parent / "models" / "bge-small-en-v1.5"
-        )
-        if staged_default.is_dir() and any(staged_default.iterdir()):
-            pytest.skip(
-                "artifact present: models/bge-small-en-v1.5 overrides the "
-                "supplied model name (lazy fallback contract) - run on a "
-                "machine without staged weights"
-            )
+        # Bundled model lookup is relative to the working directory.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        assert not Path("models/bge-small-en-v1.5").exists()
 
         store = VectorStore(
             db_path=str(temp_chroma_db),
@@ -1135,10 +1127,7 @@ class TestResourceExhaustion:
         except Exception:
             pass  # Also acceptable - can't even create the store
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
-    def test_disk_full_simulation(self, temp_chroma_db):
+    def test_disk_full_simulation(self, temp_chroma_db, monkeypatch):
         """Simulate disk full by making ChromaDB operations fail."""
         pytest.importorskip("chromadb")
         pytest.importorskip("sentence_transformers")
@@ -1149,12 +1138,10 @@ class TestResourceExhaustion:
         )
 
         # Mock collection.add to simulate disk full
-        original_add = store.collection.add
-
         def simulate_disk_full(*args, **kwargs):
             raise OSError("No space left on device")
 
-        store.collection.add = simulate_disk_full
+        monkeypatch.setattr(type(store.collection), "add", simulate_disk_full)
 
         chunks = [DocumentChunk(text="test", source="test.txt", chunk_index=0)]
 
@@ -1439,9 +1426,6 @@ class TestPropertyInvariants:
 class TestAdversarialOversizedInputs:
     """Adversarial oversized inputs across the pipeline."""
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
     def test_vector_store_oversized_text_chunk(self, temp_chroma_db):
         """Very large chunk text should be handled."""
         pytest.importorskip("chromadb")

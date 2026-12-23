@@ -46,9 +46,13 @@ to the actual llama-cpp-python library for model loading.
             # Verify the path is stored
             assert engine.gguf_path == test_path
     
-    def test_create_engine_from_env_uses_rag_gguf_path(self):
+    def test_create_engine_from_env_uses_rag_gguf_path(
+        self, monkeypatch, temp_chroma_db
+    ):
         """Test that create_engine_from_env reads RAG_GGUF_PATH from environment."""
-        pytest.skip("ChromaDB KeyError '_type' on CI — collection config incompatibility")
+        from config import get_settings  # Resolve the same module as the factory.
+
+        monkeypatch.setattr(get_settings(), "rag_db_path", str(temp_chroma_db))
         from engine_factory import create_engine_from_env
         
         test_path = "/env/test_model.gguf"
