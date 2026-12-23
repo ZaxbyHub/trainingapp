@@ -97,14 +97,6 @@ _LEGACY_SKIP_REASON = (
 # (file, reason prefix) -> audited site count. Every entry must keep matching
 # at least one live site; a new unlisted site fails.
 MODULE_ALLOWLIST = {
-    "regression/test_defect_001_gui_gguf_wiring.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_002_api_gguf_env.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "regression/test_defect_003_adversarial.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -113,27 +105,11 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "regression/test_defect_005_upload_mismatch.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_006_build_path.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_app_gui_role_header_timestamp.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "test_main_gguf_path.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_phase1_adversarial.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_phase1_adversarial_zero_trust.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
@@ -156,6 +132,48 @@ MODULE_ALLOWLIST = {
 }
 
 DECORATOR_ALLOWLIST = {
+    "test_phase1_adversarial_zero_trust.py": {
+        "_resolve_gguf_path ignores whitespace-only paths instead of ": {
+            "reason": "_resolve_gguf_path ignores whitespace-only paths instead of ",
+            "sites": 1,
+        },
+        "engine_factory no longer exports DEFAULT_BUNDLED_GGUF": {
+            "reason": "engine_factory no longer exports DEFAULT_BUNDLED_GGUF",
+            "sites": 1,
+        },
+        "engine_factory no longer exports DEFAULT_BUNDLED_GGUF for co": {
+            "reason": "engine_factory no longer exports DEFAULT_BUNDLED_GGUF for co",
+            "sites": 1,
+        },
+        "_resolve_gguf_path expects a string and calls strip(), which": {
+            "reason": "_resolve_gguf_path expects a string and calls strip(), which",
+            "sites": 1,
+        },
+    },
+    "regression/test_defect_001_gui_gguf_wiring.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 5,
+        },
+    },
+    "regression/test_defect_002_api_gguf_env.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 1,
+        },
+    },
+    "regression/test_defect_005_upload_mismatch.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 3,
+        },
+    },
+    "regression/test_defect_006_build_path.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 7,
+        },
+    },
     "regression/test_defect_004_upload_source.py": {
         "tkinter.tclError — no GUI in CI environment": {
             "reason": "tkinter.tclError — no GUI in CI environment",
@@ -235,7 +253,6 @@ INLINE_ALLOWLIST = {
         **_inline_entry("Engine not initialized - skipping ingestion tests", 1),
         **_inline_entry("Engine not initialized", 2),
     },
-    "test_accessibility.py": _inline_entry("MockCTkEntry missing ", 1),
     "test_engine_factory.py": _inline_entry(
         "OS null-byte env var behavior differs on CI — DID NOT RAISE ValueError", 1
     ),

@@ -15,14 +15,13 @@ Expected alignment:
 
 import pytest
 
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
 from unittest.mock import Mock, patch, MagicMock
 from pathlib import Path
 
 
-pytestmark = pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_gui_supports_file_upload():
     """
     Test that GUI supports uploading individual files, not just folders.
@@ -167,6 +166,7 @@ def test_gui_and_api_upload_capabilities_aligned():
 
 
 @pytest.mark.xfail(reason="GUI file upload button not yet implemented - documented limitation")
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_gui_has_file_upload_ui_element():
     """
     Test that GUI provides UI element for file upload.
@@ -219,7 +219,6 @@ def test_gui_has_file_upload_ui_element():
         pytest.fail("GUI should have file upload button separate from folder upload")
 
 
-@pytest.mark.xfail(reason="API multiple file upload not yet implemented - documented limitation")
 def test_api_supports_multiple_file_upload():
     """
     Test that API endpoint accepts multiple files in single request.
@@ -311,7 +310,6 @@ def test_upload_feature_parity_matrix():
     assert len(gaps) > 0, "Upload feature gaps documented per Phase 18"
 
 
-@pytest.mark.xfail(reason="API folder upload endpoint not yet implemented - documented limitation")
 def test_api_folder_upload_endpoint():
     """
     Test API folder upload endpoint specification.
@@ -354,6 +352,7 @@ def test_api_folder_upload_endpoint():
 
 
 @pytest.mark.xfail(reason="GUI file picker enhancement not yet implemented - documented limitation")
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_gui_file_picker_options():
     """
     Test that GUI file picker supports both file and folder selection.
