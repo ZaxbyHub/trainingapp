@@ -156,8 +156,8 @@ jobs:
   # from a registry outage (both exit 1), so collection and classification
   # live in scripts/audit_gate.py (payload-based, two retries, fail-closed);
   # HIGH/CRITICAL advisories are cleared only by unexpired owner-named
-  # entries in .github/audit-allowlist.json — currently empty after the
-  # JavaScript advisory families were remediated. Electron is a
+  # entries in .github/audit-allowlist.json — currently one
+  # expiring plist exception, issue 533. Electron is a
   # devDependency but ships, so
   # the gate audits the FULL graph (no --omit=dev).
   dependency-audit:
