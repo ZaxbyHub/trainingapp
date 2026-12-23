@@ -93,7 +93,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/tk/Scripts/python.exe" -m pip install pytest==9.2.0 pytest-asyncio==1.5.0 customtkinter==6.0.0 pydantic-settings==2.16.4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP/tk/Scripts/python.exe" -B -m unittest discover -s scripts/ci/windows-container
+          & "$env:RUNNER_TEMP/tk/Scripts/python.exe" -B -m pytest -q tests/test_windows_desktop_receipt.py
       - name: Run documented pytest matrix with coverage
         if: matrix.coverage
         shell: pwsh
@@ -118,8 +118,8 @@ jobs:
           [xml]$j = Get-Content pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "pytest_total=$tot floor=3000"
-          if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
+          Write-Host "pytest_total=$tot floor=3810"
+          if ($tot -lt 3810) { throw "test count floor violated: $tot < 3810" }
       - name: Run documented pytest matrix
         if: ${{ !matrix.coverage }}
         shell: pwsh
@@ -141,8 +141,8 @@ jobs:
           [xml]$j = Get-Content pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "pytest_total=$tot floor=3000"
-          if ($tot -lt 3000) { throw "test count floor violated: $tot < 3000" }
+          Write-Host "pytest_total=$tot floor=3810"
+          if ($tot -lt 3810) { throw "test count floor violated: $tot < 3810" }
       - name: Publish native test receipt
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

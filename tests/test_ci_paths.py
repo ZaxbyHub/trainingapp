@@ -208,8 +208,6 @@ def test_python_empty_diff_fails_open():
         # matrix along (security.yml stays python-safe-false).
         ("conformance", [".github/workflows/security.yml"], True),
         ("python", [".github/workflows/security.yml"], False),
-        # issue #526: the contract-check guard must run when a step is deleted
-        ("conformance", [".github/workflows/desktop-build.yml"], True),
         ("pack", ["packtool/src/x.ts", "contracts/pack.schema.json"], True),
         ("pack", ["contracts/fixtures/source-docs/a.md"], True),
         ("pack", ["web_ui/src/lib/x.ts"], False),
@@ -231,6 +229,12 @@ def test_python_empty_diff_fails_open():
         # CI llama-cpp pins feed the eval-report job's install step
         ("eval", [".github/ci/llama-cpp-constraints.txt"], True),
         ("eval", [".github/ci/llama-cpp-wheel.txt"], True),
+        # Append new cases so earlier positional IDs in required.jsonl stay stable.
+        # Issue #526: retain the original ID for the desktop-build guard.
+        pytest.param(
+            "conformance", [".github/workflows/desktop-build.yml"], True,
+            id="conformance-files21-True",
+        ),
     ],
 )
 def test_scoped_buckets(bucket, files, expected):
