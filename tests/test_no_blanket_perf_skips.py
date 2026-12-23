@@ -142,7 +142,7 @@ MODULE_ALLOWLIST = {
         "reason": _LEGACY_SKIP_REASON,
     },
     "test_progress_animation_wm_delete.py": {
-        "count": 2,
+        "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
     "test_rag_engine.py": {

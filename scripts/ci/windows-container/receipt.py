@@ -9,8 +9,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import xml.etree.ElementTree as ET
+
+import desktop
 
 
 def check(path, report):
@@ -49,8 +52,21 @@ def check(path, report):
     report['passed'] = len(seen) - len(report['nonpasses'])
     if any(suite.get(k) != str(v) or root.get(k, str(v)) != str(v) for k, v in counts.items()):
         raise ValueError('inconsistent JUnit counters')
-    if report['missing'] or report['nonpasses'] or report['passed'] < 3000:
-        raise ValueError('missing or nonpassing tests; no platform exceptions approved')
+    keys = desktop.verify(report, required)
+    report['paired_tk'] = 0
+    # Pytest repeats the reason in the body after the source location.
+    # Line numbers change with edits; the module and reason must not.
+    location = 'C:\\src\\' + desktop.MODULE.replace('/', '\\')
+    detail = re.compile(re.escape(location) + r':[1-9][0-9]*: ' + re.escape(desktop.REASON))
+    for entry in report['nonpasses']:
+        if (entry['identity'] in keys and entry['outcome'] == 'skipped'
+                and entry['type'] == 'pytest.skip' and entry['reason'] == desktop.REASON
+                and detail.fullmatch(entry['detail'] or '')):
+            entry['disposition'] = 'paired-windows-desktop'
+            report['paired_tk'] += 1
+    if (report['missing'] or len(report['nonpasses']) != report['paired_tk']
+            or report['passed'] < 3000):
+        raise ValueError('missing or nonpassing tests; only paired Windows Tk skips allowed')
     if report['native_exit'] != 0:
         raise ValueError('nonzero container exit')
 
@@ -60,12 +76,15 @@ def main(source, output, python, native, checkout):
                   run=os.getenv('GITHUB_RUN_ID'), attempt=os.getenv('GITHUB_RUN_ATTEMPT'),
                   nonpasses=[])
     try:
+        report['runtime'] = os.environ['CONTAINER_PYTHON_VERSION']
+        report['desktop'] = desktop.run()
         check(Path(source), report)
         report['accepted'] = True
-    except (OSError, ET.ParseError, KeyError, TypeError, ValueError) as exc:
+    except Exception as exc:  # Include failed Tk initialization in the rejected receipt.
         report['error'] = str(exc)
     Path(output).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    print('Windows receipt:', report.get('counts'), 'accepted:', report['accepted'])
+    print('Windows receipt:', report.get('counts'), 'paired_tk:', report.get('paired_tk'),
+          'accepted:', report['accepted'], report.get('error', ''))
     return int(not report['accepted'])
 
 
