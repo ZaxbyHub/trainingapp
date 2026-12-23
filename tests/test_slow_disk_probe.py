@@ -56,17 +56,55 @@ class ProbeTests(unittest.TestCase):
     def test_authentication(self):
         self.assertTrue(self.eligible())
         original = json.loads(self.report.read_bytes())
-        for key, bad in [('accepted', True), ('native_exit', 0), ('native_exit', True),
-                         ('native_exit', 2), ('attempt', '1'), ('run', '1'), ('checkout', 'b' * 40),
-                         ('runtime', '3.12.9'), ('python', '3.11'), ('nonpasses', []),
-                         ('counts', {}), ('paired_tk', None), ('junit_sha256', '0' * 64)]:
-            with self.subTest(key=key, value=bad):
-                self.report.write_text(json.dumps({**original, key: bad}, indent=2) + '\n')
-                self.assertFalse(self.eligible())
         self.report.write_text(json.dumps(original, indent=2) + '\n')
         self.assertTrue(self.eligible())
         self.xml.write_bytes(self.xml.read_bytes() + b' ')
         self.assertFalse(self.eligible())
+
+    def _reject_mutation(self, key, bad):
+        self.assertTrue(self.eligible())
+        original = json.loads(self.report.read_bytes())
+        self.report.write_text(json.dumps({**original, key: bad}, indent=2) + '\n')
+        self.assertFalse(self.eligible())
+
+    def test_reject_accepted(self):
+        self._reject_mutation('accepted', True)
+
+    def test_reject_native_exit_0(self):
+        self._reject_mutation('native_exit', 0)
+
+    def test_reject_native_exit_true(self):
+        self._reject_mutation('native_exit', True)
+
+    def test_reject_native_exit_2(self):
+        self._reject_mutation('native_exit', 2)
+
+    def test_reject_attempt(self):
+        self._reject_mutation('attempt', '1')
+
+    def test_reject_run(self):
+        self._reject_mutation('run', '1')
+
+    def test_reject_checkout(self):
+        self._reject_mutation('checkout', 'b' * 40)
+
+    def test_reject_runtime(self):
+        self._reject_mutation('runtime', '3.12.9')
+
+    def test_reject_python(self):
+        self._reject_mutation('python', '3.11')
+
+    def test_reject_nonpasses(self):
+        self._reject_mutation('nonpasses', [])
+
+    def test_reject_counts(self):
+        self._reject_mutation('counts', {})
+
+    def test_reject_paired_tk(self):
+        self._reject_mutation('paired_tk', None)
+
+    def test_reject_junit_sha256(self):
+        self._reject_mutation('junit_sha256', '0' * 64)
 
     def test_unusable_evidence(self):
         self.report.write_text('{')
@@ -92,42 +130,53 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(self.eligible())
 
     def test_probe_lifecycle(self):
+        self._check_lifecycle('success')
+
+    def test_probe_lifecycle_bad_digest(self):
+        self._check_lifecycle('bad_digest')
+
+    def test_probe_lifecycle_copy_error(self):
+        self._check_lifecycle('copy_error')
+
+    def test_probe_lifecycle_pytest_failure(self):
+        self._check_lifecycle('pytest_failure')
+
+    def _check_lifecycle(self, mode):
         weights = self.root / 'model.safetensors'
-        for mode in ('success', 'bad_digest', 'copy_error', 'pytest_failure'):
-            calls = []
+        calls = []
 
-            def run(cmd, **kwargs):
-                calls.append(cmd)
-                if cmd[:2] == ['docker', 'cp']:
-                    if mode == 'copy_error':
-                        raise OSError('copy')
-                    if cmd[2].endswith('model.safetensors'):
-                        Path(cmd[3]).write_bytes(b'bad' if mode == 'bad_digest' else b'fixture')
-                if 'pytest' in cmd:
-                    self.assertEqual(kwargs['env']['WINDOWS_BENCH_DIAG'], '1')
-                    self.assertEqual(weights.read_bytes(), b'fixture')
-                    if mode == 'pytest_failure':
-                        raise OSError('pytest')
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ['docker', 'cp']:
+                if mode == 'copy_error':
+                    raise OSError('copy')
+                if cmd[2].endswith('model.safetensors'):
+                    Path(cmd[3]).write_bytes(b'bad' if mode == 'bad_digest' else b'fixture')
+            if 'pytest' in cmd:
+                self.assertEqual(kwargs['env']['WINDOWS_BENCH_DIAG'], '1')
+                self.assertEqual(weights.read_bytes(), b'fixture')
+                if mode == 'pytest_failure':
+                    raise OSError('pytest')
 
-            with self.subTest(mode=mode), patch.object(probe.subprocess, 'run', run), \
-                    patch.object(probe, 'SHA256', hashlib.sha256(b'fixture').hexdigest()):
-                before = set(self.root.iterdir())
-                if mode == 'success':
+        with patch.object(probe.subprocess, 'run', run), \
+                patch.object(probe, 'SHA256', hashlib.sha256(b'fixture').hexdigest()):
+            before = set(self.root.iterdir())
+            if mode == 'success':
+                probe.observe('3.12', weights)
+            else:
+                with self.assertRaises((OSError, ValueError)):
                     probe.observe('3.12', weights)
-                else:
-                    with self.assertRaises((OSError, ValueError)):
-                        probe.observe('3.12', weights)
-                self.assertEqual(set(self.root.iterdir()), before)
-                create, = [cmd for cmd in calls if cmd[:2] == ['docker', 'create']]
-                name = create[create.index('--name') + 1]
-                self.assertNotEqual(name, 'trainingapp-tests')
-                self.assertIn(['docker', 'rm', '-f', name], calls)
-                copies = [cmd[2] for cmd in calls if cmd[:2] == ['docker', 'cp']]
-                self.assertTrue(copies and all(src.startswith(name + ':') for src in copies))
-                tests = [cmd for cmd in calls if 'pytest' in cmd]
-                self.assertEqual(len(tests), int(mode in ('success', 'pytest_failure')))
-                if tests:
-                    self.assertEqual(tests[0].count(probe.NODE), 1)
+            self.assertEqual(set(self.root.iterdir()), before)
+            create, = [cmd for cmd in calls if cmd[:2] == ['docker', 'create']]
+            name = create[create.index('--name') + 1]
+            self.assertNotEqual(name, 'trainingapp-tests')
+            self.assertIn(['docker', 'rm', '-f', name], calls)
+            copies = [cmd[2] for cmd in calls if cmd[:2] == ['docker', 'cp']]
+            self.assertTrue(copies and all(src.startswith(name + ':') for src in copies))
+            tests = [cmd for cmd in calls if 'pytest' in cmd]
+            self.assertEqual(len(tests), int(mode in ('success', 'pytest_failure')))
+            if tests:
+                self.assertEqual(tests[0].count(probe.NODE), 1)
 
 
 if __name__ == '__main__':
