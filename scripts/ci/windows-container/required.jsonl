@@ -3812,3 +3812,8 @@
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_duplicate_junit"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_nonzero_native_exit"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_preserves_nonpasses_on_desktop_error"]
+["tests.test_slow_disk_probe.ProbeTests", "test_authentication"]
+["tests.test_slow_disk_probe.ProbeTests", "test_incomplete_or_invalid_suite"]
+["tests.test_slow_disk_probe.ProbeTests", "test_probe_lifecycle"]
+["tests.test_slow_disk_probe.ProbeTests", "test_unusable_evidence"]
+["tests.test_slow_disk_probe.ProbeTests", "test_wrong_failure"]

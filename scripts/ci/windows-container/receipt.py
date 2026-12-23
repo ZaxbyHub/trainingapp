@@ -3,7 +3,7 @@
 required.jsonl = unique (classname, name) pairs common to both Windows
 artifacts 17346037653 and 17345179484 at b9aa0dea91dd9b0bc1a61da90933e28f0a732150,
 replacing the eval module collection placeholder with its one real test.
-Added 16 CI guard cases from 1776ff3 and 34 desktop receipt controls.
+Added 16 CI guard cases from 1776ff3, 34 desktop receipt controls and 5 SlowDisk controls.
 Review renames/removals explicitly; new passing cases are welcome.
 """
 import hashlib
@@ -24,7 +24,7 @@ def check(path, report, *, run_desktop=None):
     inventory = Path(__file__).with_name('required.jsonl')
     keys = [tuple(json.loads(line)) for line in inventory.read_text('utf-8').splitlines()]
     required = set(keys)
-    if len(required) != len(keys) or len(required) < 3814:
+    if len(required) != len(keys) or len(required) < 3819:
         raise ValueError('invalid required inventory')
     data = path.read_bytes()
     report['junit_sha256'] = hashlib.sha256(data).hexdigest()
@@ -72,7 +72,7 @@ def check(path, report, *, run_desktop=None):
             entry['disposition'] = 'paired-windows-desktop'
             report['paired_tk'] += 1
     if (report['missing'] or len(report['nonpasses']) != report['paired_tk']
-            or report['passed'] < 3795):
+            or report['passed'] < 3800):
         raise ValueError('missing or nonpassing tests; only paired Windows Tk skips allowed')
     if report['native_exit'] != 0:
         raise ValueError('nonzero container exit')

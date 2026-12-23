@@ -174,3 +174,8 @@ jobs:
             context/src/coverage.xml
           if-no-files-found: warn
           retention-days: 14
+      - name: Diagnose failed SlowDisk case on this host (not acceptance)
+        if: failure() && !cancelled()
+        shell: pwsh
+        timeout-minutes: 20
+        run: python -B scripts/ci/windows-container/slow_disk_probe.py '${{ matrix.python }}'
