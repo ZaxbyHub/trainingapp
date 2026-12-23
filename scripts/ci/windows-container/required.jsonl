@@ -3808,3 +3808,7 @@
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_skip_detail_matches_hosted_reason_and_module[module]"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_skip_detail_matches_hosted_reason_and_module[reason]"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_skip_detail_matches_hosted_reason_and_module[suffix]"]
+["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_counter_mismatch"]
+["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_duplicate_junit"]
+["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_nonzero_native_exit"]
+["tests.test_windows_desktop_receipt.TestDesktopProof", "test_main_preserves_nonpasses_on_desktop_error"]

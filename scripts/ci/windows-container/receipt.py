@@ -3,7 +3,7 @@
 required.jsonl = unique (classname, name) pairs common to both Windows
 artifacts 17346037653 and 17345179484 at b9aa0dea91dd9b0bc1a61da90933e28f0a732150,
 replacing the eval module collection placeholder with its one real test.
-Added 16 CI guard cases from 1776ff3 and 30 desktop receipt controls.
+Added 16 CI guard cases from 1776ff3 and 34 desktop receipt controls.
 Review renames/removals explicitly; new passing cases are welcome.
 """
 import hashlib
@@ -20,11 +20,11 @@ else:
     import desktop
 
 
-def check(path, report):
+def check(path, report, *, run_desktop=None):
     inventory = Path(__file__).with_name('required.jsonl')
     keys = [tuple(json.loads(line)) for line in inventory.read_text('utf-8').splitlines()]
     required = set(keys)
-    if len(required) != len(keys) or len(required) < 3810:
+    if len(required) != len(keys) or len(required) < 3814:
         raise ValueError('invalid required inventory')
     data = path.read_bytes()
     report['junit_sha256'] = hashlib.sha256(data).hexdigest()
@@ -56,6 +56,9 @@ def check(path, report):
     report['passed'] = len(seen) - len(report['nonpasses'])
     if any(suite.get(k) != str(v) or root.get(k, str(v)) != str(v) for k, v in counts.items()):
         raise ValueError('inconsistent JUnit counters')
+    # Keep container diagnostics even if the host cannot initialize Tk.
+    if run_desktop is not None:
+        report['desktop'] = run_desktop()
     keys = desktop.verify(report, required)
     report['paired_tk'] = 0
     # Pytest repeats the reason in the body after the source location.
@@ -69,7 +72,7 @@ def check(path, report):
             entry['disposition'] = 'paired-windows-desktop'
             report['paired_tk'] += 1
     if (report['missing'] or len(report['nonpasses']) != report['paired_tk']
-            or report['passed'] < 3791):
+            or report['passed'] < 3795):
         raise ValueError('missing or nonpassing tests; only paired Windows Tk skips allowed')
     if report['native_exit'] != 0:
         raise ValueError('nonzero container exit')
@@ -81,8 +84,7 @@ def main(source, output, python, native, checkout):
                   nonpasses=[])
     try:
         report['runtime'] = os.environ['CONTAINER_PYTHON_VERSION']
-        report['desktop'] = desktop.run()
-        check(Path(source), report)
+        check(Path(source), report, run_desktop=desktop.run)
         report['accepted'] = True
     except Exception as exc:  # Include failed Tk initialization in the rejected receipt.
         report['error'] = str(exc)

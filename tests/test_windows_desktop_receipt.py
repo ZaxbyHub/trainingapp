@@ -31,10 +31,58 @@ class TestDesktopProof:
         self.context = dict(run='12', attempt='3', checkout='a' * 40, runtime='3.11.15', python='3.11')
         self.desktop = dict(self.context, system='win32', tk='win32', exit=0, events=self.events)
 
-    def verify(self):
+    def write_suite(self):
         self.suite.set('tests', str(len(self.suite)))
         self.suite.set('skipped', str(len(self.suite.findall('testcase/skipped'))))
         self.tree.write(self.xml, encoding='utf-8')
+
+    def rejected_receipt(self, monkeypatch, native='0', run=None):
+        monkeypatch.setenv('GITHUB_RUN_ID', self.context['run'])
+        monkeypatch.setenv('GITHUB_RUN_ATTEMPT', self.context['attempt'])
+        monkeypatch.setenv('CONTAINER_PYTHON_VERSION', self.context['runtime'])
+        monkeypatch.setattr(receipt.desktop, 'run', run or (lambda: self.desktop))
+        self.write_suite()
+        output = self.xml.with_suffix('.json')
+        assert receipt.main(self.xml, output, self.context['python'], native, self.context['checkout']) == 1
+        report = json.loads(output.read_text('utf-8'))
+        assert report['accepted'] is False
+        return report
+
+    def test_main_nonzero_native_exit(self, monkeypatch):
+        report = self.rejected_receipt(monkeypatch, native='7')
+        assert report['native_exit'] == 7
+        assert report['paired_tk'] == 19
+        assert report['error'] == 'nonzero container exit'
+
+    def test_main_duplicate_junit(self, monkeypatch):
+        self.suite.append(self.suite[0])
+        report = self.rejected_receipt(monkeypatch)
+        assert report['error'].startswith('duplicate or incomplete identity:')
+
+    def test_main_counter_mismatch(self, monkeypatch):
+        self.suite.set('failures', '1')
+        report = self.rejected_receipt(monkeypatch)
+        assert report['counts']['failures'] == 0
+        assert report['error'] == 'inconsistent JUnit counters'
+
+    def test_main_preserves_nonpasses_on_desktop_error(self, monkeypatch):
+        def unavailable():
+            raise RuntimeError('Tk unavailable')
+
+        case = ET.SubElement(self.suite, 'testcase', classname='other', name='test_failed')
+        ET.SubElement(case, 'failure', type='AssertionError')
+        self.suite.set('failures', '1')
+        report = self.rejected_receipt(monkeypatch, run=unavailable)
+        assert report['error'] == 'Tk unavailable'
+        assert report['counts']['failures'] == 1
+        assert report['missing'] == []
+        assert len(report['nonpasses']) == 20
+        assert report['nonpasses'][-1] == dict(identity=['other', 'test_failed'], outcome='failure',
+                                               type='AssertionError')
+        assert all(entry['disposition'] == 'blocked' for entry in report['nonpasses'][:-1])
+
+    def verify(self):
+        self.write_suite()
         report = dict(self.context, nonpasses=[], native_exit=0, desktop=self.desktop)
         receipt.check(self.xml, report)
         assert report['paired_tk'] == 19
