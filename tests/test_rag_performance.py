@@ -341,6 +341,12 @@ def psutil_available():
 
 
 @pytest.fixture
+def collect_prior_test_cycles():
+    # Keep earlier stores' unreachable cycles out of the next RSS sample.
+    gc.collect()
+
+
+@pytest.fixture
 def temp_benchmark_db(tmp_path):
     """Clean, isolated ChromaDB directory for each benchmark."""
     db_path = tmp_path / "bench_db"
@@ -534,6 +540,7 @@ class TestDocumentIngestionPerformance:
             f"chunks={len(chunks)}"
         )
 
+    @pytest.mark.usefixtures("collect_prior_test_cycles")
     @pytest.mark.parametrize("batch_size", [10, 50, 100])
     def test_batch_ingestion(
         self,
@@ -775,6 +782,7 @@ class TestQueryPerformance:
 class TestMemoryProfiling:
     """Detailed memory profiling across operations."""
 
+    @pytest.mark.usefixtures("collect_prior_test_cycles")
     def test_peak_memory_during_ingestion(
         self,
         temp_benchmark_db,
@@ -837,7 +845,12 @@ class TestMemoryProfiling:
         )
 
     def test_memory_per_chunk_stored(
-        self, temp_benchmark_db, temp_doc_dir, chromadb_available, psutil_available
+        self,
+        temp_benchmark_db,
+        temp_doc_dir,
+        chromadb_available,
+        psutil_available,
+        request,
     ):
         """Estimate memory overhead per stored chunk."""
         if not psutil_available:
@@ -865,11 +878,28 @@ class TestMemoryProfiling:
                 chunked = processor.chunk_text(text, f"mem_test_{i}.txt")
                 chunks.extend(chunked)
 
+            if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+                from scripts.ci.windows_benchmark import snapshot
+
+                snapshot(request, "before", store, count=count, chunks=len(chunks))
+
             gc.collect()
             before = _get_rss_mb()
             store.add_chunks(chunks)
             after = _get_rss_mb()
             mem_deltas.append(after - before)
+
+            if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+                snapshot(
+                    request,
+                    "after",
+                    store,
+                    count=count,
+                    chunks=len(chunks),
+                    baseline_mb=before,
+                    final_mb=after,
+                    delta_mb=mem_deltas[-1],
+                )
 
             del store
             gc.collect()
