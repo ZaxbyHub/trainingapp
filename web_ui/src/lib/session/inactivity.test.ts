@@ -41,6 +41,7 @@ vi.mock('../../db/conv-protocol', () => ({
 }));
 
 import {
+  COURSE_ACTIVITY_MAX_MIN,
   INACTIVITY_REARM_POLL_MS,
   startInactivityWatch,
   type InactivityWatchOptions,
@@ -61,6 +62,13 @@ function activity(): void {
   window.dispatchEvent(new Event('keydown'));
 }
 
+function addFrame(activitySource?: string): HTMLIFrameElement {
+  const frame = document.createElement('iframe');
+  if (activitySource !== undefined) frame.dataset.sessionActivity = activitySource;
+  document.body.append(frame);
+  return frame;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
@@ -74,6 +82,8 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const stop of activeWatches.splice(0)) stop();
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   resetSessionClearBusForTests();
 });
@@ -195,6 +205,49 @@ describe('inactivity auto-clear (AC6)', () => {
     expect(h.onClear).toHaveBeenCalledTimes(1);
     expect(h.persistedClear).toHaveBeenCalledTimes(1);
     expect(h.clearedNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('issue 485: a focused course defers the clear, but only up to the course limit', async () => {
+    const h = makeWatch();
+    const frame = addFrame('course');
+    activity();
+    frame.focus();
+    expect(document.activeElement).toBe(frame);
+    await vi.advanceTimersByTimeAsync(COURSE_ACTIVITY_MAX_MIN * MIN - 1);
+    expect(h.persistedClear).not.toHaveBeenCalled();
+    expect(h.onClear).not.toHaveBeenCalled();
+    expect(lockState.sharedHeld).toBe(1);
+    // An abandoned course still clears.
+    await vi.advanceTimersByTimeAsync(INACTIVITY_REARM_POLL_MS);
+    expect(h.persistedClear).toHaveBeenCalledTimes(1);
+    expect(h.clearedNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('issue 485: the clear runs on the next poll after the course loses focus', async () => {
+    const h = makeWatch();
+    const frame = addFrame('course');
+    activity();
+    frame.focus();
+    await vi.advanceTimersByTimeAsync(20 * MIN);
+    expect(h.persistedClear).not.toHaveBeenCalled();
+    frame.blur();
+    await vi.advanceTimersByTimeAsync(INACTIVITY_REARM_POLL_MS);
+    expect(h.persistedClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('issue 485: another iframe, or a course on a hidden page, does not defer the clear', async () => {
+    const other = makeWatch();
+    const plain = addFrame();
+    activity();
+    plain.focus();
+    expect(document.activeElement).toBe(plain);
+    await vi.advanceTimersByTimeAsync(DEFAULT_THRESHOLD_MIN * MIN);
+    expect(other.persistedClear).toHaveBeenCalledTimes(1);
+
+    addFrame('course').focus();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await vi.advanceTimersByTimeAsync(DEFAULT_THRESHOLD_MIN * MIN);
+    expect(other.persistedClear).toHaveBeenCalledTimes(2);
   });
 
   it('a turn that starts just before the idle boundary blocks the clear at fire time', async () => {

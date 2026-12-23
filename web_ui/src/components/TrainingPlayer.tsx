@@ -312,6 +312,7 @@ export const TrainingPlayer = forwardRef<TrainingPlayerHandle, TrainingPlayerPro
         <iframe
           ref={frameRef}
           data-testid="training-player-frame"
+          data-session-activity="course"
           sandbox={TRAINING_FRAME_SANDBOX}
           src={location?.src ?? 'about:blank'}
           onLoad={handleFrameLoad}
