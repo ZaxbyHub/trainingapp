@@ -9,7 +9,7 @@ on:
       - 'contracts/**'
       - 'packtool/**'
       - 'vendor/**'
-      - '.github/workflows/desktop-build.yml'
+      - '.github/workflows/**'
   pull_request:
     paths:
       - 'desktop/**'
@@ -17,7 +17,7 @@ on:
       - 'contracts/**'
       - 'packtool/**'
       - 'vendor/**'
-      - '.github/workflows/desktop-build.yml'
+      - '.github/workflows/**'
 
 # AC22 (issue #182): least-privilege token for the whole workflow — the
 # jobs only read the repository and upload artifacts.
@@ -316,6 +316,15 @@ jobs:
       - name: Interop — contract/driver stamp refusal oracle (issue #325)
         run: python contracts/tests/store-interop/stamp_refusal_oracle.py
 
+      - name: "Store migration - Python v6 rollback and retry (issue #526)"
+        run: python -m pytest contracts/tests/test_store_v6_migration.py -q
+
+      - name: "Store migration - Python ladder self-test (issue #526)"
+        run: python contracts/tests/store-interop/migrate.py --selftest
+
+      - name: "Store migration - damaged search table self-test (issue #526)"
+        run: python contracts/tests/store-interop/migrate.py --selftest-corrupt
+
       - name: Pack schema — validator + fixtures suite (issue #68)
         run: python -m pytest contracts/tests/test_pack_schema.py -q
 
@@ -339,5 +348,5 @@ jobs:
   # .github/workflows/conformance.yml as pack-fixture-build and gained the
   # build-storyline leg (issue #87): the fixture-pack signal now runs
   # path-scoped via the `pack` bucket instead of living inside this
-  # 45-minute Windows job. This workflow's own `paths:` filter is unchanged
-  # and still includes `packtool/**`, so packtool-only diffs still run it.
+  # 45-minute Windows job. This workflow's own `paths:` filter
+  # still includes `packtool/**`, so packtool-only diffs still run it.
