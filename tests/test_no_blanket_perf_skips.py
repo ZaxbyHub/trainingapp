@@ -234,12 +234,6 @@ DECORATOR_ALLOWLIST = {
             "sites": 8,
         },
     },
-    "test_vector_store_lazy_init.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 2,
-        },
-    },
 }
 
 
