@@ -9,7 +9,7 @@ describe('ApiClient while navigator.onLine is false', () => {
 
   beforeEach(() => {
     fetchMock.mockReset();
-    fetchMock.mockImplementation(async () => new Response('{}', { status: 200 }));
+    fetchMock.mockImplementation(async () => new Response('{"packs":[]}', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     vi.stubGlobal('navigator', { onLine: false });
   });
