@@ -24,7 +24,7 @@ def check(path, report, *, run_desktop=None):
     inventory = Path(__file__).with_name('required.jsonl')
     keys = [tuple(json.loads(line)) for line in inventory.read_text('utf-8').splitlines()]
     required = set(keys)
-    if len(required) != len(keys) or len(required) < 3835:
+    if len(required) != len(keys) or len(required) < 3849:
         raise ValueError('invalid required inventory')
     data = path.read_bytes()
     report['junit_sha256'] = hashlib.sha256(data).hexdigest()
