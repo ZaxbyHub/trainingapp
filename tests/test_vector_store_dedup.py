@@ -1,8 +1,12 @@
 """Cross-batch duplicate-ID dedup regression for VectorStore.add_chunks.
 
-A repeated chunk ID split across chunk_batch_size batches must be counted and
-added once, and the whole-workload existing-ID lookup must not fail on the
-duplicate (chromadb 0.4.16 Collection.get rejects repeated ids).
+Guards two protections at once:
+- the whole-workload existing-ID lookup queries unique ids (chromadb 0.4.16
+  Collection.get raises DuplicateIDError on repeated ids), and
+- ids accepted by an earlier batch of the same call are not re-added.
+
+Removing the unique-id conversion makes the fake lookup raise, which disables
+existing-ID detection, so a pre-existing id is re-counted and the count grows.
 """
 from unittest.mock import MagicMock, patch
 
@@ -21,21 +25,41 @@ def mock_embedder():
     return mock
 
 
-def test_add_chunks_dedups_duplicate_id_across_batches(tmp_path, mock_embedder):
+def _fake_collection(existing_ids):
+    coll = MagicMock()
+
+    def get(ids=None, **kwargs):
+        ids = list(ids or [])
+        if len(ids) != len(set(ids)):
+            raise ValueError("DuplicateIDError: repeated ids")
+        return {"ids": [i for i in ids if i in existing_ids]}
+
+    coll.get.side_effect = get
+    coll.add = MagicMock()
+    coll.count = MagicMock(return_value=len(existing_ids))
+    return coll
+
+
+def test_add_chunks_dedups_duplicate_and_existing_across_batches(
+    tmp_path, mock_embedder
+):
     from document_processor import DocumentChunk
     from vector_store import VectorStore
 
     db_path = tmp_path / "chroma_db"
     db_path.mkdir()
+    pre_existing = "test.txt_0"
 
     with patch("vector_store.EmbeddingModel", return_value=mock_embedder):
         with patch("vector_store.chromadb"):
             store = VectorStore(db_path=str(db_path))
+            store.collection = _fake_collection({pre_existing})
             chunks = [
-                DocumentChunk(text=f"chunk {i}", source="test.txt", chunk_index=i)
-                for i in range(2)
+                DocumentChunk(text="chunk a", source="test.txt", chunk_index=0),
+                DocumentChunk(text="chunk b", source="test.txt", chunk_index=1),
+                DocumentChunk(text="chunk b dup", source="test.txt", chunk_index=1),
             ]
-            # Same source + chunk_index => same chunk ID in two separate batches.
-            chunks[1].chunk_index = chunks[0].chunk_index
+            # chunk_batch_size=1 => three batches; the duplicate spans batches 2-3
+            # and the pre-existing id is in batch 1.
             added = store.add_chunks(chunks, chunk_batch_size=1)
-            assert added == 1, "duplicate ID across batches must be added once"
+            assert added == 1, "only the genuinely new id is added"
