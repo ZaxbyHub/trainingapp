@@ -7,102 +7,35 @@ Tests cover:
 - FR-707: WM_DELETE_WINDOW close confirmation during active operations
 """
 
+import os
+from unittest.mock import patch
+
 import pytest
 
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
-from unittest.mock import MagicMock, patch
-import queue
-
-pytestmark = pytest.mark.skip(reason="Tests require real tkinter/Tcl display — fragile in CI full-suite due to tkinter state pollution from prior test modules")
+# The full collection installs substitute GUI modules. Only the standalone
+# desktop invocation runs these cases, with no fallback on import/Tk errors.
+if os.getenv("TRAIN_TK_DESKTOP") != "1":
+    pytestmark = pytest.mark.skip(reason="Tests require real tkinter/Tcl display — fragile in CI full-suite due to tkinter state pollution from prior test modules")
 
 
 def _create_mocked_app():
-    """Create DocumentQAApp with mocked engine init, patching _create_widgets so we
-    can manually trigger widget creation without Tk display issues.
-    
-    Strategy: Patch _create_widgets and _start_message_processor so __init__
-    completes quickly, then manually set up the attributes we need to test.
-    """
+    """Build production widgets before deferred settings/engine startup."""
+    import tkinter as tk
+
+    import app_gui
+
+    assert issubclass(app_gui.DocumentQAApp, tk.Tk)
+    app = app_gui.DocumentQAApp()
     try:
-        import app_gui
-    except ImportError:
-        pytest.skip("customtkinter not installed")
-
-    try:
-        import customtkinter as ctk
-    except ImportError:
-        pytest.skip("customtkinter not installed")
-
-    try:
-        import tkinter as tk
-        root = tk.Tk()
-        root.withdraw()  # Hide the window
-    except Exception:
-        pytest.skip("tkinter display not available")
-
-    try:
-        with (
-            patch.object(app_gui, "create_engine_from_settings"),
-            patch.object(app_gui.DocumentQAApp, "_create_widgets"),
-            patch.object(app_gui.DocumentQAApp, "_start_message_processor"),
-        ):
-            app = app_gui.DocumentQAApp()
-            # Set required state
-            app.settings = {
-                "gguf_path": "",
-                "chunk_size": 512,
-                "n_results": 3,
-                "max_tokens": 512,
-                "temperature": 0.3,
-                "db_path": ":memory:",
-            }
-            app.conversation_history = []
-            # Use real queue so we can test message processing
-            app.message_queue = queue.Queue()
-
-            # Manually set instance attributes that _create_widgets would have set
-            # Status label (needed for thinking animation)
-            app.status_label = ctk.CTkLabel(app, text="Ready")
-            # Progress label — FR-705 (primary test subject)
-            app.progress_label = ctk.CTkLabel(app, text="", font=("", 11), text_color="gray")
-            # Progress bar
-            app.progress = ctk.CTkProgressBar(app)
-            app.progress.set(0)
-            # Buttons (needed for enable_input)
-            app.ask_button = ctk.CTkButton(app, text="Ask")
-            app.question_entry = ctk.CTkEntry(app)
-
-            # Chat frame — needed for _show_typing_indicator (FR-706)
-            app.chat_frame = MagicMock()
-            app.chat_frame.winfo_exists = MagicMock(return_value=True)
-            app.chat_frame._parent_canvas = MagicMock()
-
-            # Instance flags — FR-706, FR-707
-            app._typing_animation_id = None
-            app._is_operation_active = False
-
-            # Bind WM_DELETE_WINDOW — FR-707
-            app.protocol("WM_DELETE_WINDOW", app._on_close)
-
-            yield app
+        app.withdraw()
+        app.settings = {
+            "gguf_path": "", "chunk_size": 512, "n_results": 3,
+            "max_tokens": 512, "temperature": 0.3, "db_path": ":memory:",
+        }
+        app._create_widgets()
+        yield app
     finally:
-        # Cleanup Tk resources
-        try:
-            if hasattr(app, "_typing_animation_id") and app._typing_animation_id is not None:
-                try:
-                    app.after_cancel(app._typing_animation_id)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            app.destroy()
-        except Exception:
-            pass
-        try:
-            root.destroy()
-        except Exception:
-            pass
+        app.destroy()
 
 
 # =============================================================================

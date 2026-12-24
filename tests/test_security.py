@@ -733,7 +733,6 @@ class TestRoundTripDnsResolution:
 class TestAdversarialSSRF:
     """Advanced SSRF patterns that must be rejected."""
 
-    @pytest.mark.xfail(reason="Decimal IP notation detection not implemented")
     def test_ip_in_decimal_notation(self):
         """IP address in decimal notation (e.g., 3232235777 = 192.168.1.1) should be rejected."""
         # 3232235777 = 192.168.1.1 in decimal

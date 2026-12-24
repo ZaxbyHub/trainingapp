@@ -2,13 +2,9 @@
 Tests for app_paths.py - PyInstaller support and path utilities.
 """
 
-import os
 import sys
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-import pytest
-
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
+from unittest.mock import patch
 
 import pytest
 
@@ -19,14 +15,11 @@ import app_paths
 class TestIsFrozen:
     """Tests for is_frozen() function."""
 
-    def test_frozen_environment_detected(self):
+    def test_frozen_environment_detected(self, tmp_path):
         """is_frozen() returns True when sys.frozen and _MEIPASS are present."""
         # Use patch to mock both attributes with actual values
         with patch.object(sys, 'frozen', True, create=True), \
-             patch.object(sys, '_MEIPASS', '/tmp/meipass', create=True):
-            import importlib
-            importlib.reload(app_paths)
-            
+             patch.object(sys, '_MEIPASS', str(tmp_path), create=True):
             result = app_paths.is_frozen()
             assert result is True
 
@@ -34,9 +27,6 @@ class TestIsFrozen:
         """is_frozen() returns False when not in frozen environment."""
         # Only mock frozen=False, don't set _MEIPASS at all
         with patch.object(sys, 'frozen', False, create=True):
-            import importlib
-            importlib.reload(app_paths)
-            
             result = app_paths.is_frozen()
             assert result is False
 
@@ -59,22 +49,16 @@ class TestGetResourcePath:
         """In dev mode, returns path relative to script directory."""
         # In dev mode, sys.frozen should be False/undefined
         with patch.object(sys, 'frozen', False, create=True):
-            import importlib
-            importlib.reload(app_paths)
-            
             result = app_paths.get_resource_path("test.txt")
             # Should return path based on app_paths.py location
             assert result.name == "test.txt"
             assert "test.txt" in str(result)
 
-    def test_frozen_mode_returns_meipass_path(self):
+    def test_frozen_mode_returns_meipass_path(self, tmp_path):
         """In frozen mode, returns path inside _MEIPASS directory."""
-        meipass_path = "/tmp/meipass"
+        meipass_path = str(tmp_path)
         with patch.object(sys, 'frozen', True, create=True), \
              patch.object(sys, '_MEIPASS', meipass_path, create=True):
-            import importlib
-            importlib.reload(app_paths)
-            
             result = app_paths.get_resource_path("resources/test.txt")
             expected = Path(meipass_path) / "resources/test.txt"
             assert result == expected
@@ -94,11 +78,17 @@ class TestGetResourcePath:
 class TestExistingFunctions:
     """Tests to ensure no breaking changes to existing functionality."""
 
-    def test_get_user_data_dir_returns_path(self):
+    @pytest.fixture(autouse=True)
+    def isolated_user_data(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        monkeypatch.setattr(app_paths, "_user_data_dir_cache", None)
+
+    def test_get_user_data_dir_returns_path(self, tmp_path):
         """get_user_data_dir() returns a valid Path."""
         result = app_paths.get_user_data_dir()
         assert isinstance(result, Path)
         assert "Document Q&A Assistant" in str(result)
+        assert result == tmp_path / "Document Q&A Assistant"
 
     def test_get_vector_db_path_returns_valid_path(self):
         """get_vector_db_path() returns a path with vector_db directory."""
@@ -115,14 +105,13 @@ class TestExistingFunctions:
     def test_user_data_dir_exists_or_can_be_created(self):
         """get_user_data_dir() creates directory if needed."""
         result = app_paths.get_user_data_dir()
-        # Should not raise - directory is created
-        assert result.exists() or True  # mkdir(parents=True, exist_ok=True) should work
+        assert result.is_dir()
 
     def test_vector_db_dir_creates_parent_directories(self):
         """get_vector_db_path() creates nested directories."""
         result = app_paths.get_vector_db_path()
-        # Should not raise - nested dirs created
-        assert result.parent.exists() or True
+        assert result.parent.is_dir()
+        assert result.is_dir()
 
 
 class TestEdgeCases:
@@ -131,9 +120,6 @@ class TestEdgeCases:
     def test_empty_relative_path(self):
         """Handles empty relative path gracefully."""
         with patch.object(sys, 'frozen', False, create=True):
-            import importlib
-            importlib.reload(app_paths)
-            
             result = app_paths.get_resource_path("")
             assert isinstance(result, Path)
             # In dev mode, should return base path (app_paths.py parent)
@@ -251,7 +237,6 @@ class TestGetBundledModelPath:
         assert result == model_file
         assert result.name == "gemma-4-E2B-it-Q5_K_M.gguf"
 
-    @pytest.mark.skip(reason="Required model directories not present in CI")
     def test_falls_back_to_legacy_model_when_default_missing(self, monkeypatch, tmp_path):
         """Returns legacy phi3-mini model when default is absent."""
         models_dir = tmp_path / "models"
@@ -281,7 +266,6 @@ class TestGetBundledModelPath:
         assert result is not None
         assert result.name == "phi3.5-mini-instruct-int4-cw-ov"
 
-    @pytest.mark.skip(reason="Required model directories not present in CI")
     def test_falls_back_to_test_model(self, monkeypatch, tmp_path):
         """Returns test_model.gguf when all higher-priority models are absent."""
         models_dir = tmp_path / "models"
@@ -331,12 +315,9 @@ class TestGetBundledModelPath:
         dev_model = dev_models / "phi3-mini-int4.gguf"
         dev_model.write_bytes(b"dev-model")
 
-        # Simulate frozen: patch sys attrs, reload module
+        monkeypatch.setattr(app_paths, "__file__", str(dev_dir / "app_paths.py"))
         monkeypatch.setattr(sys, 'frozen', True, raising=False)
         monkeypatch.setattr(sys, '_MEIPASS', str(meipass_dir), raising=False)
-
-        import importlib
-        importlib.reload(app_paths)
 
         # Verify frozen mode detected
         assert app_paths.is_frozen() is True
@@ -344,6 +325,7 @@ class TestGetBundledModelPath:
         result = app_paths.get_bundled_model_path()
         assert result is not None
         # Must resolve from _MEIPASS, not from dev_dir
+        assert result == frozen_model
         assert str(meipass_dir) in str(result)
         assert result.name == "gemma-4-E2B-it-Q5_K_M.gguf"
 

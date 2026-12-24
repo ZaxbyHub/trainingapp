@@ -19,15 +19,9 @@ def _get_last_call_args(mock):
 class TestGGUFPathWiring:
     """Tests for GGUF path wiring functionality."""
 
-    def setup_method(self):
-        """Reset SmartLLM mock state before each test to avoid test pollution."""
-        # Clear any cached imports that might have SmartLLM references
-        import sys
-        # Force re-import of rag_engine to get fresh references
-        if 'rag_engine' in sys.modules:
-            import importlib
-            import rag_engine
-            importlib.reload(rag_engine)
+    # Do not reload rag_engine here. Each patch() restores SmartLLM itself, and
+    # a reload replaces RAGEngine and QueryResult for every module that already
+    # imported them (test_rag_engine.py then compares two different classes).
 
     def test_rag_engine_accepts_gguf_path_parameter(self):
         """Test that RAGEngine accepts gguf_path parameter without error."""
@@ -60,9 +54,13 @@ class TestGGUFPathWiring:
 
             assert engine.gguf_path == "/path/to/model.gguf"
 
-    def test_create_engine_from_env_reads_env_var(self):
+    def test_create_engine_from_env_reads_env_var(
+        self, monkeypatch, temp_chroma_db
+    ):
         """Test that create_engine_from_env reads RAG_GGUF_PATH env var correctly."""
-        pytest.skip("ChromaDB KeyError '_type' on CI — collection config incompatibility")
+        from config import get_settings  # Resolve the same module as the factory.
+
+        monkeypatch.setattr(get_settings(), "rag_db_path", str(temp_chroma_db))
         # Set the environment variable
         with patch.dict(os.environ, {"RAG_GGUF_PATH": "/env/path/to/model.gguf"}):
             # Mock the SmartLLM to avoid actual LLM instantiation
@@ -71,6 +69,7 @@ class TestGGUFPathWiring:
                 mock_smart_llm.return_value = mock_smart_llm_instance
 
                 engine = create_engine_from_env()
+                engine._ensure_llm()  # SmartLLM is created lazily.
 
                 # Verify that SmartLLM was called with the correct gguf_path from env
                 # Check LAST call for robustness
@@ -79,9 +78,13 @@ class TestGGUFPathWiring:
                 assert call_args is not None
                 assert call_args['gguf_path'] == "/env/path/to/model.gguf"
 
-    def test_create_engine_from_env_passes_gguf_path_to_rag_engine(self):
+    def test_create_engine_from_env_passes_gguf_path_to_rag_engine(
+        self, monkeypatch, temp_chroma_db
+    ):
         """Test that create_engine_from_env passes gguf_path to RAGEngine."""
-        pytest.skip("ChromaDB KeyError '_type' on CI — collection config incompatibility")
+        from config import get_settings  # Resolve the same module as the factory.
+
+        monkeypatch.setattr(get_settings(), "rag_db_path", str(temp_chroma_db))
         # Set the environment variable
         with patch.dict(os.environ, {"RAG_GGUF_PATH": "/env/path/to/model.gguf"}):
             # Mock the SmartLLM to avoid actual LLM instantiation

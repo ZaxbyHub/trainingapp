@@ -88,6 +88,7 @@ vi.mock('../training-player-bridge', () => ({
 }));
 
 import { TrainingPlayer } from '../TrainingPlayer';
+import { COURSE_FRAME_SELECTOR } from '../../lib/session/inactivity';
 
 const OPMED = 'opmed-cdp-mlc';
 const SECOND = 'second.course_pub';
@@ -248,5 +249,14 @@ describe('D5 C5: TrainingPlayer component (issue #81 AC5)', () => {
     render(<TrainingPlayer packId={OPMED} initialSlideId="6mZvfaT2voE" />);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(bridge.jumpCalls).toContain('6mZvfaT2voE');
+  });
+});
+
+describe('issue #485: the course frame is visible to the inactivity watch', () => {
+  it('marks the player frame as course activity', () => {
+    bridge.stateQueue = [null];
+    render(<TrainingPlayer packId={OPMED} />);
+    expect(frameElement().getAttribute('data-session-activity')).toBe('course');
+    expect(frameElement().matches(COURSE_FRAME_SELECTOR)).toBe(true);
   });
 });

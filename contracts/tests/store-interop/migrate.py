@@ -24,6 +24,8 @@ normalized FTS rebuild; exits 0
 on agreement.
 """
 
+import contextlib
+import io
 import json
 import re
 import sqlite3
@@ -817,76 +819,160 @@ def _selftest_v4_pending() -> int:
             conn.close()
 
 
+# v2 store with two passages, for the damaged search table self-test.
+_CORRUPT_SEED_SQL = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta (key, value) VALUES ('schema_version', '2');
+CREATE TABLE packs (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    version      TEXT NOT NULL,
+    published_at TEXT,
+    source_class TEXT NOT NULL,
+    supersedes   TEXT REFERENCES packs(id)
+);
+CREATE TABLE docs (
+    id           TEXT PRIMARY KEY,
+    source_class TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    title        TEXT,
+    published_at TEXT,
+    pack_id      TEXT REFERENCES packs(id)
+);
+CREATE TABLE chunks (
+    id           TEXT PRIMARY KEY,
+    doc_id       TEXT NOT NULL REFERENCES docs(id),
+    chunk_index  INTEGER NOT NULL,
+    text         TEXT NOT NULL,
+    content_hash TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE chunks_fts USING fts5 (chunk_id UNINDEXED, text);
+INSERT INTO docs (id, source_class, path, sha256)
+VALUES ('user-doc', 'general', 'notes.txt', 'bbb222');
+INSERT INTO chunks VALUES
+    ('variant-chunk', 'user-doc', 0, 'ef­ficacy he​moglobin', 'v1'),
+    ('plain-chunk', 'user-doc', 1, 'plain protocol text', 'v2');
+INSERT INTO chunks_fts (chunk_id, text) SELECT id, text FROM chunks;
+"""
+_CORRUPT_CHUNKS_SQL = (
+    "SELECT id, doc_id, chunk_index, text, content_hash FROM chunks ORDER BY rowid"
+)
+
+
+def _wipe_fts_data(conn: sqlite3.Connection) -> None:
+    """Real on-disk damage: delete the FTS5 %_data shadow rows."""
+    conn.execute("DELETE FROM chunks_fts_data")
+    conn.commit()
+
+
+def _can_drop_damaged_fts(db_path: Path) -> bool:
+    """Whether this SQLite can drop a damaged FTS5 table that it must open
+    first. SQLite 3.46.1 cannot ("vtable constructor failed"). This does not
+    use the ladder, so a defect in the recovery cannot change the answer."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(_CHUNKS_FTS_DDL)
+        conn.execute("INSERT INTO chunks_fts VALUES ('a', 'text')")
+        conn.commit()
+        _wipe_fts_data(conn)
+    finally:
+        conn.close()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("DROP TABLE chunks_fts")
+        return True
+    except sqlite3.DatabaseError as error:
+        if "vtable constructor failed" not in str(error):
+            raise
+        return False
+    finally:
+        conn.close()
+
+
+def _migrate_keeps_corpus(conn: sqlite3.Connection, before: list) -> None:
+    final = migrate(conn)
+    assert final == 7, f"expected final version 7, got {final}"
+    after = conn.execute(_CORRUPT_CHUNKS_SQL).fetchall()
+    assert len(after) == 2 and after == before, after
+
+
+def _assert_mirror_recovered(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT chunk_id, text FROM chunks_fts ORDER BY rowid"
+    ).fetchall()
+    assert rows == [
+        ("variant-chunk", "efficacy hemoglobin"),
+        ("plain-chunk", "plain protocol text"),
+    ], rows
+    hits = conn.execute(
+        "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH 'efficacy'"
+    ).fetchall()
+    assert hits == [("variant-chunk",)], hits
+
+
 def _selftest_corrupt_mirror() -> int:
-    """PRR-002 twin leg (pr323 fix-reviewer r1): a corrupt FTS5 mirror
-    (%_data shadow rows wiped) recovers by drop+recreate during the v2->v5
-    ladder; the identity corpus is byte-identical afterwards. Mirrors the
-    desktop spec leg in c3-fts-reindex-migration.test.ts."""
+    """PRR-002 twin leg (pr323 fix-reviewer r1): the ladder keeps the corpus
+    when the FTS5 mirror is damaged. Mirrors the desktop spec leg in
+    c3-fts-reindex-migration.test.ts.
+
+    Leg A damages a v4 store while the mirror is open. SQLite can then drop
+    it, so recovery is always required. Leg B damages a v2 store and opens it
+    again. Recovery is required only if this SQLite can drop such a table
+    (issue #526)."""
+    print(f"sqlite {sqlite3.sqlite_version}")
     with tempfile.TemporaryDirectory() as tmp:
-        db_path = Path(tmp) / "corrupt.sqlite"
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(Path(tmp) / "corrupt-open.sqlite"))
         try:
-            conn.executescript(
-                """
-                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO meta (key, value) VALUES ('schema_version', '2');
-                CREATE TABLE packs (
-                    id           TEXT PRIMARY KEY,
-                    name         TEXT NOT NULL,
-                    version      TEXT NOT NULL,
-                    published_at TEXT,
-                    source_class TEXT NOT NULL,
-                    supersedes   TEXT REFERENCES packs(id)
-                );
-                CREATE TABLE docs (
-                    id           TEXT PRIMARY KEY,
-                    source_class TEXT NOT NULL,
-                    path         TEXT NOT NULL,
-                    sha256       TEXT NOT NULL,
-                    title        TEXT,
-                    published_at TEXT,
-                    pack_id      TEXT REFERENCES packs(id)
-                );
-                CREATE TABLE chunks (
-                    id           TEXT PRIMARY KEY,
-                    doc_id       TEXT NOT NULL REFERENCES docs(id),
-                    chunk_index  INTEGER NOT NULL,
-                    text         TEXT NOT NULL,
-                    content_hash TEXT NOT NULL
-                );
-                CREATE VIRTUAL TABLE chunks_fts USING fts5 (chunk_id UNINDEXED, text);
-                INSERT INTO docs (id, source_class, path, sha256)
-                VALUES ('user-doc', 'general', 'notes.txt', 'bbb222');
-                INSERT INTO chunks VALUES
-                    ('variant-chunk', 'user-doc', 0, 'ef­ficacy he​moglobin', 'v1'),
-                    ('plain-chunk', 'user-doc', 1, 'plain protocol text', 'v2');
-                INSERT INTO chunks_fts (chunk_id, text) SELECT id, text FROM chunks;
-                """
+            conn.executescript(_CORRUPT_SEED_SQL)
+            _migrate_v2_to_v3(conn)
+            _migrate_v3_to_v4(conn)
+            before = conn.execute(_CORRUPT_CHUNKS_SQL).fetchall()
+            conn.execute("SELECT count(*) FROM chunks_fts").fetchone()
+            _wipe_fts_data(conn)
+            log = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(log):
+                    _migrate_keeps_corpus(conn, before)
+            except BaseException:
+                # A failed diagnostic write must not replace the migration error.
+                with contextlib.suppress(OSError, ValueError):
+                    print(log.getvalue(), end="", flush=True)
+                raise
+            print(log.getvalue(), end="")
+            assert "the mirror was dropped and recreated" in log.getvalue(), (
+                "leg A did not recover the open mirror"
             )
-            conn.commit()
-            # Real on-disk corruption: wipe the FTS5 %_data shadow rows.
-            conn.execute("DELETE FROM chunks_fts_data")
-            conn.commit()
-            final = migrate(conn)
-            assert final == 7, f"expected final version 7, got {final}"
-            chunks_after = conn.execute(
-                "SELECT id, text FROM chunks ORDER BY rowid"
-            ).fetchall()
-            assert chunks_after == [
-                ("variant-chunk", "ef­ficacy he​moglobin"),
-                ("plain-chunk", "plain protocol text"),
-            ], chunks_after
-            fts_after = conn.execute(
-                "SELECT chunk_id, text FROM chunks_fts ORDER BY rowid"
-            ).fetchall()
-            assert fts_after == [
-                ("variant-chunk", "efficacy hemoglobin"),
-                ("plain-chunk", "plain protocol text"),
-            ], fts_after
-            print("selftest OK: corrupt-mirror recovery preserves the corpus")
-            return 0
+            _assert_mirror_recovered(conn)
         finally:
             conn.close()
+        print("selftest corrupt leg A OK: open mirror recovered, corpus kept")
+
+        can_drop = _can_drop_damaged_fts(Path(tmp) / "capability.sqlite")
+        db_path = Path(tmp) / "corrupt-reopened.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(_CORRUPT_SEED_SQL)
+            before = conn.execute(_CORRUPT_CHUNKS_SQL).fetchall()
+            _wipe_fts_data(conn)
+        finally:
+            conn.close()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            _migrate_keeps_corpus(conn, before)
+            if can_drop:
+                _assert_mirror_recovered(conn)
+                print("selftest corrupt leg B OK: reopened mirror recovered")
+            else:
+                print(
+                    "selftest corrupt leg B OK: corpus kept. NOT RECOVERED: SQLite "
+                    f"{sqlite3.sqlite_version} cannot drop a damaged FTS5 table "
+                    "after a reopen"
+                )
+        finally:
+            conn.close()
+    print("selftest OK: a damaged mirror never costs the corpus")
+    return 0
 
 
 if __name__ == "__main__":

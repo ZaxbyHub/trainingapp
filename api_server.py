@@ -40,6 +40,8 @@ from pack_manager import PackManager, PackManagerError
 from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
 from rag_engine import GROUNDING_GENERAL, RAGConfig, RAGEngine, grounding_for_result
 
+from security import validate_device as validate_device, validate_url as validate_url
+
 # rag_engine converts a cancelled query into a normal QueryResult whose answer
 # is this sentinel instead of re-raising QueryCancelled, so the stream handler
 # detects cancellation from the result itself (app_gui.py matches the same
@@ -87,6 +89,13 @@ def _resolve_and_validate_path(path: str, base_dir: Path = Path(".")) -> Path:
             raise ValueError("Path is outside the allowed directory")
 
     return resolved_path
+
+
+def validate_numeric(value: int, min_val: int, max_val: int, param_name: str) -> int:
+    """Validate inclusive bounds. Kept for the API regression tests."""
+    if not min_val <= value <= max_val:
+        raise ValueError(f"{param_name} must be between {min_val} and {max_val}")
+    return value
 
 
 def validate_model_path(path: str, base_dir: Path = Path(".")) -> str:

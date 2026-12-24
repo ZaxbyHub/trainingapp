@@ -21,12 +21,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-pytestmark_stale = pytest.mark.skip(
-    reason="stale fixture from the never-collected era: this file sat outside pytest "
-    "testpaths and drifted from the current BM25Index internals (reworked by PRs "
-    "#42/#43); revive with the next BM25 workstream"
-)
-
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -170,7 +164,6 @@ class TestBM25IndexIncremental:
             actual_increment == expected_increment
         ), f"Token count increment {actual_increment} != expected {expected_increment}"
 
-    @pytestmark_stale
     def test_add_chunks_accepts_rebuild_index_parameter(
         self, bm25_index, sample_chunks
     ):
@@ -206,7 +199,6 @@ class TestBM25IndexIncremental:
         assert len(bm25_index._tokenized) == 5
         assert bm25_index._avgdl > 0
 
-    @pytestmark_stale
     def test_rebuild_index_true_triggers_full_rebuild(self, bm25_index, sample_chunks):
         """Test: rebuild_index=True triggers full rebuild.
 
@@ -300,61 +292,8 @@ class TestBM25IndexIncremental:
         ), "IDF cache should be invalidated after adding new documents"
 
 
-@pytestmark_stale
 class TestVectorStoreBM25Integration:
     """Integration tests for VectorStore BM25 behavior."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self):
-        """Set up test fixtures with extensive mocking."""
-        # Patch all external dependencies
-        self.stop_words_patcher = patch(
-            "vector_store.STOP_WORDS", MockStopWords.STOP_WORDS
-        )
-        self.stop_words_patcher.start()
-
-        self.chunk_patcher = patch("vector_store.DocumentChunk", MockDocumentChunk)
-        self.chunk_patcher.start()
-
-        self.bm25_patcher = patch("vector_store.BM25_AVAILABLE", True)
-        self.bm25_patcher.start()
-
-        # Mock chromadb
-        self.chromadb_mock = MagicMock()
-        self.chromadb_mock.PersistentClient = MagicMock()
-        self.chromadb_mock.Config = MagicMock()
-        self.chromadb_mock.Settings = MagicMock()
-
-        self.chroma_module_patcher = patch.dict(
-            "sys.modules",
-            {"chromadb": self.chromadb_mock, "chromadb.config": MagicMock()},
-        )
-        self.chroma_module_patcher.start()
-
-        # Mock sentence_transformers
-        self.st_mock = MagicMock()
-        self.st_mock.SentenceTransformer = MagicMock()
-        self.st_module_patcher = patch.dict(
-            "sys.modules", {"sentence_transformers": self.st_mock}
-        )
-        self.st_module_patcher.start()
-
-        # Mock rank_bm25
-        self.bm25_mock = MagicMock()
-        self.bm25_mock.BM25Okapi = MagicMock(return_value=MagicMock())
-        self.bm25_module_patcher = patch.dict(
-            "sys.modules", {"rank_bm25": self.bm25_mock}
-        )
-        self.bm25_module_patcher.start()
-
-        yield
-
-        self.stop_words_patcher.stop()
-        self.chunk_patcher.stop()
-        self.bm25_patcher.stop()
-        self.chroma_module_patcher.stop()
-        self.st_module_patcher.stop()
-        self.bm25_module_patcher.stop()
 
     @pytest.fixture
     def vector_store(self, temp_dir):
@@ -373,6 +312,7 @@ class TestVectorStoreBM25Integration:
         with patch("vector_store.chromadb.PersistentClient", return_value=mock_client):
             store = VectorStore(db_path=temp_dir)
             store.collection = mock_collection
+            store.embedder.encode = MagicMock(return_value=[[0.1] * 384])
 
         return store
 
@@ -533,7 +473,6 @@ class TestBM25ThreadSafety:
         assert len(errors) == 0, f"Concurrent add errors: {errors}"
         assert len(index.chunks) == 100, f"Expected 100 chunks, got {len(index.chunks)}"
 
-    @pytestmark_stale
     def test_vector_store_bm25_flag_thread_safe(self, temp_dir):
         """Test: VectorStore._bm25_needs_rebuild is thread-safe."""
         from vector_store import VectorStore

@@ -13,15 +13,10 @@ from utils import rrf_fuse
 from vector_store import BM25Index, DocumentChunk, EmbeddingModel, VectorStore
 
 
-@pytest.mark.skip(
-    reason="Requires real embedding model — incompatible with conftest mock"
-)
 class TestAddChunksDedup:
     """Tests for add_chunks deduplication (test_add_chunks_dedup)."""
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_no_duplicates(self, temp_chroma_db, sample_chunks):
         """Test adding chunks without duplicates."""
         store = VectorStore(
@@ -33,9 +28,7 @@ class TestAddChunksDedup:
         assert added == len(sample_chunks)
         assert store.collection.count() == len(sample_chunks)
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_deduplicates_existing(self, temp_chroma_db, sample_chunks):
         """Test that adding same chunks again doesn't create duplicates."""
         store = VectorStore(
@@ -52,9 +45,7 @@ class TestAddChunksDedup:
         assert added2 == 0
         assert store.collection.count() == len(sample_chunks)
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_partial_duplicates(self, temp_chroma_db):
         """Test adding chunks with some duplicates."""
         store = VectorStore(
@@ -264,11 +255,11 @@ class TestRRFFusionScoring:
 class TestWindowExpansion:
     """Tests for chunk window expansion (test_window_expansion)."""
 
-    @pytest.mark.skip(
-        reason="Mock embeddings produce unexpected similarity ordering — window expansion logic tested by integration tests"
-    )
-    def test_window_expansion_with_chunks(self, vector_store):
+    @pytest.mark.usefixtures("bge_weights")
+    def test_window_expansion_with_chunks(self, temp_chroma_db, sample_chunks):
         """Test expanding chunks with window."""
+        vector_store = VectorStore(db_path=str(temp_chroma_db), embedding_model="BAAI/bge-small-en-v1.5")
+        assert vector_store.add_chunks(sample_chunks) == len(sample_chunks)
         # First add more chunks to create window context
         additional_chunks = [
             DocumentChunk(
@@ -297,6 +288,7 @@ class TestWindowExpansion:
         # Get a chunk and expand
         chunks = vector_store.get_chunks("Python programming", n_results=1)
 
+        assert chunks
         if chunks:
             # Verify chunk content and metadata
             assert len(chunks) >= 1
@@ -319,11 +311,13 @@ class TestWindowExpansion:
 class TestGetContextSimilarity:
     """Tests for context similarity filtering (test_get_context_similarity)."""
 
-    @pytest.mark.skip(
-        reason="Requires real embedding model — incompatible with conftest mock"
-    )
-    def test_get_context_filters_by_similarity(self, vector_store):
+    @pytest.mark.usefixtures("bge_weights")
+    def test_get_context_filters_by_similarity(self, temp_chroma_db, sample_chunks):
         """Test that get_context filters by minimum similarity."""
+        vector_store = VectorStore(
+            db_path=str(temp_chroma_db), embedding_model="BAAI/bge-small-en-v1.5"
+        )
+        vector_store.add_chunks(sample_chunks)
         context, sources, chunks = vector_store.get_context(
             "Python programming", n_results=5, min_similarity=0.3
         )
@@ -358,14 +352,17 @@ class TestGetContextSimilarity:
         assert context == ""
         assert sources == []
 
-    def test_get_context_content_relevance(self, vector_store):
+    @pytest.mark.usefixtures("bge_weights")
+    def test_get_context_content_relevance(self, temp_chroma_db, sample_chunks):
         """Test that search returns documents relevant to the query."""
-        pytest.skip("Embedding similarity is non-deterministic across Python versions")
+        vector_store = VectorStore(db_path=str(temp_chroma_db), embedding_model="BAAI/bge-small-en-v1.5")
+        assert vector_store.add_chunks(sample_chunks) == len(sample_chunks)
         # Search for Python-related content
         context, sources, chunks = vector_store.get_context(
             "Python programming language", n_results=3, min_similarity=0.3
         )
 
+        assert context and sources and chunks
         # Verify context contains Python-related content
         context_lower = context.lower()
         if len(context) > 0:

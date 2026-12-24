@@ -144,6 +144,9 @@ jobs:
         # the bucket classifier and workflow wiring end to end.
         run: python -m pytest tests/test_ci_paths.py -q
 
+      - name: "Check that each contract check runs in a workflow (issue #526)"
+        run: python -m pytest tests/test_contract_checks_run_in_ci.py -q
+
       - name: Run API contract conformance suite
         run: python contracts/tests/run_conformance.py --asgi api_server:app
 

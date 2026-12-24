@@ -341,16 +341,48 @@ def psutil_available():
 
 
 @pytest.fixture
+def collect_prior_test_cycles():
+    # Keep earlier stores' unreachable cycles out of the next RSS sample.
+    gc.collect()
+
+
+def _release_benchmark_db(db_path):
+    # Chroma 0.4.16 keeps Systems alive after the last client dies. Never
+    # clear the process-wide cache: other fixtures may own active clients.
+    from chromadb.api.client import SharedSystemClient
+    from chromadb.segment.impl.manager.local import LocalSegmentManager
+    from chromadb.segment.impl.vector.local_persistent_hnsw import (
+        PersistentLocalHnswSegment,
+    )
+
+    system = SharedSystemClient._identifer_to_system.pop(str(db_path), None)
+    if system is not None:
+        system.stop()
+        # stop() unsubscribes segments but does not close HNSW files.
+        for manager in system.components():
+            if isinstance(manager, LocalSegmentManager):
+                for segment in manager._instances.values():
+                    if isinstance(segment, PersistentLocalHnswSegment):
+                        segment.close_persistent_index()
+
+
+@pytest.fixture
 def temp_benchmark_db(tmp_path):
     """Clean, isolated ChromaDB directory for each benchmark."""
+    import re
+    import shutil
+    from contextlib import ExitStack
+
     db_path = tmp_path / "bench_db"
     db_path.mkdir()
     yield str(db_path)
-    # Explicit cleanup
-    import shutil
-
-    if db_path.exists():
-        shutil.rmtree(db_path, ignore_errors=True)
+    # Only numeric siblings belong to the per-count and per-batch loops.
+    # A locked directory must not prevent cleanup of the other Systems.
+    with ExitStack() as cleanup:
+        for path in tmp_path.iterdir():
+            if path == db_path or re.fullmatch(r"bench_db_(?:mp|bs)[0-9]+", path.name):
+                cleanup.callback(shutil.rmtree, path)
+                cleanup.callback(_release_benchmark_db, path)
 
 
 @pytest.fixture
@@ -534,6 +566,7 @@ class TestDocumentIngestionPerformance:
             f"chunks={len(chunks)}"
         )
 
+    @pytest.mark.usefixtures("collect_prior_test_cycles")
     @pytest.mark.parametrize("batch_size", [10, 50, 100])
     def test_batch_ingestion(
         self,
@@ -542,6 +575,7 @@ class TestDocumentIngestionPerformance:
         chromadb_available,
         psutil_available,
         batch_size,
+        request,
     ):
         """Batch ingestion of N small documents."""
         from document_processor import DocumentProcessor
@@ -559,6 +593,11 @@ class TestDocumentIngestionPerformance:
             p = Path(temp_doc_dir) / f"batch_doc_{i:04d}.txt"
             _create_test_txt(p, text)
             doc_paths.append(p)
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            from scripts.ci.windows_benchmark import snapshot
+
+            snapshot(request, "before", store)
 
         sampler = MemorySampler(interval_ms=50)
         if psutil_available:
@@ -588,6 +627,16 @@ class TestDocumentIngestionPerformance:
             latencies_ms=[total_latency_ms],
             memory_samples_mb=sampler.samples + [mem_after],
         )
+
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            snapshot(
+                request,
+                "after",
+                store,
+                baseline_mb=mem_before,
+                final_mb=mem_after,
+                peak_mb=result.peak_memory_mb,
+            )
 
         assert len(all_chunks) >= batch_size
         assert (
@@ -759,8 +808,14 @@ class TestQueryPerformance:
 class TestMemoryProfiling:
     """Detailed memory profiling across operations."""
 
+    @pytest.mark.usefixtures("collect_prior_test_cycles")
     def test_peak_memory_during_ingestion(
-        self, temp_benchmark_db, temp_doc_dir, chromadb_available, psutil_available
+        self,
+        temp_benchmark_db,
+        temp_doc_dir,
+        chromadb_available,
+        psutil_available,
+        request,
     ):
         """Track peak RSS memory during document ingestion."""
         if not psutil_available:
@@ -779,6 +834,11 @@ class TestMemoryProfiling:
         doc_path = Path(temp_doc_dir) / "mem_test.txt"
         _create_test_txt(doc_path, text)
 
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            from scripts.ci.windows_benchmark import snapshot
+
+            snapshot(request, "before", store)
+
         sampler = MemorySampler(interval_ms=20)
         sampler.start()
 
@@ -792,6 +852,16 @@ class TestMemoryProfiling:
         peak = max(mem_samples) if mem_samples else baseline
         delta = peak - baseline
 
+        if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+            snapshot(
+                request,
+                "after",
+                store,
+                baseline_mb=baseline,
+                peak_mb=peak,
+                delta_mb=delta,
+            )
+
         assert delta < 1500, f"Memory spike too large during ingestion: {delta:.0f}MB"
 
         print(
@@ -801,7 +871,12 @@ class TestMemoryProfiling:
         )
 
     def test_memory_per_chunk_stored(
-        self, temp_benchmark_db, temp_doc_dir, chromadb_available, psutil_available
+        self,
+        temp_benchmark_db,
+        temp_doc_dir,
+        chromadb_available,
+        psutil_available,
+        request,
     ):
         """Estimate memory overhead per stored chunk."""
         if not psutil_available:
@@ -829,13 +904,35 @@ class TestMemoryProfiling:
                 chunked = processor.chunk_text(text, f"mem_test_{i}.txt")
                 chunks.extend(chunked)
 
+            # Load the model and allocate its inference buffers first. Otherwise
+            # the delta below measures them and not the stored chunks.
+            store.embedder.encode([chunk.text for chunk in chunks])
+
+            if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+                from scripts.ci.windows_benchmark import snapshot
+
+                snapshot(request, "before", store, count=count, chunks=len(chunks))
+
             gc.collect()
             before = _get_rss_mb()
             store.add_chunks(chunks)
             after = _get_rss_mb()
             mem_deltas.append(after - before)
 
+            if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
+                snapshot(
+                    request,
+                    "after",
+                    store,
+                    count=count,
+                    chunks=len(chunks),
+                    baseline_mb=before,
+                    final_mb=after,
+                    delta_mb=mem_deltas[-1],
+                )
+
             del store
+            _release_benchmark_db(db_path)
             gc.collect()
 
         if len(mem_deltas) >= 2 and chunk_counts[-1] > chunk_counts[0]:

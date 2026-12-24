@@ -97,55 +97,11 @@ _LEGACY_SKIP_REASON = (
 # (file, reason prefix) -> audited site count. Every entry must keep matching
 # at least one live site; a new unlisted site fails.
 MODULE_ALLOWLIST = {
-    "integration/test_rag_engine_integration.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_001_gui_gguf_wiring.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_002_api_gguf_env.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "regression/test_defect_003_adversarial.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "regression/test_defect_003_url_validation.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_004_upload_source.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_005_upload_mismatch.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "regression/test_defect_006_build_path.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_app_gui_role_header_timestamp.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_app_paths.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_main_gguf_path.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_phase1_adversarial.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_phase1_adversarial_zero_trust.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
@@ -154,12 +110,11 @@ MODULE_ALLOWLIST = {
         "reason": _LEGACY_SKIP_REASON,
     },
     "test_progress_animation_wm_delete.py": {
-        "count": 2,
-        "reason": _LEGACY_SKIP_REASON,
-    },
-    "test_rag_engine.py": {
         "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
+        "reason": (
+            "needs a real desktop: skipped unless TRAIN_TK_DESKTOP=1; "
+            "scripts/ci/windows-container/desktop.py runs it on the host"
+        ),
     },
     "test_rag_engine_query_adversarial.py": {
         "count": 1,
@@ -168,7 +123,53 @@ MODULE_ALLOWLIST = {
 }
 
 DECORATOR_ALLOWLIST = {
+    "test_phase1_adversarial_zero_trust.py": {
+        "_resolve_gguf_path ignores whitespace-only paths instead of ": {
+            "reason": "_resolve_gguf_path ignores whitespace-only paths instead of ",
+            "sites": 1,
+        },
+        "engine_factory no longer exports DEFAULT_BUNDLED_GGUF": {
+            "reason": "engine_factory no longer exports DEFAULT_BUNDLED_GGUF",
+            "sites": 1,
+        },
+        "engine_factory no longer exports DEFAULT_BUNDLED_GGUF for co": {
+            "reason": "engine_factory no longer exports DEFAULT_BUNDLED_GGUF for co",
+            "sites": 1,
+        },
+        "_resolve_gguf_path expects a string and calls strip(), which": {
+            "reason": "_resolve_gguf_path expects a string and calls strip(), which",
+            "sites": 1,
+        },
+    },
+    "regression/test_defect_001_gui_gguf_wiring.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 5,
+        },
+    },
+    "regression/test_defect_002_api_gguf_env.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 1,
+        },
+    },
+    "regression/test_defect_005_upload_mismatch.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 3,
+        },
+    },
+    "regression/test_defect_006_build_path.py": {
+        "Tests require missing infrastructure (model files, directori": {
+            "reason": "Tests require missing infrastructure (model files, directori",
+            "sites": 7,
+        },
+    },
     "regression/test_defect_004_upload_source.py": {
+        "Existing filename contract mismatch; unresolved and not coun": {
+            "reason": "Existing filename contract mismatch; unresolved and not coun",
+            "sites": 1,
+        },
         "tkinter.tclError — no GUI in CI environment": {
             "reason": "tkinter.tclError — no GUI in CI environment",
             "sites": 2,
@@ -183,7 +184,7 @@ DECORATOR_ALLOWLIST = {
     "test_app_gui_streaming_callback.py": {
         "Attribute cleared via message queue in UI modernization (PR ": {
             "reason": "Attribute cleared via message queue in UI modernization (PR ",
-            "sites": 2,
+            "sites": 1,
         },
         "Attribute initialized in __init__, not _create_widgets, in U": {
             "reason": "Attribute initialized in __init__, not _create_widgets, in U",
@@ -193,7 +194,7 @@ DECORATOR_ALLOWLIST = {
     "test_app_paths.py": {
         "Required model directories not present in CI": {
             "reason": "Required model directories not present in CI",
-            "sites": 3,
+            "sites": 1,
         },
     },
     "test_main_gguf_path.py": {
@@ -212,44 +213,16 @@ DECORATOR_ALLOWLIST = {
             "sites": 1,
         },
     },
-    "test_rag_engine.py": {
-        "Mocked vector store behavior changed after refactor": {
-            "reason": "Mocked vector store behavior changed after refactor",
-            "sites": 1,
-        },
-    },
-    "test_rag_pipeline_edge_cases.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 8,
-        },
-    },
     "test_security.py": {
         "DEFAULT_ALLOWED_PORTS is {80, 443}, 11434 is not included by": {
             "reason": "DEFAULT_ALLOWED_PORTS is {80, 443}, 11434 is not included by",
             "sites": 2,
         },
     },
-    "test_vector_store.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 5,
-        },
-        "Mock embeddings produce unexpected similarity ordering — win": {
-            "reason": "Mock embeddings produce unexpected similarity ordering — win",
-            "sites": 1,
-        },
-    },
     "test_vector_store_hardening.py": {
         "Requires real embedding model — incompatible with conftest m": {
             "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 8,
-        },
-    },
-    "test_vector_store_lazy_init.py": {
-        "Requires real embedding model — incompatible with conftest m": {
-            "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 2,
+            "sites": 3,
         },
     },
 }
@@ -265,27 +238,18 @@ def _inline_entry(reason: str, sites: int) -> dict:
 # Two-sided like the other registers: a new unlisted site fails, and an entry
 # that no longer matches any live site fails as stale.
 INLINE_ALLOWLIST = {
-    "integration/test_gguf_wiring.py": _inline_entry("ChromaDB KeyError ", 1),
     "integration/test_workflows.py": {
         **_inline_entry("Engine not initialized - skipping ingestion tests", 1),
         **_inline_entry("Engine not initialized", 2),
     },
-    "test_accessibility.py": _inline_entry("MockCTkEntry missing ", 1),
     "test_engine_factory.py": _inline_entry(
         "OS null-byte env var behavior differs on CI — DID NOT RAISE ValueError", 1
-    ),
-    "test_full_council_adversarial.py": _inline_entry(
-        "Source code inspection test — bare CTkButton found in _create_widgets", 1
     ),
     "test_llm_load_api_diagnostic.py": _inline_entry(
         "/ask/stream route not registered (no sse-starlette)", 1
     ),
-    "test_gguf_path_wiring_final.py": _inline_entry("ChromaDB KeyError ", 2),
     "test_phase1_adversarial.py": _inline_entry(
         "Windows 8.3 short name path mismatch on CI — temp path case differs", 2
-    ),
-    "test_vector_store.py": _inline_entry(
-        "Embedding similarity is non-deterministic across Python versions", 1
     ),
 }
 

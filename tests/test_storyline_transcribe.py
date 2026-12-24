@@ -18,6 +18,8 @@ import json
 import os
 import sys
 import uuid
+from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -582,3 +584,34 @@ def test_no_audio_stream_media_transcribes_to_empty_cues(tmp_path):
     result = transcribe.default_runner(media_path, spec)
     assert result["cues"] == []
     assert result.get("note") == "no audio stream"
+
+
+def _run_without_faster_whisper(monkeypatch, audio_streams):
+    """default_runner with a fake av and with faster_whisper not importable."""
+    container = SimpleNamespace(
+        streams=SimpleNamespace(audio=audio_streams), duration=2_000_000
+    )
+    av = ModuleType("av")
+    av.open = lambda path: nullcontext(container)
+    monkeypatch.setitem(sys.modules, "av", av)
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    spec = transcribe.RunnerSpec(
+        model_id="unused", compute_type="int8", language="en", cpu_threads=1
+    )
+    return transcribe.default_runner("media.mp4", spec)
+
+
+def test_audio_media_without_faster_whisper_is_a_clear_error(monkeypatch):
+    with pytest.raises(
+        transcribe.TranscribeError, match="faster-whisper is not installed"
+    ) as error:
+        _run_without_faster_whisper(monkeypatch, ["audio"])
+    assert isinstance(error.value.__cause__, ImportError)
+
+
+def test_silent_media_does_not_need_faster_whisper(monkeypatch):
+    assert _run_without_faster_whisper(monkeypatch, []) == {
+        "cues": [],
+        "duration_ms": 2000,
+        "note": "no audio stream",
+    }

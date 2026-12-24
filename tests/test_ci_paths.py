@@ -229,6 +229,14 @@ def test_python_empty_diff_fails_open():
         # CI llama-cpp pins feed the eval-report job's install step
         ("eval", [".github/ci/llama-cpp-constraints.txt"], True),
         ("eval", [".github/ci/llama-cpp-wheel.txt"], True),
+        # Issue #526: the contract-check guard must run when a step is deleted.
+        # Moved to the end with its original ID. That moved the positional IDs
+        # of the 15 rows after its old place down by one; required.jsonl lists
+        # the current IDs, so change it with any reorder here.
+        pytest.param(
+            "conformance", [".github/workflows/desktop-build.yml"], True,
+            id="conformance-files21-True",
+        ),
     ],
 )
 def test_scoped_buckets(bucket, files, expected):
@@ -503,6 +511,19 @@ def test_conformance_runs_the_wiring_guardrail():
     assert (
         "if" not in guard_steps[0]
     ), "conformance.yml: the wiring-guardrail step must be unconditional"
+
+
+def test_conformance_runs_the_contract_check_guard():
+    """Issue #526: the Tests matrix skips contracts/tests/** and
+    desktop-build.yml diffs, so the guard must run in python-conformance."""
+    job = _load_workflow("conformance.yml")["jobs"]["python-conformance"]
+    steps = [
+        step
+        for step in job["steps"]
+        if "pytest tests/test_contract_checks_run_in_ci.py" in str(step.get("run", ""))
+    ]
+    assert steps, "conformance.yml: python-conformance lost the contract-check guard"
+    assert "if" not in steps[0]
 
 
 def test_security_workflow_carries_the_contract_gate():

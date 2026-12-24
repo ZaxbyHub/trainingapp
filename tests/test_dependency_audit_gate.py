@@ -148,8 +148,8 @@ def test_unlisted_high_advisory_exits_one():
 
 
 def test_expired_allowlist_entry_exits_one():
-    # Synthetic report + synthetic expired entry: the shipped allowlist is
-    # empty after remediation, but the expiry rule must still fail closed.
+    # Synthetic report + synthetic expired entry: the expiry rule must fail
+    # closed whatever the shipped allowlist holds.
     report = {
         "vulnerabilities": {
             "sharp": {
@@ -193,9 +193,89 @@ def test_expired_allowlist_entry_exits_one():
     assert rc == audit_gate.EXIT_ADVISORY, "expired entries must NOT clear the findings"
 
 
-def test_shipped_allowlist_parses_and_has_no_entries():
-    allowlist = json.loads(ALLOWLIST.read_text(encoding="utf-8"))
-    assert allowlist["entries"] == []
+def test_shipped_allowlist_has_only_the_approved_plist_exception():
+    entries = json.loads(ALLOWLIST.read_text(encoding="utf-8"))["entries"]
+    reasons = [entry.pop("reason", "") for entry in entries]
+    assert entries == [
+        {
+            "id": "GHSA-rwwr-mcmf-whxp",
+            "package": "plist",
+            "owner": "zaxbysauce",
+            "owner_issue": "https://github.com/ZaxbyHub/trainingapp/issues/533",
+            "expiry": "2027-01-21",
+        }
+    ], "the shipped allowlist must hold exactly the approved exception"
+    assert reasons[0].strip(), "the exception must state its reason"
+
+
+def test_plist_exception_covers_only_build_time_3x():
+    # The gate matches advisory id + package, never the version. The exception
+    # holds only because parseBinary is absent before plist 5.0.0 and plist is
+    # a build-time dependency of desktop, so pin both conditions here.
+    plists = {}
+    for pkg in PACKAGES:
+        lock = json.loads(
+            (REPO_ROOT / pkg / "package-lock.json").read_text(encoding="utf-8")
+        )
+        plists[pkg] = {
+            path: meta
+            for path, meta in lock["packages"].items()
+            if path.endswith("node_modules/plist")
+        }
+    assert plists["web_ui"] == {} and plists["packtool"] == {}
+    assert plists["desktop"], "desktop no longer resolves plist: drop the exception"
+    for path, meta in plists["desktop"].items():
+        assert (
+            meta["version"].split(".")[0] == "3"
+        ), f"{path}: plist {meta['version']} is outside the approved exception"
+        assert meta.get("dev") is True, f"{path}: plist must stay build-time only"
+
+
+def test_shipped_plist_exception_expires_and_clears_only_its_advisory():
+    def run(ghsa: str, today: str) -> int:
+        report = {
+            "vulnerabilities": {
+                "app-builder-lib": {
+                    "name": "app-builder-lib",
+                    "severity": "high",
+                    "isDirect": False,
+                    "range": "*",
+                    "via": ["plist"],
+                },
+                "plist": {
+                    "name": "plist",
+                    "severity": "high",
+                    "isDirect": False,
+                    "range": "<5.0.1",
+                    "via": [
+                        {
+                            "source": 1253785,
+                            "name": "plist",
+                            "severity": "high",
+                            "url": f"https://github.com/advisories/{ghsa}",
+                        }
+                    ],
+                },
+            }
+        }
+        with tmp_report(report) as path:
+            return audit_gate.main(
+                [
+                    "--package-dir",
+                    "desktop",
+                    "--allowlist",
+                    str(ALLOWLIST),
+                    "--report-file",
+                    str(path),
+                    "--today",
+                    today,
+                ]
+            )
+
+    approved = "GHSA-rwwr-mcmf-whxp"
+    assert run(approved, "2027-01-21") == audit_gate.EXIT_CLEAN
+    assert run(approved, "2027-01-22") == audit_gate.EXIT_ADVISORY
+    assert run("GHSA-aaaa-bbbb-cccc", "2027-01-21") == audit_gate.EXIT_ADVISORY
 
 
 def test_inherited_via_string_cleared_by_parent_entry_only():
@@ -226,10 +306,10 @@ def test_inherited_via_string_cleared_by_parent_entry_only():
             },
         }
     }
-    # The shipped allowlist is empty after the sharp/tinypool remediation, so
+    # The shipped allowlist has no sharp entry after the remediation, so
     # exercise the inherited-via rule against a synthetic allowlist entry. The
     # invariant under test is the (id, package) closure, not the live exception
-    # set (which must stay empty for the required gate to be green).
+    # set.
     allowlisted = {("GHSA-F88M-G3JW-G9CJ", "sharp"): "synthetic-owner"}
     assert audit_gate.evaluate_report(report, allowlisted) == []
     pruned = {k: v for k, v in allowlisted.items() if k[1] != "sharp"}

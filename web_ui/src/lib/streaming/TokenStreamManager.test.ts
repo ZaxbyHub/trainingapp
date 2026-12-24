@@ -519,6 +519,26 @@ describe('TokenStreamManager', () => {
       expect(mockConsumer.onDone).toHaveBeenCalled();
     });
 
+    it('forwards the safety flag of a backend refusal to the done callback (#519)', async () => {
+      const { SSEStreamConsumer } = await import('../api/streaming');
+      const done = vi.fn();
+
+      manager.onDone(done);
+      manager.startSSEStream('/api/chat', {});
+
+      const mockConsumer = vi.mocked(SSEStreamConsumer).mock.results.at(-1)?.value;
+      mockConsumer.onDone.mock.calls[0][0]({
+        safety: { category: 'clinical' },
+        sources: [],
+        context_length: 0,
+        inference_time: 0,
+      });
+
+      expect(done).toHaveBeenCalledWith(
+        expect.objectContaining({ safety: { category: 'clinical', matchedRules: [] } })
+      );
+    });
+
     it('wires error callback to consumer', async () => {
       const { SSEStreamConsumer } = await import('../api/streaming');
 

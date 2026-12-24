@@ -141,6 +141,10 @@ _CONFORMANCE_EXTRAS = [
     # context on security.yml-only diffs — a diff that deletes the contract
     # step from security.yml has no other required signal.
     ".github/workflows/security.yml",
+    # issue #526: this workflow runs most checks in contracts/tests. A diff
+    # that deletes one of those steps must run the guard for them
+    # (tests/test_contract_checks_run_in_ci.py) in python-conformance.
+    ".github/workflows/desktop-build.yml",
 ]
 
 _WEBUI = [

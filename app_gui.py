@@ -1917,13 +1917,21 @@ class DocumentQAApp(CTk):
                         "message",
                         "system",
                         f"✓ Ingested {docs} files ({chunks} chunks) in {t:.1f}s from {folder}",
+                        None,
+                        datetime.now().strftime("%H:%M"),
                     )
                 )
                 stats = self.engine.get_stats()
                 self.message_queue.put(("doc_count", stats.get("document_count", 0)))
             except Exception as e:
                 self.message_queue.put(
-                    ("message", "system", f"✗ Folder ingest failed: {e}")
+                    (
+                        "message",
+                        "system",
+                        f"✗ Folder ingest failed: {e}",
+                        None,
+                        datetime.now().strftime("%H:%M"),
+                    )
                 )
             finally:
                 self._is_operation_active = False
