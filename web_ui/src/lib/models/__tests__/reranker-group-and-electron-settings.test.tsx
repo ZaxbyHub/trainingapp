@@ -101,10 +101,9 @@ vi.mock('../embeddings/memory-aware', () => ({
   getMemoryBudget: vi.fn(() => ({ availableMB: 8192, totalMB: 16384, browserOverheadMB: 2048 })),
   getMemoryPressureStatus: vi.fn(() => 'normal'),
 }));
-const detectEngineCapabilityMock = vi.fn(async () => null);
+const detectEngineCapabilityMock = vi.fn(async (..._args: unknown[]) => null);
 vi.mock('../../engine-capability', () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  detectEngineCapability: (...args: any[]) => detectEngineCapabilityMock(...args),
+  detectEngineCapability: (...args: unknown[]) => detectEngineCapabilityMock(...args),
 }));
 vi.mock('../../../components/ModelDownloadProgress', () => ({
   ModelDownloadProgress: () => null,
