@@ -3,11 +3,11 @@
 export const STORAGE_FLUSH_INTERVAL_MS = 1000;
 
 /**
- * Chromium delays localStorage commits by up to minutes, but IndexedDB rows
- * reach disk at once. The key for the encrypted conversations is in
- * localStorage. If the process dies between the two, the rows stay without
- * their key and chat fails closed for that profile. Without pending writes a
- * flush does nothing.
+ * Chromium can delay localStorage commits by a minute or more, but IndexedDB
+ * rows are committed much sooner. localStorage holds the key for the encrypted
+ * conversations: if the process dies in between, the rows stay without their
+ * key and chat fails closed for that profile. This narrows the gap to about
+ * one interval. Without pending writes a flush writes nothing.
  */
 export function startStorageFlush(
   target: { flushStorageData(): void },
