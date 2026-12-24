@@ -549,6 +549,32 @@ export class BrowserPackManager {
     return errors;
   }
 
+  /**
+   * Compare-and-commit for compensation. A background embedded-flag write
+   * between the forward commit and the restore must not defeat the restore, so
+   * the expected rows are re-based onto the latest embedded values and the CAS
+   * is retried. Genuine lifecycle changes (active/dir/insert/delete) still fail
+   * closed after the retries.
+   */
+  private async compareAndCommitToleratingEmbedded(
+    affectedPackIds: string[],
+    expectedRows: PackVersionRecord[],
+    restoreRows: PackVersionRecord[],
+    deletes: Array<{ packId: string; version: string }>,
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const current = await this.deps.registry.list();
+      const currentByKey = new Map(current.map((row) => [rowKey(row), row]));
+      const expected = expectedRows.map((row) => {
+        const cur = currentByKey.get(rowKey(row));
+        return cur ? { ...row, embedded: cur.embedded } : row;
+      });
+      const committed = await this.deps.registry.compareAndCommit(affectedPackIds, expected, restoreRows, deletes);
+      if (committed) return true;
+    }
+    return false;
+  }
+
   private async restoreFailedInstall(
     record: PackVersionRecord,
     priorRows: PackVersionRecord[],
@@ -571,7 +597,7 @@ export class BrowserPackManager {
       await withRegistryLock(async () => {
         await withPackLock(`pack:${record.packId}`, async () => {
           try {
-            const committed = await this.deps.registry.compareAndCommit(
+            const committed = await this.compareAndCommitToleratingEmbedded(
               affectedPackIds,
               expectedRows,
               restoreRows,
@@ -631,7 +657,7 @@ export class BrowserPackManager {
       await withRegistryLock(async () => {
         await withPackLock(`pack:${packId}`, async () => {
           try {
-            const committed = await this.deps.registry.compareAndCommit(
+            const committed = await this.compareAndCommitToleratingEmbedded(
               [packId],
               expectedRows,
               restoreRows,
@@ -897,7 +923,16 @@ async function runEmbedPendingPass(manager: BrowserPackManager): Promise<void> {
   for (const record of await manager.pendingEmbeddings()) {
     const stored = await storedVersionDocs(manager, record);
     if (stored === null) continue;
-    const chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
+    // An undecodable pack must not abort the embed pass for the remaining
+    // records (PRR-001 blast radius): skip it, leave its embedded flag false so
+    // a later pass retries, and keep going.
+    let chunks;
+    try {
+      chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
+    } catch (chunkError) {
+      console.warn(`[packs] embedding skipped for ${record.packId}@${record.version}:`, chunkError);
+      continue;
+    }
     const embedded = await ingest.embedPackChunks(chunks, undefined, {
       writeLock: withRegistryLock,
       isCurrent: () => manager.isPackVersionCurrent(record),

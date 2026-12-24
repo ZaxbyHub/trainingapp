@@ -349,7 +349,7 @@ describe('BrowserPackManager', () => {
     expect(rows.some((row) => row.packId === 'course-new')).toBe(true);
   });
 
-  it('does not overwrite an embedded-only concurrent update during failed-install restoration', async () => {
+  it('restores over an embedded-only concurrent update during failed-install restoration', async () => {
     const { manager, registry, hooks } = setup();
     await manager.installPack(packZip('1.0.0', { id: 'course-old' }));
     hooks.onInstalled = vi.fn(async () => {
@@ -364,9 +364,11 @@ describe('BrowserPackManager', () => {
       supersedes: ['course-old@1.0.0'],
     }))).rejects.toThrow('embedded change forced');
 
+    // Embedded-only drift must not defeat compensation: the prior active row is
+    // restored and the failed new version is removed.
     const row = (await registry.list()).find((row) => row.packId === 'course-old');
-    expect(row).toMatchObject({ active: false, embedded: true });
-    expect((await registry.list()).some((row) => row.packId === 'course-new')).toBe(true);
+    expect(row).toMatchObject({ active: true });
+    expect((await registry.list()).some((row) => row.packId === 'course-new')).toBe(false);
   });
 
   it('does not restore an old active pointer after a concurrent active-set change', async () => {

@@ -203,7 +203,20 @@ async function runEnsurePackIndexHealth(
     // heal from; leave the record alone.
     if (stored === null) continue;
 
-    const chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
+    // A pack whose documents cannot be decoded (unsupported or corrupt binary)
+    // must not abort the whole pass: skip it and keep repairing the rest
+    // (PRR-001 blast radius). The record's embedded flag stays untouched so a
+    // later boot retries it.
+    let chunks;
+    try {
+      chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
+    } catch (chunkError) {
+      console.error(
+        `[pack-index-health] chunk build failed for ${record.packId}@${record.version}:`,
+        chunkError
+      );
+      continue;
+    }
     // A zero-chunk pack is healthy: no re-trigger on a second health run.
     if (chunks.length === 0) continue;
 

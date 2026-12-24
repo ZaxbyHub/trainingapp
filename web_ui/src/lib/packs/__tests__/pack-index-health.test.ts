@@ -40,6 +40,7 @@ const h = vi.hoisted(() => {
     runtimeManager: null as null | { activeRecords: () => Promise<Array<{ packId: string; version: string; dir: string }>>; readVersionFile: () => Promise<Uint8Array | null>; markEmbedded: (id: string, version: string, embedded: boolean) => Promise<void> },
     chunksByPack: new Map<string, DocumentChunk[]>(),
     failPackIds: new Set<string>(),
+    throwPackIds: new Set<string>(),
     runtimeListener: null as null | ((event: Event) => void),
     authorityListeners: [] as Array<(authoritative: boolean) => void>,
     vectorTargetOverride: null as unknown,
@@ -56,7 +57,10 @@ function releaseIndexGate(): void {
   h.indexGate = null;
 }
 vi.mock('../pack-ingest', () => ({
-  buildPackChunks: (manifest: { id: string }) => h.chunksByPack.get(manifest.id) ?? [],
+  buildPackChunks: (manifest: { id: string }) => {
+    if (h.throwPackIds.has(manifest.id)) throw new Error(`undecodable pack ${manifest.id}`);
+    return h.chunksByPack.get(manifest.id) ?? [];
+  },
   indexPackKeywords: async (manifest: { id: string }, docs: Map<string, Uint8Array>, targets?: unknown) => {
     h.healthCalls += 1;
     const kw = (h.keywordTargetOverride ?? (targets as { keyword?: { initialize?: unknown } } | undefined)?.keyword) as { initialize?: unknown } | undefined;
@@ -145,6 +149,7 @@ vi.mock('../../search/vector-index', () => ({
     h.runtimeListener = null;
     h.holdEmbeds = false;
     h.failPackIds.clear();
+    h.throwPackIds.clear();
     h.startCalls = 0;
     h.browserManagerCalls = 0;
     h.runtimeManager = null;
@@ -177,6 +182,21 @@ describe('pack index health (C6)', () => {
     expect(result.repaired).toEqual(['wiped-pack@1.0.0']);
     expect(h.indexCalls).toEqual([{ packId: 'wiped-pack', docs: 2 }]);
     expect(m.marked).toEqual([{ id: 'wiped-pack', v: '1.0.0', e: false }]);
+  });
+
+  it('continues repairing later packs when one pack document is undecodable', async () => {
+    const { ensurePackIndexHealth } = await import('../pack-index-health');
+    h.throwPackIds.add('bad-pack');
+    h.chunksByPack.set('good-pack', [chunkFor('good-pack', 'docs/a.md')]);
+    const m = makeManager([
+      { packId: 'bad-pack', version: '1.0.0' },
+      { packId: 'good-pack', version: '1.0.0' },
+    ]);
+    const result = await ensurePackIndexHealth(m.manager, { keyword: makeKeyword(new Set()), vector: okVector() });
+    expect(result.checked).toBe(2);
+    const repaired = h.indexCalls.map((call) => call.packId);
+    expect(repaired).toContain('good-pack');
+    expect(repaired).not.toContain('bad-pack');
   });
 
   it('a healthy pack is not repaired and its flag is not touched', async () => {
