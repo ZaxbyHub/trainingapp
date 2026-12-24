@@ -41,7 +41,6 @@ vi.mock('../../db/conv-protocol', () => ({
 }));
 
 import {
-  COURSE_ACTIVITY_MAX_MIN,
   INACTIVITY_REARM_POLL_MS,
   startInactivityWatch,
   type InactivityWatchOptions,
@@ -213,7 +212,7 @@ describe('inactivity auto-clear (AC6)', () => {
     activity();
     frame.focus();
     expect(document.activeElement).toBe(frame);
-    await vi.advanceTimersByTimeAsync(COURSE_ACTIVITY_MAX_MIN * MIN - 1);
+    await vi.advanceTimersByTimeAsync(60 * MIN - 1);
     expect(h.persistedClear).not.toHaveBeenCalled();
     expect(h.onClear).not.toHaveBeenCalled();
     expect(lockState.sharedHeld).toBe(1);
@@ -221,6 +220,21 @@ describe('inactivity auto-clear (AC6)', () => {
     await vi.advanceTimersByTimeAsync(INACTIVITY_REARM_POLL_MS);
     expect(h.persistedClear).toHaveBeenCalledTimes(1);
     expect(h.clearedNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('issue 485: the course limit counts from the last input in the app, not from the start', async () => {
+    const h = makeWatch();
+    // Stay active in the app for 50 minutes; the last input is at minute 50.
+    for (let elapsed = 0; elapsed < 50; elapsed += 10) {
+      await vi.advanceTimersByTimeAsync(10 * MIN);
+      activity();
+    }
+    addFrame('course').focus();
+    await vi.advanceTimersByTimeAsync(59 * MIN);
+    expect(h.persistedClear).not.toHaveBeenCalled();
+    // Past minute 110, plus one poll.
+    await vi.advanceTimersByTimeAsync(1 * MIN + INACTIVITY_REARM_POLL_MS);
+    expect(h.persistedClear).toHaveBeenCalledTimes(1);
   });
 
   it('issue 485: the clear runs on the next poll after the course loses focus', async () => {

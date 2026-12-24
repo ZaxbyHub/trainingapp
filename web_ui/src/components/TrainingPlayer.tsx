@@ -33,6 +33,7 @@ import {
   type TrainingPlayerSlideState,
 } from './training-player-bridge';
 import { isElectron } from '../lib/desktop-session';
+import { COURSE_SESSION_ACTIVITY } from '../lib/session/inactivity';
 import { browserTrainingHost } from '../lib/packs/browser-training';
 import { browserTrainingUrl, getPlayerOriginStatus, getResolvedPlayerOrigin, isPlayerOriginPending, resolvePlayerOrigin } from '../lib/packs/player-origin';
 import '../pages/training.css';
@@ -312,7 +313,7 @@ export const TrainingPlayer = forwardRef<TrainingPlayerHandle, TrainingPlayerPro
         <iframe
           ref={frameRef}
           data-testid="training-player-frame"
-          data-session-activity="course"
+          data-session-activity={COURSE_SESSION_ACTIVITY}
           sandbox={TRAINING_FRAME_SANDBOX}
           src={location?.src ?? 'about:blank'}
           onLoad={handleFrameLoad}

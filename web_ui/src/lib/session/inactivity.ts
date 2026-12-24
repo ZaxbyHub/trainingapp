@@ -53,6 +53,10 @@ export const INACTIVITY_MAX_MIN = 120;
 /** Longest time a focused course can defer the clear after the last app input. */
 export const COURSE_ACTIVITY_MAX_MIN = 60;
 
+/** Marks the course player frame, whose input never reaches this window. */
+export const COURSE_SESSION_ACTIVITY = 'course';
+export const COURSE_FRAME_SELECTOR = `iframe[data-session-activity="${COURSE_SESSION_ACTIVITY}"]`;
+
 const ACTIVITY_EVENTS: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
 
 export interface InactivityWatch {
@@ -73,7 +77,7 @@ export interface InactivityWatchOptions {
 function isCourseFocused(): boolean {
   return (
     document.visibilityState === 'visible' &&
-    document.activeElement?.matches('iframe[data-session-activity="course"]') === true
+    document.activeElement?.matches(COURSE_FRAME_SELECTOR) === true
   );
 }
 
