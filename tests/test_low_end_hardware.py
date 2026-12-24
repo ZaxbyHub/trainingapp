@@ -652,7 +652,7 @@ class TestSlowDisk:
         ), "Slow disk should increase load time"
         assert slow_load_time >= 0.1, "Should include simulated delay"
 
-    def test_large_vector_db_operations_slow_io(self, tmp_path, request):
+    def test_large_vector_db_operations_slow_io(self, tmp_path, request, capsys):
         """Measure the same 500-chunk workload on every runner."""
         if (os.name == "nt" and os.environ.get("WINDOWS_BENCH_DIAG") == "1"
                 and os.environ.get("OMP_NUM_THREADS")):
@@ -687,15 +687,20 @@ class TestSlowDisk:
         # Measure add operation. perf_counter: the search can finish inside one
         # time.time() tick (~15ms on Windows) and then measure exactly 0.0.
         start = time.perf_counter()
-        added = store.add_chunks(chunks)
-        add_time = time.perf_counter() - start
+        try:
+            added = store.add_chunks(chunks)
+        finally:
+            add_time = time.perf_counter() - start
+            with capsys.disabled():
+                print(f"\nINGEST_500 add_seconds={add_time:.7f}", flush=True)
 
-        assert added == chunk_count, "Should add all chunks"
-
-        # Measure search operation
         start = time.perf_counter()
-        results = store.search("document chunk number 100", n_results=10)
-        search_time = time.perf_counter() - start
+        try:
+            results = store.search("document chunk number 100", n_results=10)
+        finally:
+            search_time = time.perf_counter() - start
+            with capsys.disabled():
+                print(f"INGEST_500 search_seconds={search_time:.7f}", flush=True)
 
         if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
             snapshot(
@@ -706,14 +711,24 @@ class TestSlowDisk:
                 search_seconds=search_time,
             )
 
+        from bench.floors import ingest_gate
+
+        gate = ingest_gate(add_time)
+        with capsys.disabled():
+            print(f"INGEST_500 timing={gate}", flush=True)
+
+        assert added == chunk_count, "Should add all chunks"
+        assert store.collection.count() == chunk_count
         assert len(results) > 0, "Should return search results"
-
-        # With slow I/O simulation, these should still complete
-        assert add_time > 0, "Add should be timed"
-        assert search_time > 0, "Search should be timed"
-
-        # Performance should be reasonable (< 30s for 500 chunks on slow disk)
-        assert add_time < 30, f"Add took too long: {add_time:.2f}s"
+        expected = chunks[100]
+        assert any(
+            text == expected.text and meta["source"] == expected.source
+            and meta["chunk_index"] == expected.chunk_index and math.isfinite(score)
+            for text, meta, score in results
+        ), "Expected chunk 100 in the top ten"
+        assert 0 < add_time < math.inf, "Add should be timed"
+        assert 0 < search_time < math.inf, "Search should be timed"
+        assert not gate.startswith("FAIL"), gate
 
         shutil.rmtree(db_path, ignore_errors=True)
 

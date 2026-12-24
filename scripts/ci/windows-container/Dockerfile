@@ -78,4 +78,5 @@ RUN C:\Tools\node\npm.cmd --prefix desktop ci --ignore-scripts --no-audit --no-f
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     if (-not (Test-Path desktop\dist\main\backend\dev-server.js -PathType Leaf)) { throw 'Desktop compile missing output' }
 ENV RUN_EVAL_INTEGRATION=1 WINDOWS_BENCH_DIAG=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+ENV INGEST_BENCH_LANE=servercore
 CMD ["python", "-m", "pytest", "tests/", "-q", "--tb=short", "-ra", "--durations=25", "--timeout=600", "--timeout-method=thread"]

@@ -400,6 +400,10 @@ marker and are filled only by the operator's measured run there.
 ```bench-floors
 {
   "floors": [
+    {"surface": "rag", "model": "bge-small-en-v1.5", "machine": "native-3.11", "metric": "add_500_seconds", "value": 50.0023322, "direction": "ceiling", "provenance": "fbeb460 job 159530681965 BENCH_DIAG add_seconds 25.0011661s x2 slack"},
+    {"surface": "rag", "model": "bge-small-en-v1.5", "machine": "native-3.12", "metric": "add_500_seconds", "value": 47.8434232, "direction": "ceiling", "provenance": "fbeb460 job 159530681559 BENCH_DIAG add_seconds 23.9217116s x2 slack"},
+    {"surface": "rag", "model": "bge-small-en-v1.5", "machine": "servercore-3.11", "metric": "add_500_seconds", "value": 52.7908624, "direction": "ceiling", "provenance": "fbeb460 job 159531085822 BENCH_DIAG add_seconds 26.3954312s x2 slack"},
+    {"surface": "rag", "model": "bge-small-en-v1.5", "machine": "servercore-3.12", "metric": "add_500_seconds", "value": 70.4011272, "direction": "ceiling", "provenance": "fbeb460 job 159531085971 BENCH_DIAG add_seconds 35.2005636s x2 slack"},
     {"surface": "onnx-embed", "model": "bge-small-en-v1.5", "machine": "devstation", "metric": "encode_ceiling_ms", "value": 6.6, "direction": "ceiling", "provenance": "devstation onnx row 3.317ms x2 slack"},
     {"surface": "onnx-embed", "model": "bge-small-en-v1.5", "machine": "devstation", "metric": "embeddings_per_second_floor", "value": 263, "direction": "floor", "provenance": "devstation onnx row 526.2/s /2 slack; enforced cell protocol: warm-2 + median-of-5 (tests/test_bench_floor_enforcement.py BATCH_WARMUP/BATCH_RUNS; issue #206: the driver recorded a cold single-pass batch while the enforced cell warms 2 and medians 5 — the row names the cell it is enforced under)"},
     {"surface": "onnx-embed", "model": "snowflake-arctic-embed-m-v1.5", "machine": "devstation", "metric": "encode_ceiling_ms", "value": 9.9, "direction": "ceiling", "provenance": "devstation onnx row 4.954ms x2 slack"},
@@ -426,6 +430,28 @@ Floor rows are added per machine after that machine's runs are recorded
 `BENCH_FLOORS_MACHINE` selects the machine; a machine with no rows falls back
 to the suites' legacy generous bounds. This block is parsed by
 `bench/floors.py` — do not change its fence marker or JSON shape.
+
+### Python ChromaDB 500-chunk add (#537)
+
+`python -m pytest -q tests/test_low_end_hardware.py::TestSlowDisk::test_large_vector_db_operations_slow_io`
+always measures add and search, checks 500 additions and stored records, and
+requires chunk 100 with matching metadata in the top ten. `INGEST_500` logs
+are visible even on success. Unlike the legacy fallback above:
+
+- `BENCH_FLOORS_MACHINE=reference-i5` enforces **<30 s** for add. This is the
+  reference target, not evidence that the pending laptop run passed.
+- Hosted Windows uses `INGEST_BENCH_LANE` plus Python major.minor. Each
+  ceiling uses this block's 2x slack on one same-lane `BENCH_DIAG` add at
+  fbeb460 (pinned BGE, four Torch threads, full suite). These are coarse
+  regression guards, not hardware equivalence or a distribution estimate.
+  [Native jobs](https://github.com/ZaxbyHub/trainingapp/actions/runs/51613248791)
+  and [Server Core jobs](https://github.com/ZaxbyHub/trainingapp/actions/runs/51613248793)
+  are identified per row; the latter's 3.12 sample failed the old 30 s test.
+  Missing configured lane evidence fails. Recalibrate separately after
+  runner or workload changes; never derive a gate from the run being judged.
+- Other machines can add a measured ceiling with provenance under their own
+  machine tag. Without one, `UNCALIBRATED` means correctness only, not a
+  performance pass. No ONNX or desktop timing substitutes for this workload.
 
 The `desktop-retrieval-eval` rows are retrieval-QUALITY floors (issue
 #103), enforced by `tests/test_retrieval_eval_parity.py`: the test boots

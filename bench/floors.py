@@ -9,13 +9,16 @@ Floors rows carry a machine tag; tests select rows for the current machine via
 the BENCH_FLOORS_MACHINE environment variable (the reference laptop sets
 BENCH_FLOORS_MACHINE=reference-i5). A machine with no recorded floors simply
 falls back to the suites' legacy generous bounds - it is never skipped for
-floors, and no floor is ever invented here.
+floors, and no floor is ever invented here. The 500-chunk add instead reports
+missing calibration explicitly; configured CI lanes require measured rows.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -87,3 +90,25 @@ def threshold(
     if direction not in ("floor", "ceiling"):
         return None
     return value, direction
+
+
+def ingest_gate(seconds: float, results_path: Path = RESULTS_PATH) -> str:
+    """Evaluate the 500-chunk add, without treating missing evidence as a pass."""
+    tag = current_machine_tag()
+    lane = os.environ.get("INGEST_BENCH_LANE", "").strip()
+    if tag == "reference-i5":
+        status = "PASS" if seconds < 30 else "FAIL"
+        return f"{status} {tag} requires <30s"
+    if lane:
+        tag = f"{lane}-{sys.version_info.major}.{sys.version_info.minor}"
+    key = ("rag", "bge-small-en-v1.5", "add_500_seconds")
+    row = get_floors(results_path, tag).get(key)
+    if not row:
+        status = "FAIL" if lane else "UNCALIBRATED"
+        return f"{status} {tag or 'untagged'}: missing add_500_seconds calibration"
+    limit = threshold(results_path, *key, machine_tag=tag)
+    if (not limit or limit[1] != "ceiling" or not 0 < limit[0] < math.inf
+            or not str(row.get("provenance") or "").strip()):
+        return f"FAIL {tag}: invalid add_500_seconds calibration"
+    status = "PASS" if seconds <= limit[0] else "FAIL"
+    return f"{status} {tag} requires <={limit[0]}s"
