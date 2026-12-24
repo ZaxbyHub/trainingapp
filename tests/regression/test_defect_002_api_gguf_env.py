@@ -12,13 +12,22 @@ Fix applied (lines 281, 334 in api_server.py):
 
 import pytest
 
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
 import os
 from unittest.mock import Mock, patch, AsyncMock, MagicMock
 import asyncio
 
 
-pytestmark = pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
+
+
+@pytest.fixture(autouse=True)
+def isolated_api_state(monkeypatch, tmp_path):
+    import api_server
+    from config import get_settings
+
+    # Lifespan assigns both globals; settings may already be cached.
+    monkeypatch.setattr(api_server, "engine", None)
+    monkeypatch.setattr(api_server, "pack_manager", None)
+    monkeypatch.setattr(get_settings(), "rag_db_path", str(tmp_path))
 
 
 def test_api_server_reads_rag_gguf_path_env_var():
@@ -143,37 +152,31 @@ def test_create_engine_from_env_includes_gguf():
 
     Fix applied in Phase 15.2: API server now correctly reads RAG_GGUF_PATH from environment.
     """
-    import tempfile
-    import shutil
-
-    tmpdir = tempfile.mkdtemp()
-    try:
-        with patch.dict(
-            os.environ,
-            {"RAG_GGUF_PATH": "/models/from_env.gguf", "RAG_DB_PATH": tmpdir},
-            clear=False,
+    with patch.dict(
+        os.environ,
+        {"RAG_GGUF_PATH": "/models/from_env.gguf"},
+        clear=False,
+    ):
+        with (
+            patch("rag_engine.VectorStore"),
+            patch("rag_engine.DocumentProcessor"),
+            patch("rag_engine.SmartLLM") as mock_llm,
         ):
-            with (
-                patch("rag_engine.VectorStore"),
-                patch("rag_engine.DocumentProcessor"),
-                patch("rag_engine.SmartLLM") as mock_llm,
-            ):
-                from engine_factory import create_engine_from_env
+            from engine_factory import create_engine_from_env
 
-                engine = create_engine_from_env()
+            engine = create_engine_from_env()
+            engine._ensure_llm()  # SmartLLM is constructed on first use.
 
-                # Verify SmartLLM was called with gguf_path
-                mock_llm.assert_called_once()
-                call_kwargs = mock_llm.call_args.kwargs
+            # Verify SmartLLM was called with gguf_path
+            mock_llm.assert_called_once()
+            call_kwargs = mock_llm.call_args.kwargs
 
-                assert "gguf_path" in call_kwargs, (
-                    "SmartLLM should receive gguf_path from environment"
-                )
-                assert call_kwargs["gguf_path"] == "/models/from_env.gguf", (
-                    "gguf_path should match RAG_GGUF_PATH environment variable"
-                )
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+            assert "gguf_path" in call_kwargs, (
+                "SmartLLM should receive gguf_path from environment"
+            )
+            assert call_kwargs["gguf_path"] == "/models/from_env.gguf", (
+                "gguf_path should match RAG_GGUF_PATH environment variable"
+            )
 
 
 def test_api_server_env_var_priority():
@@ -227,6 +230,7 @@ def test_api_server_env_var_priority():
             )
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_api_server_environment_completeness():
     """
     Test that API server handles all relevant RAG_* environment variables.

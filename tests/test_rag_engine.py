@@ -3,8 +3,6 @@ Tests for RAG Engine Module (Phase 4.5)
 """
 
 import pytest
-
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
 import os
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock, call
@@ -12,6 +10,13 @@ from dataclasses import dataclass
 
 from rag_engine import RAGEngine, RAGConfig, QueryResult
 from document_processor import DocumentChunk
+
+
+@pytest.fixture(autouse=True)
+def isolated_db_path(tmp_path):
+    # Even with a mocked store, RAGConfig resolves the user data directory.
+    with patch("rag_engine.app_paths.get_vector_db_path", return_value=tmp_path / "db"):
+        yield
 
 
 class TestIngestDirectoryStats:
@@ -94,7 +99,7 @@ class TestIngestDirectoryStats:
         """Test directory ingestion with non-existent directory."""
         nonexistent = tmp_path / "nonexistent"
 
-        with patch("rag_engine.SmartLLM"):
+        with patch("rag_engine.VectorStore"), patch("rag_engine.SmartLLM"):
             with patch("rag_engine.RAGEngine._save_config"):
                 engine = RAGEngine()
 
@@ -141,7 +146,6 @@ class TestIngestDirectoryStats:
 class TestQueryWithMockedVectorStore:
     """Tests for querying with mocked vector store (test_query_with_mocked_vector_store)."""
 
-    @pytest.mark.skip(reason="Mocked vector store behavior changed after refactor")
     def test_query_returns_answer(self):
         """Test that query returns a proper answer."""
         with patch("rag_engine.VectorStore") as mock_vector_store:
@@ -383,7 +387,8 @@ class TestRAGConfig:
         # Should use defaults for missing fields
         assert config.db_path == "./test_db"
         assert config.chunk_size == 512  # Default
-        assert config.n_results == 6  # Default
+        assert config.n_results == RAGConfig().n_results == 4
+        assert RAGConfig.from_dict({**data, "n_results": 6}).n_results == 6
 
 
 class TestQueryResult:
@@ -430,6 +435,10 @@ class TestRAGEngineStats:
                     mock_llm.return_value = mock_llm_instance
 
                     engine = RAGEngine()
+                    assert engine.get_stats()["llm"] is None
+                    mock_llm.assert_not_called()
+                    engine._ensure_llm()
+                    mock_llm.assert_called_once()
                     stats = engine.get_stats()
 
                     assert stats["document_count"] == 5

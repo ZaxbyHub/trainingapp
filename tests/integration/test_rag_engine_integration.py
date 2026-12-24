@@ -14,7 +14,12 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 # Mark all tests in this module as integration tests
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_data(monkeypatch, tmp_path):
+    monkeypatch.setattr("app_paths._user_data_dir_cache", tmp_path)
 
 
 @pytest.fixture
@@ -55,6 +60,7 @@ def mock_llm():
         yield mock_llm_instance
 
 
+@pytest.mark.usefixtures("bge_weights")
 class TestRAGEngineWithRealVectorStore:
     """Tests for RAG engine with real VectorStore and mocked LLM."""
     
@@ -212,6 +218,7 @@ class TestRAGEngineWithRealVectorStore:
 class TestRAGEngineQueryBehavior:
     """Tests for RAG engine query behavior with real retrieval."""
     
+    @pytest.mark.usefixtures("bge_weights")
     def test_query_with_multiple_results(self, temp_db_path, mock_llm):
         """Test query retrieves multiple relevant chunks."""
         from rag_engine import RAGEngine, RAGConfig
@@ -242,6 +249,7 @@ class TestRAGEngineQueryBehavior:
         # Verify context was used
         assert result.context_length > 0
     
+    @pytest.mark.usefixtures("bge_weights")
     def test_query_respects_n_results_parameter(self, temp_db_path, mock_llm):
         """Test that n_results parameter limits retrieved chunks."""
         from rag_engine import RAGEngine, RAGConfig
@@ -301,6 +309,7 @@ class TestRAGEngineErrorHandling:
         assert "error" in stats or stats.get("chunks", stats.get("chunks_added", 0)) == 0
 
 
+@pytest.mark.usefixtures("bge_weights")
 class TestRAGPipelineRemediation:
     """Tests for RAG pipeline remediation and edge cases."""
 
@@ -400,15 +409,32 @@ class TestRAGPipelineRemediation:
             assert 'n_results' in retrieval_args
             assert retrieval_args['n_results'] == 10
 
-    def test_neighbor_chunks_survive_reranking(self, temp_db_path, mock_llm):
+    @pytest.fixture
+    def cross_encoder(self, monkeypatch):
+        # Keep the real lazy reranker path, substituting only its optional weights.
+        import reranking
+        import sentence_transformers
+
+        monkeypatch.setattr(reranking, "_shared_instance", None)
+        monkeypatch.setattr(reranking, "_shared_model_name", None)
+        factory = MagicMock()
+        factory.return_value.predict.side_effect = lambda pairs: [
+            len(set(q.lower().split()) & set(text.lower().split())) for q, text in pairs
+        ]
+        monkeypatch.setattr(sentence_transformers, "CrossEncoder", factory)
+        return factory
+
+    def test_neighbor_chunks_survive_reranking(self, temp_db_path, mock_llm, cross_encoder):
         """Test that neighbor chunks are included via retrieval_window."""
         from rag_engine import RAGEngine, RAGConfig
-        from document_processor import DocumentChunk
 
-        # Create engine with retrieval_window=2
-        config = RAGConfig(db_path=str(temp_db_path), retrieval_window=2, n_results=1, chunk_size=64, chunk_overlap=10)
+        # A single seed means any extra results must come from expansion.
+        config = RAGConfig(
+            db_path=str(temp_db_path), retrieval_window=2, n_results=1,
+            initial_retrieval_top_k=1, reranking_enabled=True, rerank_top_k=3,
+            chunk_size=64, chunk_overlap=10,
+        )
         engine = RAGEngine(config=config)
-
         # Create a document where chunks are numbered (at least 1000 chars with clear topical sections)
         with tempfile.TemporaryDirectory() as tmpdir:
             doc_path = Path(tmpdir) / "numbered_doc.txt"
@@ -424,11 +450,18 @@ class TestRAGPipelineRemediation:
             stats = engine.ingest_file(str(doc_path))
             assert stats["success"] is True
 
-            # Query to retrieve chunks with neighbors
+            # The scorer must not load during construction or ingestion.
+            assert engine.reranker is None
+            cross_encoder.assert_not_called()
             result = engine.query("What is topic?")
 
             # Verify that neighbor chunks were included (chunks_retrieved >= 2)
             assert result.chunks_retrieved >= 2
+            cross_encoder.assert_called_once_with(config.reranker_model, local_files_only=True)
+            cross_encoder.return_value.predict.assert_called_once()
+            assert result.retrieved_chunks
+            assert len({c["chunk_index"] for c in result.retrieved_chunks}) >= 2
+            assert all("score" in c for c in result.retrieved_chunks)
 
     def test_procedural_answer_contains_all_steps(self, temp_db_path, mock_llm):
         """Test that procedural content returns all steps in answer."""

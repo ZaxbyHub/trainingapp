@@ -20,6 +20,20 @@ except ImportError:
     JWT_AVAILABLE = False
 
 
+@pytest.fixture(autouse=True)
+def isolate_auth_reloads():
+    """Keep test auth settings out of later imports and subprocesses (eval Mode B)."""
+    modules = ("auth", "api_server")
+    previous = {name: sys.modules[name] for name in modules if name in sys.modules}
+    with patch.dict(os.environ):
+        try:
+            yield
+        finally:
+            for name in modules:
+                sys.modules.pop(name, None)
+            sys.modules.update(previous)
+
+
 def reload_auth_module(enable_auth=None, api_key=None, jwt_secret=None):
     """Helper to reload auth module with specific environment."""
     # Set environment before reload

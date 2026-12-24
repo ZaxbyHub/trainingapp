@@ -424,7 +424,9 @@ Floor rows are added per machine after that machine's runs are recorded
 (`direction`: `floor` = metric must be >= value, `ceiling` = metric must be
 <= value; `provenance` names the recorded row a threshold derives from).
 `BENCH_FLOORS_MACHINE` selects the machine; a machine with no rows falls back
-to the suites' legacy generous bounds. This block is parsed by
+to the suites' legacy generous bounds. The 30 s SlowDisk ingest limit in
+`tests/test_low_end_hardware.py` applies only when the variable is set; without
+it, the test reports the measured time. This block is parsed by
 `bench/floors.py` — do not change its fence marker or JSON shape.
 
 The `desktop-retrieval-eval` rows are retrieval-QUALITY floors (issue

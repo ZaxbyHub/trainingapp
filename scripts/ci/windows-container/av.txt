@@ -1,0 +1,4 @@
+# PyAV cp311 and cp312 Windows AMD64 wheels, respectively.
+av==16.0.1 \
+    --hash=sha256:ffea39ac7574f234f5168f9b9602e8d4ecdd81853238ec4d661001f03a6d3f64 \
+    --hash=sha256:0c669b6b6668c8ae74451c15ec6d6d8a36e4c3803dc5d9910f607a174dd18f17

@@ -11,7 +11,6 @@ Expected fix:
 
 import pytest
 
-pytestmark = pytest.mark.skip(reason="Pre-existing failures unrelated to PR #4 — requires real embedding model, GUI runtime, or environment setup")
 from unittest.mock import Mock, patch, MagicMock
 from pathlib import Path
 import json
@@ -19,9 +18,9 @@ import tempfile
 import os
 
 
-pytestmark = pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_gui_passes_gguf_path_to_rag_engine():
     """
     Test that DocumentQAApp._initialize_engine passes gguf_path parameter
@@ -89,6 +88,7 @@ def test_gui_passes_gguf_path_to_rag_engine():
     )
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_settings_migration_from_model_path_to_gguf_path():
     """
     Test that old settings with 'model_path' key are migrated to 'gguf_path'.
@@ -138,6 +138,7 @@ def test_settings_migration_from_model_path_to_gguf_path():
 
 
 @pytest.mark.xfail(reason="Infrastructure issue - SettingsDialog test requires GUI")
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_settings_dialog_saves_gguf_path():
     """
     Test that SettingsDialog saves GGUF path to 'gguf_path' key in settings.
@@ -205,6 +206,7 @@ def test_settings_dialog_saves_gguf_path():
             )
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_load_settings_backward_compatibility():
     """
     Test that _load_settings properly migrates old 'model_path' to 'gguf_path'.
@@ -248,7 +250,7 @@ def test_load_settings_backward_compatibility():
             os.unlink(temp_path)
 
 
-def test_rag_engine_receives_gguf_path_not_model_path():
+def test_rag_engine_receives_gguf_path_not_model_path(tmp_path):
     """
     Integration test verifying RAGEngine receives gguf_path parameter correctly.
 
@@ -263,10 +265,11 @@ def test_rag_engine_receives_gguf_path_not_model_path():
         patch("rag_engine.DocumentProcessor"),
         patch("rag_engine.VectorStore"),
     ):
-        from rag_engine import RAGEngine
+        from rag_engine import RAGConfig, RAGEngine
 
         # Test that RAGEngine accepts gguf_path parameter
-        engine = RAGEngine(gguf_path="/path/to/model.gguf")
+        engine = RAGEngine(config=RAGConfig(db_path=str(tmp_path)), gguf_path="/path/to/model.gguf")
+        engine._ensure_llm()  # SmartLLM is constructed on first use.
 
         # Verify SmartLLM was called with gguf_path
         mock_llm.assert_called_once()
@@ -279,6 +282,7 @@ def test_rag_engine_receives_gguf_path_not_model_path():
         )
 
 
+@pytest.mark.skip(reason="Tests require missing infrastructure (model files, directories, or GUI) not available in CI environment")
 def test_app_controller_initializes_with_correct_path_parameter():
     """
     Test that the app controller properly maps settings to RAGEngine parameters.

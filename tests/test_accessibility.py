@@ -10,8 +10,6 @@ import os
 # Ensure the project root is on the path so 'from app_gui import ...' resolves
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import pytest
-
 
 # ---------------------------------------------------------------------------
 # Mock-based tests (no real GUI needed)
@@ -77,7 +75,13 @@ class MockCTkToplevel:
         self.reranking_var = type("V", (), {"get": lambda s: "off", "set": lambda s, v: None})()
 
 
-class MockCTkEntry:
+class _TooltipTarget:
+    def bind(self, sequence, callback):
+        # Dialog construction registers tooltip events but does not dispatch them.
+        pass
+
+
+class MockCTkEntry(_TooltipTarget):
     """Minimal stand-in for customtkinter.CTkEntry."""
     def __init__(self, master=None, width=0, **kwargs):
         self._value = ""
@@ -97,7 +101,7 @@ class MockCTkEntry:
     configure = _config_passthrough
 
 
-class MockCTkFrame:
+class MockCTkFrame(_TooltipTarget):
     """Minimal stand-in for customtkinter.CTkFrame."""
     def __init__(self, parent=None, **kw): pass
     pack = _layout_passthrough
@@ -121,7 +125,7 @@ class MockCTk:
     def set_default_color_theme(theme): pass
 
 
-class MockCTkSwitch:
+class MockCTkSwitch(_TooltipTarget):
     """Minimal stand-in for customtkinter.CTkSwitch."""
     def __init__(self, master=None, **kw): pass
     pack = _layout_passthrough
@@ -348,7 +352,6 @@ def test_all_fonts_use_segoe_ui():
 
 def test_settings_dialog_focus_set_called():
     """FR-710: SettingsDialog.__init__ must call focus_set() on model_path_entry."""
-    pytest.skip("MockCTkEntry missing 'bind' attribute on CI — tkinter unavailable")
     # Clear any lingering instances from prior tests
     MockCTkToplevel.instances.clear()
 

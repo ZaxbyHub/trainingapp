@@ -16,8 +16,8 @@ import inspect
 import re
 
 
-# Skip all tests in this file - features not implemented in current app_gui.py
-pytestmark = pytest.mark.skip(reason="Tests expect GUI features (timestamp, display_role, bubble colors) not present in current app_gui.py implementation")
+from unittest.mock import MagicMock, call, patch
+from queue import Queue
 
 
 # ---------------------------------------------------------------------------
@@ -284,22 +284,23 @@ class TestAllCallersPassTimestamp:
         return missing
 
     def test_welcome_message_passes_timestamp(self):
-        """_create_widgets welcome message call must pass timestamp."""
-        try:
-            import app_gui
-        except ImportError:
-            pytest.skip("customtkinter not installed")
+        """The welcome surface precedes the first timestamped chat bubble."""
+        import app_gui
 
-        source = inspect.getsource(app_gui.DocumentQAApp._create_widgets)
-
-        # Find _add_message call in welcome message section
-        welcome_calls = re.findall(r'self\._add_message\([^)]+\)', source, re.DOTALL)
-        assert welcome_calls, "_create_widgets must call _add_message for welcome"
-
-        for call in welcome_calls:
-            assert "timestamp" in call or "datetime.now()" in call, (
-                f"Welcome _add_message call must pass timestamp. Found: {call}"
-            )
+        cls = app_gui.DocumentQAApp
+        assert "self._create_chat_page()" in inspect.getsource(cls._create_widgets)
+        page = inspect.getsource(cls._create_chat_page)
+        assert "self._build_start_surface(self._start_surface)" in page
+        assert "No documents yet" in inspect.getsource(cls._build_start_surface)
+        assert "self._add_message(" not in page
+        app = MagicMock()
+        app._empty_state_visible = True
+        cls._destroy_empty_state(app)
+        app._start_surface.pack_forget.assert_called_once()
+        assert not app._empty_state_visible
+        with patch.object(app_gui, "CTkFrame"), patch.object(app_gui, "CTkLabel") as label:
+            cls._add_message(app, "system", "Ready", timestamp="08:32")
+            assert [c.kwargs["text"] for c in label.call_args_list] == ["System  ·  08:32", "Ready"]
 
     def _find_queue_message_tuples(self, source: str) -> list[str]:
         """
@@ -466,15 +467,43 @@ class TestAllCallersPassTimestamp:
 
         source = inspect.getsource(app_gui.DocumentQAApp)
 
-        # 1. Direct self._add_message calls (exclude *msg[1:] forwarding)
+        app = MagicMock()
+        app._message_processor_shutdown = False
+        app.message_queue = Queue()
+        with patch.object(app_gui.filedialog, "askdirectory", return_value="docs"), \
+                patch.object(app_gui.threading, "Thread") as worker, patch.object(app_gui, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = "07:54"
+            app.engine.ingest_directory.side_effect = [{"documents": 1}, ValueError("invalid")]
+            for expected in ("Ingested 1 files", "Folder ingest failed: invalid"):
+                app_gui.DocumentQAApp._add_folder(app)
+                worker.return_value.start.assert_called_once()
+                worker.call_args.kwargs["target"]()
+                messages = [m for m in app.message_queue.queue if m[0] == "message"]
+                assert len(messages) == 1
+                assert messages[0][:2] == ("message", "system")
+                assert expected in messages[0][2]
+                assert messages[0][3:] == (None, "07:54")
+                clock.now.return_value.strftime.assert_called_once_with("%H:%M")
+                clock.reset_mock()
+                worker.reset_mock()
+                app.message_queue = Queue()
+        app.message_queue.put(("message", "assistant", "[Cancelled]", ["a"], "08:30", ["chunk"]))
+        app.message_queue.put(("message", "system", "Ready", None, "08:31"))
+        app_gui.DocumentQAApp._start_message_processor(app)
+        app.after.call_args.args[1]()
+        assert app._add_message.call_args_list == [
+            call("assistant", "Cancelled", ["a"], "08:30", ["chunk"]),
+            call("system", "Ready", None, "08:31"),
+        ]
+
+        # Direct callers must supply timestamps. Both forwarding paths are tested above.
         add_calls = re.findall(r'self\._add_message\([^)]+\)', source, re.DOTALL)
         missing = []
-        for call in add_calls:
-            # *msg[1:] is the message-processor forwarding call — valid
-            if "*msg[1:]" in call or "*msg " in call or "* msg" in call:
+        for direct_call in add_calls:
+            if direct_call in ('self._add_message(role, "Cancelled", *msg[3:])', "self._add_message(*msg[1:])"):
                 continue
-            if "timestamp" not in call and "datetime.now()" not in call:
-                missing.append(f"self._add_message: {call[:100]}")
+            if "timestamp" not in direct_call and "datetime.now()" not in direct_call:
+                missing.append(f"self._add_message: {direct_call[:100]}")
 
         # 2. Queue message tuples — every one must include datetime.now()
         # (these are what *msg[1:] forwards, so their timestamp is the source of truth)
@@ -498,8 +527,7 @@ class TestSourcesStillRender:
 
     def test_sources_handling_preserved(self):
         """
-        _add_message must still handle the sources parameter and render
-        a sources label after the content label.
+        Render clickable source pills after the content, with the matching excerpt.
         """
         try:
             import app_gui
@@ -511,9 +539,28 @@ class TestSourcesStillRender:
         assert "if sources:" in source, (
             "_add_message must still check 'if sources:' to render source label"
         )
-        assert "Sources:" in source, (
-            "_add_message must label sources with 'Sources:' prefix"
-        )
+        app = MagicMock()
+        sources = ["a.pdf", {"source": "b.pdf", "text": "excerpt"}]
+        with patch.object(app_gui, "CTkFrame") as frame, patch.object(app_gui, "CTkLabel") as label, \
+                patch.object(app_gui, "_make_button"):
+            app._truncate_filename.side_effect = lambda name: name
+            app._create_source_pills.side_effect = lambda *args: app_gui.DocumentQAApp._create_source_pills(app, *args)
+            app._create_source_pill.side_effect = lambda **kw: app_gui.DocumentQAApp._create_source_pill(app, **kw)
+            app_gui.DocumentQAApp._add_message(app, "assistant", "Answer", sources, "08:30")
+            assert [c.kwargs["text"] for c in label.call_args_list[1:]] == ["Answer", "📄 a.pdf", "📄 b.pdf"]
+            clicks = label.return_value.bind.call_args_list
+            assert [c.args[0] for c in clicks] == ["<Button-1>", "<Button-1>"]
+            clicks[1].args[1](None)
+            app._toggle_pill_expand.assert_called_once_with(
+                frame.return_value, "b.pdf", "b.pdf", "excerpt", frame.return_value, "assistant"
+            )
+            app._create_source_pills.assert_called_once_with(frame.return_value, sources, "assistant")
+            assert app._create_source_pill.call_args_list == [
+                call(parent=frame.return_value, source_item=item, role="assistant", is_last=i == 1)
+                for i, item in enumerate(sources)
+            ]
+            app_gui.DocumentQAApp._add_message(app, "assistant", "No citations", [], "08:31")
+            assert app._create_source_pills.call_count == 1
 
 
 # ---------------------------------------------------------------------------

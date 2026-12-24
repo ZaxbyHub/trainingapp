@@ -51,18 +51,7 @@ if "tkinter" not in sys.modules:
     sys.modules["tkinter.filedialog"] = MagicMock()
     sys.modules["tkinter.messagebox"] = MagicMock()
 
-# theme.py imports customtkinter — stub the whole module if needed
-if "theme" not in sys.modules:
-    _theme_mock = MagicMock()
-    _theme_mock.ColorTokens = type("ColorTokens", (), {})()
-    _theme_mock.TypeScale = type("TypeScale", (), {})()
-    _theme_mock.FONT_FAMILY = "Segoe UI"
-
-    class _Spacing:
-        XS = 2; SM = 4; MD = 8; LG = 12; XL = 16
-
-    _theme_mock.Spacing = _Spacing
-    sys.modules["theme"] = _theme_mock
+# Keep the real theme tokens: the customtkinter stub above suffices for theme.py.
 
 
 # ---------------------------------------------------------------------------
