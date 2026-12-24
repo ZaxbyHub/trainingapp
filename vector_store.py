@@ -1010,7 +1010,7 @@ class VectorStore:
                             e,
                         )
                 # IDs accepted by an earlier batch of this same call are no longer
-                # new; the single pre-read snapshot cannot see those writes.
+                # new; the pre-read snapshot cannot see those writes.
                 seen_ids = set()
 
                 for batch_idx, (texts, ids, metadatas) in enumerate(batch_data):
