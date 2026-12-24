@@ -1490,9 +1490,9 @@ export class PackManager {
     if (chunkIds.length === 0 && docsRow === undefined) return 'nothing-live';
     for (const chunkId of chunkIds) {
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunkId);
     }
+    this.stmt('DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)').run(docId);
     this.stmt('DELETE FROM chunks WHERE doc_id = ?').run(docId);
     this.stmt('DELETE FROM docs WHERE id = ?').run(docId);
     // Residue-safe: no claim may outlive its doc (the DDL is FK-free by
@@ -1633,6 +1633,15 @@ export class PackManager {
     return storeDocIdBySha;
   }
 
+  /** The chunk ids that have an fts row now. chunks_fts.chunk_id is UNINDEXED,
+   * so each DELETE by chunk_id scans the whole table. Writers read the ids
+   * once and delete only the rows that exist; otherwise the activation time
+   * grows with the square of the chunk count. */
+  private liveFtsChunkIdsLocked(): Set<string> {
+    const rows = this.stmt('SELECT chunk_id FROM chunks_fts').all() as Array<{ chunk_id: string }>;
+    return new Set(rows.map((row) => row.chunk_id));
+  }
+
   /** Write (or rewrite) a version's live chunk rows. Identity is content-hash,
    * so identical content elsewhere in the store is intentionally REPLACED by
    * the same rows (the single live copy C2's replace mode produces). fts5 has
@@ -1641,11 +1650,12 @@ export class PackManager {
    * sha-derived); chunks.doc_id binds to the SELECTED store doc id. */
   private writeLiveChunksLocked(manifest: PackManifest, chunks: ChunkPayload[], vectors: number[][]): Map<string, string> {
     const storeDocIdBySha = this.insertDocsAndClaimLocked(manifest);
+    const ftsIds = this.liveFtsChunkIdsLocked();
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!;
       const docId = storeDocIdBySha.get(chunk.docId) ?? chunk.docId;
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
+      if (ftsIds.has(chunk.chunkId)) this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM chunks WHERE id = ?').run(chunk.chunkId);
       this.stmt('INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, ?, ?, ?)').run(
@@ -1660,6 +1670,7 @@ export class PackManager {
         JSON.stringify(vectors[i]),
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
+      ftsIds.add(chunk.chunkId);
     }
     this.stampIncomingModelLocked(this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId));
     return storeDocIdBySha;
@@ -1683,11 +1694,12 @@ export class PackManager {
     // store/migrate.ts — so this ordering is load-bearing in both worlds).
     // Claims + store-id selection as in the rebuild path (#278, PC2-5).
     const storeDocIdBySha = this.insertDocsAndClaimLocked(manifest);
+    const ftsIds = this.liveFtsChunkIdsLocked();
     for (let i = 0; i < imported.chunks.length; i += 1) {
       const chunk = imported.chunks[i]!;
       const docId = storeDocIdBySha.get(chunk.docId) ?? chunk.docId;
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
+      if (ftsIds.has(chunk.chunkId)) this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM chunks WHERE id = ?').run(chunk.chunkId);
       this.stmt('INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, ?, ?, ?)').run(
@@ -1702,6 +1714,7 @@ export class PackManager {
         JSON.stringify(imported.vectors[i]),
       );
       this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
+      ftsIds.add(chunk.chunkId);
     }
     // Only links validated as belonging to this imported pack are authoritative.
     for (const link of imported.links) {
