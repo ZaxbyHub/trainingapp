@@ -141,8 +141,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path desktop/dist/main/backend/dev-server.js -PathType Leaf)) { throw 'Desktop compile missing output' }
 
+      - name: Stage and verify pinned BGE weights
+        run: python scripts/ci/windows-container/stage_bge.py
+
       - name: Run tests
         env:
+          WINDOWS_BENCH_DIAG: "1"
+          INGEST_BENCH_LANE: native
           RUN_EVAL_INTEGRATION: "1"
           OMP_NUM_THREADS: "4"
           MKL_NUM_THREADS: "4"

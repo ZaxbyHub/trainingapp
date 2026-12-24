@@ -129,18 +129,20 @@ def check(path, report, *, run_desktop=None):
 
 
 def main(source, output, python, native, checkout):
-    report = dict(accepted=False, python=python, native_exit=int(native), checkout=checkout,
+    report = dict(accepted=False, full_suite_passed=False, python=python, native_exit=int(native), checkout=checkout,
                   run=os.getenv('GITHUB_RUN_ID'), attempt=os.getenv('GITHUB_RUN_ATTEMPT'),
                   runtime=os.getenv('CONTAINER_PYTHON_VERSION'), nonpasses=[])
     try:
         check(Path(source), report, run_desktop=desktop.run)
         report['accepted'] = True
+        report['full_suite_passed'] = not report['known_nonpass']
     except Exception as exc:  # Include failed Tk initialization in the rejected receipt.
         report['error'] = str(exc)
     Path(output).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print('Windows receipt:', report.get('counts'), 'passed:', report.get('passed'),
           'known_nonpass (not passes):', report.get('known_nonpass'),
           'paired_tk:', report.get('paired_tk'),
+          'full_suite_passed:', report['full_suite_passed'],
           'accepted:', report['accepted'], ascii(report.get('error', '')))
     return int(not report['accepted'])
 

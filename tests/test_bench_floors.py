@@ -21,6 +21,44 @@ llama_driver = importlib.import_module("bench.llama_bench_driver")
 RESULTS = REPO_ROOT / "bench" / "RESULTS.md"
 
 
+def test_ingest_reference_and_missing_calibration(monkeypatch, tmp_path):
+    monkeypatch.delenv("INGEST_BENCH_LANE", raising=False)
+    monkeypatch.setenv("BENCH_FLOORS_MACHINE", "reference-i5")
+    assert floors.ingest_gate(29.99).startswith("PASS")
+    assert floors.ingest_gate(30).startswith("FAIL")
+    for tag in ("", "unknown"):
+        monkeypatch.setenv("BENCH_FLOORS_MACHINE", tag)
+        assert floors.ingest_gate(31).startswith("UNCALIBRATED")
+    monkeypatch.setenv("INGEST_BENCH_LANE", "servercore")
+    assert floors.ingest_gate(1, tmp_path / "missing").startswith("FAIL")
+
+
+def test_ingest_measured_ceilings(monkeypatch):
+    monkeypatch.delenv("INGEST_BENCH_LANE", raising=False)
+    for tag, measured in (
+        ("native-3.11", 25.0011661),
+        ("native-3.12", 23.9217116),
+        ("servercore-3.11", 26.3954312),
+        ("servercore-3.12", 35.2005636),
+    ):
+        monkeypatch.setenv("BENCH_FLOORS_MACHINE", tag)
+        assert floors.ingest_gate(2 * measured).startswith("PASS")
+        assert floors.ingest_gate(2 * measured + 0.001).startswith("FAIL")
+
+
+def test_ingest_ci_lane_wiring(monkeypatch):
+    monkeypatch.delenv("BENCH_FLOORS_MACHINE", raising=False)
+    for lane, path, setting in (
+        ("native", ".github/workflows/test.yml", "INGEST_BENCH_LANE: native"),
+        ("servercore", "scripts/ci/windows-container/Dockerfile", "ENV INGEST_BENCH_LANE=servercore"),
+    ):
+        assert setting in (REPO_ROOT / path).read_text(encoding="utf-8")
+        monkeypatch.setenv("INGEST_BENCH_LANE", lane)
+        result = floors.ingest_gate(1)
+        assert f"{lane}-{sys.version_info.major}.{sys.version_info.minor}" in result
+        assert result.startswith("PASS" if sys.version_info[:2] in {(3, 11), (3, 12)} else "FAIL")
+
+
 class TestFloorsParser:
     def test_results_floors_block_is_valid_json(self):
         """The bench-floors fence must stay machine-parseable."""
