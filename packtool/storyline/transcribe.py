@@ -356,7 +356,7 @@ def default_runner(media_path: str, spec: RunnerSpec) -> dict:
         import av
     except ImportError as exc:  # pragma: no cover - exercised only without dep
         raise TranscribeError(
-            "faster-whisper is not installed; install it on the build machine: "
+            "PyAV (av) is not installed; faster-whisper supplies it. Install on the build machine: "
             "pip install faster-whisper (docs/training-transcription.md)"
         ) from exc
 

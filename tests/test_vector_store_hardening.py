@@ -71,6 +71,7 @@ _MODEL = Path(__file__).resolve().parents[1] / "models" / "bge-small-en-v1.5"
 # ------------------------------------------------------------------------------------------------
 # Test 1: Path A — PyInstaller bundle found → local_files_only=True
 # ------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("bge_weights")
 def test_pyinstaller_bundle_used(mock_st_cls, bundle):
     from vector_store import EmbeddingModel
 
@@ -88,6 +89,7 @@ def test_pyinstaller_bundle_used(mock_st_cls, bundle):
 # ------------------------------------------------------------------------------------------------
 # Test 2: Path B — PyInstaller bundle missing, local fallback exists → local_files_only=True
 # ------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("bge_weights")
 def test_pyinstaller_local_fallback(mock_st_cls, bundle):
     from vector_store import EmbeddingModel
 
@@ -144,6 +146,7 @@ def test_pyinstaller_no_model_raises(mock_sys, mock_path_cls, mock_st_cls):
 # ------------------------------------------------------------------------------------------------
 # Test 4: Path C — Dev mode, local model exists → local_files_only=True
 # ------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("bge_weights")
 def test_dev_mode_local_model(mock_st_cls):
     from vector_store import EmbeddingModel
 
@@ -161,6 +164,7 @@ def test_dev_mode_local_model(mock_st_cls):
 # ------------------------------------------------------------------------------------------------
 # Test 5: Path C — Dev mode, local missing, cache hit → local_files_only=True
 # ------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("bge_weights")
 def test_dev_mode_cache_fallback(mock_st_cls, tmp_path):
     from vector_store import EmbeddingModel
 

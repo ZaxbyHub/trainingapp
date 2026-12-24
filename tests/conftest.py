@@ -411,6 +411,18 @@ The third paragraph provides additional data for testing."""
 
 
 @pytest.fixture
+def bge_weights():
+    """Skip and name the missing file when a test needs the real BGE weights."""
+    models = Path(__file__).resolve().parents[1] / "models"
+    if not (models / "bge-small-en-v1.5" / "model.safetensors").is_file():
+        pytest.skip(
+            "embedding weights not staged: "
+            "models/bge-small-en-v1.5/model.safetensors - run "
+            "python bench/fetch_models.py --embed-weights"
+        )
+
+
+@pytest.fixture
 def validator_dns(monkeypatch):
     """Resolve only the legacy URL examples, keeping real IP policy checks."""
     import socket

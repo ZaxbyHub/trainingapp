@@ -1,11 +1,15 @@
-"""Probe the built image or run the Tk module in the host receipt process."""
+"""Probe the built image or run the Tk module for the host receipt process."""
+import json
 import os
 from pathlib import Path
 import platform
 import re
 import subprocess
 import sys
+import tempfile
 
+SCRIPT = str(Path(__file__).resolve())
+TIMEOUT = 600  # Seconds.
 MODULE = 'tests/test_progress_animation_wm_delete.py'
 PREFIX = 'tests.test_progress_animation_wm_delete.'
 REASON = 'Tests require real tkinter/Tcl display — fragile in CI full-suite due to tkinter state pollution from prior test modules'
@@ -54,9 +58,22 @@ def run():
     # No downloaded receipts or cross-attempt reuse: run synchronously here.
     checkout = os.environ['GITHUB_SHA']
     version = runtime(checkout)
-    return dict(exercise(), checkout=checkout, runtime=version,
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / 'desktop.json'
+        # A child process: a hung Tk loop must not take the receipt with it.
+        subprocess.run([sys.executable, '-B', SCRIPT, 'exercise', str(output)],
+                       check=True, timeout=TIMEOUT)
+        result = json.loads(output.read_text('utf-8'))
+    return dict(result, checkout=checkout, runtime=version,
                 python='.'.join(version.split('.')[:2]), run=os.environ['GITHUB_RUN_ID'],
                 attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+
+
+def identities(required):
+    keys = {(cls, name) for cls, name in required if cls.startswith(PREFIX)}
+    if len(keys) != 19:
+        raise ValueError('expected exactly 19 required Tk cases')
+    return keys
 
 
 def verify(report, required):
@@ -64,15 +81,13 @@ def verify(report, required):
     for field, pattern in [('checkout', '[a-f0-9]{40}'), ('run', '[1-9][0-9]*'),
                            ('attempt', '[1-9][0-9]*'), ('python', r'3\.1[12]'),
                            ('runtime', re.escape(report['python']) + r'\.[0-9]+')]:
-        if not re.fullmatch(pattern, report[field]) or desktop[field] != report[field]:
+        if not re.fullmatch(pattern, report[field] or '') or desktop[field] != report[field]:
             raise ValueError(f'invalid or mismatched desktop {field}')
     if (desktop['system'] != 'win32' or desktop['tk'] != 'win32'
             or type(desktop['exit']) is not int or desktop['exit'] != 0):
         raise ValueError('Windows desktop run unavailable or failed')
-    keys = {(cls, name) for cls, name in required if cls.startswith(PREFIX)}
+    keys = identities(required)
     expected = {f'{MODULE}::{cls.removeprefix(PREFIX)}::{name}' for cls, name in keys}
-    if len(expected) != 19:
-        raise ValueError('expected exactly 19 required Tk cases')
     phases = {}
     for node, phase, outcome, xfail in desktop['events']:
         if outcome != 'passed' or xfail is not False:
@@ -84,4 +99,7 @@ def verify(report, required):
 
 
 if __name__ == '__main__':
-    print(runtime(sys.argv[1]))
+    if sys.argv[1] == 'exercise':
+        Path(sys.argv[2]).write_text(json.dumps(exercise()), encoding='utf-8')
+    else:
+        print(runtime(sys.argv[1]))

@@ -60,6 +60,7 @@ def mock_llm():
         yield mock_llm_instance
 
 
+@pytest.mark.usefixtures("bge_weights")
 class TestRAGEngineWithRealVectorStore:
     """Tests for RAG engine with real VectorStore and mocked LLM."""
     
@@ -217,6 +218,7 @@ class TestRAGEngineWithRealVectorStore:
 class TestRAGEngineQueryBehavior:
     """Tests for RAG engine query behavior with real retrieval."""
     
+    @pytest.mark.usefixtures("bge_weights")
     def test_query_with_multiple_results(self, temp_db_path, mock_llm):
         """Test query retrieves multiple relevant chunks."""
         from rag_engine import RAGEngine, RAGConfig
@@ -247,6 +249,7 @@ class TestRAGEngineQueryBehavior:
         # Verify context was used
         assert result.context_length > 0
     
+    @pytest.mark.usefixtures("bge_weights")
     def test_query_respects_n_results_parameter(self, temp_db_path, mock_llm):
         """Test that n_results parameter limits retrieved chunks."""
         from rag_engine import RAGEngine, RAGConfig
@@ -306,6 +309,7 @@ class TestRAGEngineErrorHandling:
         assert "error" in stats or stats.get("chunks", stats.get("chunks_added", 0)) == 0
 
 
+@pytest.mark.usefixtures("bge_weights")
 class TestRAGPipelineRemediation:
     """Tests for RAG pipeline remediation and edge cases."""
 

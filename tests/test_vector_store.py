@@ -16,6 +16,7 @@ from vector_store import BM25Index, DocumentChunk, EmbeddingModel, VectorStore
 class TestAddChunksDedup:
     """Tests for add_chunks deduplication (test_add_chunks_dedup)."""
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_no_duplicates(self, temp_chroma_db, sample_chunks):
         """Test adding chunks without duplicates."""
         store = VectorStore(
@@ -27,6 +28,7 @@ class TestAddChunksDedup:
         assert added == len(sample_chunks)
         assert store.collection.count() == len(sample_chunks)
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_deduplicates_existing(self, temp_chroma_db, sample_chunks):
         """Test that adding same chunks again doesn't create duplicates."""
         store = VectorStore(
@@ -43,6 +45,7 @@ class TestAddChunksDedup:
         assert added2 == 0
         assert store.collection.count() == len(sample_chunks)
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_partial_duplicates(self, temp_chroma_db):
         """Test adding chunks with some duplicates."""
         store = VectorStore(
@@ -252,6 +255,7 @@ class TestRRFFusionScoring:
 class TestWindowExpansion:
     """Tests for chunk window expansion (test_window_expansion)."""
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_window_expansion_with_chunks(self, temp_chroma_db, sample_chunks):
         """Test expanding chunks with window."""
         vector_store = VectorStore(db_path=str(temp_chroma_db), embedding_model="BAAI/bge-small-en-v1.5")
@@ -307,6 +311,7 @@ class TestWindowExpansion:
 class TestGetContextSimilarity:
     """Tests for context similarity filtering (test_get_context_similarity)."""
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_get_context_filters_by_similarity(self, temp_chroma_db, sample_chunks):
         """Test that get_context filters by minimum similarity."""
         vector_store = VectorStore(
@@ -347,6 +352,7 @@ class TestGetContextSimilarity:
         assert context == ""
         assert sources == []
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_get_context_content_relevance(self, temp_chroma_db, sample_chunks):
         """Test that search returns documents relevant to the query."""
         vector_store = VectorStore(db_path=str(temp_chroma_db), embedding_model="BAAI/bge-small-en-v1.5")

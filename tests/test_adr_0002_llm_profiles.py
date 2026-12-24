@@ -430,7 +430,6 @@ def test_install_model_license_facts_corrected():
         "(app_paths.py DEFAULT_BUNDLED_GGUF, INSTALL.md, app_gui.py, test pins) "
         "still say Q5_K_M until #84 re-pins packaging"
     ),
-    strict=False,
 )
 def test_install_bundled_quant_matches_adr_decision():
     adr_text = _load(ADR_REL)

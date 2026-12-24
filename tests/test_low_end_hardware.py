@@ -253,9 +253,12 @@ class TestLimitedRAM:
             # With 2GB limit, we should be careful about chunk count
             assert len(chunks) > 0, "Should produce chunks"
 
-            # Memory should be tracked
-            usage = simulated_2gb_memory.get_usage_mb()
-            assert usage >= 0, "Memory tracking should work"
+            # The tracker must record a real sample. The change from the baseline
+            # may be negative, because the allocator can return pages to the OS.
+            assert mem_after_chunk > 0, "Memory tracking should work"
+            assert simulated_2gb_memory.peak_mb == max(
+                simulated_2gb_memory.baseline_mb, mem_after_chunk
+            ), "Peak should include the recorded sample"
 
             # For 2GB scenario, warn if too many chunks
             if len(chunks) > 1000:
@@ -645,8 +648,13 @@ class TestSlowDisk:
         ), "Slow disk should increase load time"
         assert slow_load_time >= 0.1, "Should include simulated delay"
 
-    def test_large_vector_db_operations_slow_io(self, tmp_path, request):
-        """Test operations on large vector database with slow I/O."""
+    def test_large_vector_db_operations_slow_io(self, tmp_path, request, capsys):
+        """Test operations on large vector database with slow I/O.
+
+        The 30 s limit applies only where BENCH_FLOORS_MACHINE is set. Shared CI
+        runners measured 24 to 51 s for the same work, so they print the time.
+        """
+        from bench.floors import current_machine_tag
         from vector_store import VectorStore
 
         db_path = tmp_path / "large_db_slow"
@@ -670,17 +678,18 @@ class TestSlowDisk:
 
             snapshot(request, "before", store)
 
-        # Measure add operation
-        start = time.time()
+        # Measure add operation. perf_counter: the search can finish inside one
+        # time.time() tick (~15ms on Windows) and then measure exactly 0.0.
+        start = time.perf_counter()
         added = store.add_chunks(chunks)
-        add_time = time.time() - start
+        add_time = time.perf_counter() - start
 
         assert added == chunk_count, "Should add all chunks"
 
         # Measure search operation
-        start = time.time()
+        start = time.perf_counter()
         results = store.search("document chunk number 100", n_results=10)
-        search_time = time.time() - start
+        search_time = time.perf_counter() - start
 
         if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
             snapshot(
@@ -698,7 +707,11 @@ class TestSlowDisk:
         assert search_time > 0, "Search should be timed"
 
         # Performance should be reasonable (< 30s for 500 chunks on slow disk)
-        assert add_time < 30, f"Add took too long: {add_time:.2f}s"
+        if current_machine_tag():
+            assert add_time < 30, f"Add took too long: {add_time:.2f}s"
+        else:
+            with capsys.disabled():
+                print(f"\nAdd time: {add_time:.2f}s (30s limit needs BENCH_FLOORS_MACHINE)")
 
         shutil.rmtree(db_path, ignore_errors=True)
 

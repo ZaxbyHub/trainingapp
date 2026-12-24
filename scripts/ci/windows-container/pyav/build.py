@@ -23,6 +23,19 @@ WHEELS = {
 }
 
 
+# Each half travels as one environment variable, which Windows limits to
+# 32,767 characters. The current payload is 20,000 + 16,112.
+FIRST = 20000
+ENV_LIMIT = 32767
+
+
+def split(data):
+    first, second = data[:FIRST], data[FIRST:]
+    if not second or len(second) > ENV_LIMIT:
+        raise ValueError(f"device payload has {len(data)} characters; cannot split it")
+    return first, second
+
+
 def verify(path, expected):
     with path.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -129,9 +142,10 @@ def main():
                     )
             if not stage:
                 data = base64.b64encode(lzma.compress(dll.read_bytes())).decode("ascii")
+                first, second = split(data)
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
-                    print("first=" + data[:20000], file=output)
-                    print("second=" + data[20000:], file=output)
+                    print("first=" + first, file=output)
+                    print("second=" + second, file=output)
         finally:
             os.chdir(previous)
 

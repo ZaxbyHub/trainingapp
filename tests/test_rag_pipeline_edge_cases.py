@@ -727,6 +727,7 @@ class TestVectorStoreEdgeCases:
         chunks = store.get_chunks("", n_results=3)
         assert isinstance(chunks, list)
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_add_chunks_with_none_metadata(self, temp_chroma_db):
         """Chunks with None metadata should not crash."""
         pytest.importorskip("chromadb")
@@ -1127,6 +1128,7 @@ class TestResourceExhaustion:
         except Exception:
             pass  # Also acceptable - can't even create the store
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_disk_full_simulation(self, temp_chroma_db, monkeypatch):
         """Simulate disk full by making ChromaDB operations fail."""
         pytest.importorskip("chromadb")
@@ -1146,7 +1148,7 @@ class TestResourceExhaustion:
         chunks = [DocumentChunk(text="test", source="test.txt", chunk_index=0)]
 
         # Should raise OSError, not crash
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="No space left"):
             store.add_chunks(chunks)
 
     def test_context_truncation_extreme_value(self):
@@ -1426,6 +1428,7 @@ class TestPropertyInvariants:
 class TestAdversarialOversizedInputs:
     """Adversarial oversized inputs across the pipeline."""
 
+    @pytest.mark.usefixtures("bge_weights")
     def test_vector_store_oversized_text_chunk(self, temp_chroma_db):
         """Very large chunk text should be handled."""
         pytest.importorskip("chromadb")

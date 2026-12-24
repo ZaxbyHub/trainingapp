@@ -115,7 +115,10 @@ MODULE_ALLOWLIST = {
     },
     "test_progress_animation_wm_delete.py": {
         "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
+        "reason": (
+            "needs a real desktop: skipped unless TRAIN_TK_DESKTOP=1; "
+            "scripts/ci/windows-container/desktop.py runs it on the host"
+        ),
     },
     "test_rag_engine_query_adversarial.py": {
         "count": 1,

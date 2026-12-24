@@ -229,8 +229,10 @@ def test_python_empty_diff_fails_open():
         # CI llama-cpp pins feed the eval-report job's install step
         ("eval", [".github/ci/llama-cpp-constraints.txt"], True),
         ("eval", [".github/ci/llama-cpp-wheel.txt"], True),
-        # Append new cases so earlier positional IDs in required.jsonl stay stable.
-        # Issue #526: retain the original ID for the desktop-build guard.
+        # Issue #526: the contract-check guard must run when a step is deleted.
+        # Moved to the end with its original ID. That moved the positional IDs
+        # of the 15 rows after its old place down by one; required.jsonl lists
+        # the current IDs, so change it with any reorder here.
         pytest.param(
             "conformance", [".github/workflows/desktop-build.yml"], True,
             id="conformance-files21-True",
