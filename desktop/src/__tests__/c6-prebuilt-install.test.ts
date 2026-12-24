@@ -855,6 +855,13 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
     expect({ scans, rowidDeletes }).toEqual({ scans: 2, rowidDeletes: chunkIds.length });
     expect(ftsRows()).toEqual(installed);
 
+    // Rollback: one scan for the deactivation and one for the write.
+    scans = 0;
+    rowidDeletes = 0;
+    await manager.rollback('c6-fts', '1.0.0');
+    expect({ scans, rowidDeletes }).toEqual({ scans: 2, rowidDeletes: chunkIds.length });
+    expect(ftsRows()).toEqual(installed);
+
     // Removal: one scan, although the pack has more than one document.
     scans = 0;
     rowidDeletes = 0;
