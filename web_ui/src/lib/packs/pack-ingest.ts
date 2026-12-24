@@ -160,6 +160,24 @@ function defaultTargets(): PackIndexTargets {
   };
 }
 
+export interface PackIndexWriteControl {
+  /** Serialize only the index mutation, not model inference or file reads. */
+  writeLock?: <T>(work: () => Promise<T>) => Promise<T>;
+  /** Recheck the registry immediately before mutating index rows. */
+  isCurrent?: () => Promise<boolean>;
+}
+
+async function withPackIndexWriteLock<T>(
+  control: PackIndexWriteControl,
+  work: () => Promise<T>,
+): Promise<T> {
+  return control.writeLock === undefined ? work() : control.writeLock(work);
+}
+
+async function packIndexIsCurrent(control: PackIndexWriteControl): Promise<boolean> {
+  return control.isCurrent === undefined ? true : control.isCurrent();
+}
+
 /** Keyword-index ingestion (no embedding model needed).
  *
  * The third parameter is narrowed to the one member this function actually
@@ -172,37 +190,52 @@ export async function indexPackKeywords(
   manifest: PackManifest,
   docs: ReadonlyMap<string, Uint8Array>,
   targets: { keyword: PackIndexTargets['keyword'] } = defaultTargets(),
+  control: PackIndexWriteControl = {},
 ): Promise<DocumentChunk[]> {
   const chunks = await buildPackChunks(manifest, docs);
   await targets.keyword.initialize();
-  for (const entry of manifest.docs) targets.keyword.removeByDocId(packDocId(manifest.id, entry.path));
-  if (chunks.length > 0) targets.keyword.addDocuments(chunks);
-  await targets.keyword.save();
-  return chunks;
+  return withPackIndexWriteLock(control, async () => {
+    if (!(await packIndexIsCurrent(control))) return chunks;
+    for (const entry of manifest.docs) targets.keyword.removeByDocId(packDocId(manifest.id, entry.path));
+    if (chunks.length > 0) targets.keyword.addDocuments(chunks);
+    await targets.keyword.save();
+    return chunks;
+  });
 }
 
 /** Vector-index ingestion; returns false (pending) when the model is not ready. */
-export async function embedPackChunks(chunks: DocumentChunk[], targets: PackIndexTargets = defaultTargets()): Promise<boolean> {
+export async function embedPackChunks(
+  chunks: DocumentChunk[],
+  targets: PackIndexTargets = defaultTargets(),
+  control: PackIndexWriteControl = {},
+): Promise<boolean> {
   if (!targets.embedder.isReady()) return false;
   await targets.vector.initialize();
   if (!targets.vector.isReady()) return false;
+  // Model inference can be long. Keep it outside the registry lock; the
+  // current-row check and all index mutations happen in one short write section.
+  const vectors = chunks.length === 0
+    ? []
+    : await targets.embedder.encodeBatch(chunks.map((c) => c.text));
   const docIds = [...new Set(chunks.map((c) => c.docId).filter((id): id is string => typeof id === 'string'))];
-  for (const docId of docIds) await targets.vector.removeByDocId(docId);
-  if (chunks.length === 0) return true;
-  const vectors = await targets.embedder.encodeBatch(chunks.map((c) => c.text));
-  await targets.vector.addBatch(
-    chunks.map((chunk, i) => ({
-      docId: chunk.docId ?? '',
-      chunkIndex: chunk.chunkIndex,
-      vector: vectors[i]!,
-      text: chunk.text,
-      source: chunk.source,
-      ...(chunk.packId !== undefined ? { packId: chunk.packId } : {}),
-      ...(chunk.packVersion !== undefined ? { packVersion: chunk.packVersion } : {}),
-    })),
-  );
-  await targets.vector.save();
-  return true;
+  return withPackIndexWriteLock(control, async () => {
+    if (!(await packIndexIsCurrent(control))) return false;
+    for (const docId of docIds) await targets.vector.removeByDocId(docId);
+    if (chunks.length === 0) return true;
+    await targets.vector.addBatch(
+      chunks.map((chunk, i) => ({
+        docId: chunk.docId ?? '',
+        chunkIndex: chunk.chunkIndex,
+        vector: vectors[i]!,
+        text: chunk.text,
+        source: chunk.source,
+        ...(chunk.packId !== undefined ? { packId: chunk.packId } : {}),
+        ...(chunk.packVersion !== undefined ? { packVersion: chunk.packVersion } : {}),
+      })),
+    );
+    await targets.vector.save();
+    return true;
+  });
 }
 
 /** Remove every indexed chunk of the given pack versions' documents. */

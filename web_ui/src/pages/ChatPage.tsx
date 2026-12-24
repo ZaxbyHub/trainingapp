@@ -1202,7 +1202,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   }, [messages.length, terminalizeStream]);
 
   const handleClearClick = useCallback(() => {
-    if (isLoading || activeStreamRef.current !== null) return;
+    if (isLoading || pendingTurnRef.current !== null || activeStreamRef.current !== null) return;
     if (clearConfirmState === 'idle') {
       setClearConfirmState('confirming');
       clearTimeoutRef.current = setTimeout(() => {

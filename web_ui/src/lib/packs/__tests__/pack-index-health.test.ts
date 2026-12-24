@@ -75,6 +75,7 @@ vi.mock('../browser-pack-manager', () => ({
     h.embedCalls += 1;
     if (h.holdEmbeds) await new Promise<void>((resolve) => { h.embedGate = resolve; });
   },
+  withRegistryLock: async <T>(work: () => Promise<T>): Promise<T> => work(),
   storedVersionDocs: async (_manager: unknown, record: { packId: string; version: string }) => {
     if (record.packId === 'gone-pack') return null;
     if (record.packId === 'runtime-pack') { h.browserManagerCalls += 1; }

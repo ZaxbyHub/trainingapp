@@ -18,6 +18,8 @@
  */
 
 import type { WebLLMService } from './web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
+import { ensureReadinessGateChecked, resetReadinessCache } from './readiness-gate';
 
 /**
  * Information about a detected context loss event.
@@ -238,22 +240,12 @@ export class WebGPUWatchdog {
  */
 export function createRecoveryHandler(service: WebLLMService): (reason: string) => void {
   return async (reason: string): Promise<void> => {
-    const [{ WEBLLM_DEFAULT_MODEL_ID }, { ModelReadinessGate }, { resetReadinessCache, ensureReadinessGateChecked }] =
-      await Promise.all([
-        import('./web-llm-service'),
-        import('./model-readiness'),
-        import('./readiness-gate'),
-      ]);
     console.error('[WebGPUWatchdog] Recovery triggered. Context loss reason:', reason);
 
-    // Step 1: Dispose the invalidated service
+    // Dispose and gate the UI before the first await. A slow or rejected recovery
+    // import must never leave the invalidated engine observable as ready.
     const modelId = service.getModelInfo()?.modelId ?? WEBLLM_DEFAULT_MODEL_ID;
     console.info(`[WebGPUWatchdog] Disposing service (model: ${modelId})`);
-
-    // Notify the UI that the model is no longer ready BEFORE tearing it down,
-    // so the readiness overlay/gate flips to blocked and in-flight sends can
-    // be gated. Without this, isModelReady stays true during teardown and the
-    // user can trigger a send that hits a disposed engine. (PR #28 PRR-003)
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('readiness-gate-checked', {
@@ -266,18 +258,28 @@ export function createRecoveryHandler(service: WebLLMService): (reason: string) 
         })
       );
     }
-
     service.dispose();
 
-    // The cached readiness result describes the engine we just disposed. Drop it
-    // NOW, not only after a successful re-init: both failure paths below throw,
-    // and a surviving cache would short-circuit every later
-    // ensureReadinessGateChecked() with the stale pre-loss result while the
-    // overlay (fed the modelCached:false event above) waits forever. (PRR-152-01)
+    // The cached result describes the disposed engine. Clear it before any
+    // recovery import or check can fail. (PRR-152-01)
     resetReadinessCache();
 
-    // Step 2: Re-check WebGPU availability
-    const gate = new ModelReadinessGate();
+    // Step 2: Re-check WebGPU availability. The import happens only after the
+    // mandatory disposal/event above and has an explicit failure path.
+    let gate: import('./model-readiness').ModelReadinessGate;
+    try {
+      const { ModelReadinessGate } = await import('./model-readiness');
+      gate = new ModelReadinessGate();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const message = `WebGPU recovery failed: ${msg}. Please switch to the wllama engine or an external model server (Settings → Model & connection) for LLM inference.`;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('webgpu-recovery-failed', { detail: { message } })
+        );
+      }
+      throw new Error(message);
+    }
     const webgpuAvailable = await gate.checkWebGPU();
 
     if (!webgpuAvailable) {
