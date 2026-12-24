@@ -1303,6 +1303,7 @@
 ["tests.test_ci_paths", "test_no_truncated_issue_job_names[security.yml]"]
 ["tests.test_ci_paths", "test_no_truncated_issue_job_names[test.yml]"]
 ["tests.test_ci_paths", "test_no_truncated_issue_job_names[web-ui.yml]"]
+["tests.test_ci_paths", "test_perf_thresholds_stages_verified_embeddings_before_pytest"]
 ["tests.test_ci_paths", "test_python_empty_diff_fails_open"]
 ["tests.test_ci_paths", "test_python_positive_or_unknown[.github/ci/llama-cpp-constraints.txt]"]
 ["tests.test_ci_paths", "test_python_positive_or_unknown[.github/ci/llama-cpp-wheel.txt]"]

@@ -209,9 +209,17 @@ jobs:
           pip install pytest pytest-asyncio pytest-timeout
           python -m pip check
 
+      - name: Stage and verify pinned BGE weights
+        run: python scripts/ci/windows-container/stage_bge.py
+
       # Step-level continue-on-error (matching eval-report): the job stays
       # green in the checks UI when the informational signal fails.
       - name: Run perf threshold suites (floors or stated skip reasons)
+        env:
+          WINDOWS_BENCH_DIAG: "1"
+          INGEST_BENCH_LANE: native
+          OMP_NUM_THREADS: "4"
+          MKL_NUM_THREADS: "4"
         continue-on-error: true
         run: python -m pytest tests/test_rag_performance.py tests/test_low_end_hardware.py tests/test_no_blanket_perf_skips.py tests/test_bench_floors.py -q -ra --timeout=600 --timeout-method=thread
 
