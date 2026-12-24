@@ -608,6 +608,10 @@ browser-side document and index databases, downloaded browser-model files and sa
 it also keeps chat history and does **not** touch documents or settings stored by the desktop
 backend — remove those documents from the Documents page.
 
+The inactivity auto-clear counts input in the app window. A course runs in its own frame, so the
+clear also waits while a course has focus on a visible page, but not longer than 60 minutes after the
+last input in the app window.
+
 ### Chat history encryption (browser app)
 
 The browser app stores chat history (each conversation's title and messages) in this browser

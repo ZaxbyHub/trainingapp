@@ -23,6 +23,10 @@
  *    idle path — deferred clear included. A pending conversation clear from
  *    a crashed tab replays on the same poll (R6-4) — a boot replay can never
  *    kill an active stream.
+ *  - A course plays in a cross-origin iframe, so its input never reaches this
+ *    window (issue 485). While the player frame has focus on a visible page,
+ *    the clear defers like a busy turn, but only up to COURSE_ACTIVITY_MAX_MIN
+ *    after the last input outside it: an abandoned course still clears.
  *  - A successful clear surfaces the notice through `onCleared()`.
  *  - Requires Web Locks (secure context). Without them the watch is disabled
  *    entirely (degraded class, disclosed) — the alternative (a tab-local
@@ -46,6 +50,12 @@ export const INACTIVITY_REARM_POLL_MS = 30_000;
 
 export const INACTIVITY_DEFAULT_MIN = 15;
 export const INACTIVITY_MAX_MIN = 120;
+/** Longest time a focused course can defer the clear after the last app input. */
+export const COURSE_ACTIVITY_MAX_MIN = 60;
+
+/** Marks the course player frame, whose input never reaches this window. */
+export const COURSE_SESSION_ACTIVITY = 'course';
+export const COURSE_FRAME_SELECTOR = `iframe[data-session-activity="${COURSE_SESSION_ACTIVITY}"]`;
 
 const ACTIVITY_EVENTS: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
 
@@ -62,6 +72,13 @@ export interface InactivityWatchOptions {
   onCleared(): void;
   /** Log seam (defaults to console.warn). */
   warn?(message: string): void;
+}
+
+function isCourseFocused(): boolean {
+  return (
+    document.visibilityState === 'visible' &&
+    document.activeElement?.matches(COURSE_FRAME_SELECTOR) === true
+  );
 }
 
 function clampThreshold(raw: number): number {
@@ -84,6 +101,7 @@ export function startInactivityWatch(options: InactivityWatchOptions): Inactivit
 
   let stopped = false;
   let decisionGeneration = 0;
+  let lastActivityAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let sharedHeld: HeldLock | null = null;
   let acquireInFlight = false;
@@ -149,7 +167,9 @@ export function startInactivityWatch(options: InactivityWatchOptions): Inactivit
   const onIdle = (): void => {
     if (stopped) return;
     const currentGeneration = ++decisionGeneration;
-    if (options.isBusy()) {
+    const courseActive =
+      isCourseFocused() && Date.now() - lastActivityAt < COURSE_ACTIVITY_MAX_MIN * 60_000;
+    if (options.isBusy() || courseActive) {
       // AC6 streaming guard: defer and retry — a busy tab also holds the
       // shared lock so no other tab can clear under the stream.
       acquireSharedIfAbsent();
@@ -224,6 +244,7 @@ export function startInactivityWatch(options: InactivityWatchOptions): Inactivit
   const onActivity = (): void => {
     if (stopped) return;
     decisionGeneration += 1;
+    lastActivityAt = Date.now();
     acquireSharedIfAbsent();
     armThreshold();
   };

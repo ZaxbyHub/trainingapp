@@ -70,6 +70,16 @@ function isOnline(): boolean {
   return typeof navigator !== 'undefined' ? navigator.onLine : true;
 }
 
+/** True for a base URL on this computer. It needs no network connection. */
+function isLoopbackUrl(baseUrl: string): boolean {
+  try {
+    const { hostname } = new URL(baseUrl);
+    return hostname === 'localhost' || hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
 async function readApiError(response: Response): Promise<ApiError> {
   let detail = `HTTP error: ${response.status}`;
   let code: string | undefined;
@@ -107,6 +117,14 @@ export class ApiClient {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.token = token;
     this.authHeaderName = authHeaderName ?? 'Authorization';
+  }
+
+  /**
+   * False when the browser is offline and the server is not on this computer.
+   * The desktop backend listens on loopback, so it works offline (issue 506).
+   */
+  private isReachable(): boolean {
+    return isLoopbackUrl(this.baseUrl) || isOnline();
   }
 
   /**
@@ -164,7 +182,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async listDocuments(): Promise<ListDocumentsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -187,7 +205,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async uploadFile(file: File): Promise<UploadFileResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -216,7 +234,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async uploadBatch(files: File[]): Promise<UploadBatchResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -247,7 +265,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async ingestDirectory(directory: string): Promise<IngestDirectoryResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -272,7 +290,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async clearDocuments(): Promise<DeleteDocumentsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -290,7 +308,7 @@ export class ApiClient {
 
   /** Delete the generation selected from the document listing. */
   async deleteDocument(id: string, generation: string): Promise<DeleteDocumentsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -313,7 +331,7 @@ export class ApiClient {
    * @throws ApiError if the request fails (503 when packs are unwired)
    */
   async listPacks(): Promise<PackInfo[]> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -346,7 +364,7 @@ export class ApiClient {
    * @throws ApiError if the request fails (409 on manager refusal)
    */
   async installPack(file: File): Promise<InstallPackResult> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -374,7 +392,7 @@ export class ApiClient {
    * @throws ApiError if the request fails (409 on manager refusal)
    */
   async rollbackPack(packId: string, toVersion: string): Promise<PackRollbackResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -399,7 +417,7 @@ export class ApiClient {
    * @throws ApiError if the request fails (409 on manager refusal)
    */
   async removePack(packId: string, version?: string): Promise<PackRemoveResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -433,7 +451,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async ask(question: string, nResults?: number): Promise<AskResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -463,7 +481,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async search(query: string, nResults: number = 5): Promise<SearchResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -490,7 +508,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async getSettings(): Promise<SettingsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -513,7 +531,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async updateSettings(partial: SettingsUpdate): Promise<SettingsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 
@@ -573,7 +591,7 @@ export class ApiClient {
    * @throws ApiError if the request fails
    */
   async getStats(): Promise<StatsResponse> {
-    if (!isOnline()) {
+    if (!this.isReachable()) {
       throw new ApiError(0, 'Network unavailable. Please check your connection.');
     }
 

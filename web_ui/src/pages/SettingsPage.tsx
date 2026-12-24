@@ -748,7 +748,7 @@ function DiagnosticsSection(): React.ReactElement {
 
 /** Product-facing disclosure copy (pinned by control-level tests). */
 export const INACTIVITY_DISCLOSURE_COPY =
-  'Clears conversation history on this profile after inactivity. Default 15 minutes. 0 disables. Deletion is permanent.';
+  'Clears conversation history on this profile after inactivity. Default 15 minutes. 0 disables. Deletion is permanent. If this limit is shorter than 60 minutes, a course that has focus can delay the clear until 60 minutes after your last input outside the course.';
 
 export const INACTIVITY_CONTROL_DEFAULT_MIN = 15;
 export const INACTIVITY_CONTROL_MAX_MIN = 120;

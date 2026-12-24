@@ -302,6 +302,11 @@ export class TokenStreamManager {
         // present — WITHOUT this forward the structured citations (with their
         // pack provenance) never reach the ChatPage handler in Electron mode.
         ...(data.citations !== undefined ? { citations: data.citations } : {}),
+        // #519: keep a backend refusal flagged so history drops it. The stream
+        // consumer passes only the category, so no rule ids are available.
+        ...(data.safety !== undefined
+          ? { safety: { category: data.safety.category, matchedRules: [] } }
+          : {}),
       });
     });
 

@@ -931,10 +931,18 @@ def _selftest_corrupt_mirror() -> int:
             conn.execute("SELECT count(*) FROM chunks_fts").fetchone()
             _wipe_fts_data(conn)
             log = io.StringIO()
-            with contextlib.redirect_stdout(log):
-                _migrate_keeps_corpus(conn, before)
+            try:
+                with contextlib.redirect_stdout(log):
+                    _migrate_keeps_corpus(conn, before)
+            except BaseException:
+                # A failed diagnostic write must not replace the migration error.
+                with contextlib.suppress(OSError, ValueError):
+                    print(log.getvalue(), end="", flush=True)
+                raise
             print(log.getvalue(), end="")
-            assert "the mirror was dropped and recreated" in log.getvalue()
+            assert "the mirror was dropped and recreated" in log.getvalue(), (
+                "leg A did not recover the open mirror"
+            )
             _assert_mirror_recovered(conn)
         finally:
             conn.close()
