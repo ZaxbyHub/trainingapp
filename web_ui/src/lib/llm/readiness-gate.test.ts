@@ -39,10 +39,15 @@ function makeReadinessResult(overrides: Partial<ReadinessResult> = {}): Readines
   };
 }
 
+async function waitForDeferred(pending: readonly unknown[], count: number): Promise<void> {
+  await vi.waitFor(() => expect(pending).toHaveLength(count));
+}
+
 // ---------------------------------------------------------------------------
 // Module under test — imported after mocks are hoisted.
 // ---------------------------------------------------------------------------
 
+import { getPreferredBrowserEngine } from './llm-factory';
 import {
   getReadinessSnapshot,
   getReadinessResultSnapshot,
@@ -304,6 +309,7 @@ describe('readiness-gate', () => {
       const second = ensureReadinessGateChecked('wllama');
       const third = ensureReadinessGateChecked('wllama');
 
+      await vi.waitFor(() => expect(mockCheckReadiness).toHaveBeenCalledTimes(1));
       // All three should resolve to the SAME underlying result.
       resolveCheck!(result);
       const [r1, r2, r3] = await Promise.all([first, second, third]);
@@ -351,11 +357,13 @@ describe('readiness-gate', () => {
 
       // A: wllama check starts and is left in-flight.
       const a = ensureReadinessGateChecked('wllama');
+      await vi.waitFor(() => expect(mockCheckReadiness).toHaveBeenCalledTimes(1));
       // B: webllm check arrives while A is still in-flight (different engine,
       // so the dedup guard doesn't match — B spawns its own check and takes
       // over the module-level tracking).
       const b = ensureReadinessGateChecked('webllm');
 
+      await vi.waitFor(() => expect(mockCheckReadiness).toHaveBeenCalledTimes(2));
       // A resolves first.
       resolveWllama(wllamaResult);
       await a;
@@ -388,6 +396,35 @@ describe('readiness-gate', () => {
       mockCheckReadiness.mockRejectedValue(new Error('WebGPU exploded'));
       const result = await ensureReadinessGateChecked('wllama');
       expect(result).toBeNull();
+    });
+
+    it('returns null when preferred-engine resolution throws', async () => {
+      vi.mocked(getPreferredBrowserEngine).mockImplementationOnce(() => {
+        throw new Error('preferred engine failed');
+      });
+      let errorDetail: Record<string, unknown> | null = null;
+      onWindowEvent('readiness-gate-error', (e) => {
+        errorDetail = (e as CustomEvent).detail as Record<string, unknown>;
+      });
+
+      await expect(ensureReadinessGateChecked()).resolves.toBeNull();
+      expect((errorDetail as { message?: unknown } | null)?.message).toBe(
+        'preferred engine failed',
+      );
+    });
+
+    it('stale generation after gate construction is ignored', async () => {
+      const result = makeReadinessResult();
+      let resolveCheck!: (value: ReadinessResult) => void;
+      mockCheckReadiness.mockImplementation(() => new Promise<ReadinessResult>((resolve) => {
+        resolveCheck = resolve;
+      }));
+      const checking = ensureReadinessGateChecked('wllama');
+      await vi.waitFor(() => expect(mockCheckReadiness).toHaveBeenCalledTimes(1));
+      resetReadinessCache();
+      resolveCheck(result);
+      await expect(checking).resolves.toBe(result);
+      expect(getReadinessResultSnapshot()).toBeNull();
     });
 
     it('dispatches readiness-gate-error with the error message', async () => {
@@ -461,9 +498,10 @@ describe('readiness-gate', () => {
       const fresh = makeReadinessResult({ ready: true, failures: [] });
 
       const before = ensureReadinessGateChecked('wllama'); // e.g. the [mode, engine] effect
+      await waitForDeferred(pending, 1);
       resetReadinessCache(); // the gate's Retry
       const after = ensureReadinessGateChecked('wllama');
-      expect(pending).toHaveLength(2); // the reset forced a NEW probe, not a dedupe
+      await waitForDeferred(pending, 2); // the reset forced a NEW probe, not a dedupe
 
       pending[1].resolve(fresh);
       await after;
@@ -481,7 +519,9 @@ describe('readiness-gate', () => {
       const webllmResult = makeReadinessResult({ checks: { webgpu: true, modelCached: true, memory: { availableBytes: 8_000_000_000, requiredBytes: 2_000_000_000, sufficient: true, tier: 'HIGH' } } });
 
       const a = ensureReadinessGateChecked('wllama');
+      await waitForDeferred(pending, 1);
       const b = ensureReadinessGateChecked('webllm');
+      await waitForDeferred(pending, 2);
       pending[1].resolve(webllmResult);
       await b;
       pending[0].resolve(wllamaResult);
@@ -502,8 +542,10 @@ describe('readiness-gate', () => {
       const fresh = makeReadinessResult();
 
       const before = ensureReadinessGateChecked('wllama');
+      await waitForDeferred(pending, 1);
       resetReadinessCache();
       const after = ensureReadinessGateChecked('wllama');
+      await waitForDeferred(pending, 2);
       pending[1].resolve(fresh);
       await after;
       pending[0].reject(new Error('stale probe failed'));
@@ -518,6 +560,7 @@ describe('readiness-gate', () => {
       const pending = deferredChecks();
       const events = recordChecked();
       const p = ensureReadinessGateChecked('wllama');
+      await waitForDeferred(pending, 1);
       resetReadinessCache();
       pending[0].resolve(makeReadinessResult());
       await p;
@@ -555,6 +598,7 @@ describe('readiness-gate', () => {
       const p = ensureReadinessGateChecked('wllama');
       expect(isReadinessCheckInFlight()).toBe(true);
       expect(seen).toEqual([true]);
+      await waitForDeferred(pending, 1);
       pending[0].resolve(makeReadinessResult());
       await p;
       expect(isReadinessCheckInFlight()).toBe(false);
@@ -566,10 +610,12 @@ describe('readiness-gate', () => {
       const seen = recordInFlight();
       resetReadinessCache();
       const retry = ensureReadinessGateChecked('wllama'); // the gate's Retry
+      await waitForDeferred(pending, 1);
       resetReadinessCache(); // e.g. the WebGPU watchdog
       const newer = ensureReadinessGateChecked('wllama');
       expect(seen).toEqual([true, true]); // the reset between them announces nothing
 
+      await waitForDeferred(pending, 2);
       pending[0].resolve(makeReadinessResult());
       await retry; // the Retry's own check is done...
       expect(isReadinessCheckInFlight()).toBe(true); // ...but the newest is not
@@ -585,6 +631,7 @@ describe('readiness-gate', () => {
       const pending = deferredChecks();
       const seen = recordInFlight();
       const p = ensureReadinessGateChecked('wllama');
+      await waitForDeferred(pending, 1);
       resetReadinessCache();
       expect(isReadinessCheckInFlight()).toBe(false);
       pending[0].reject(new Error('probe failed'));

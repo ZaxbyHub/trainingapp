@@ -16,7 +16,7 @@
  */
 
 import type { DocumentChunk } from '../../types/document';
-import { storedVersionDocs } from './browser-pack-manager';
+import { storedVersionDocs, withRegistryLock } from './browser-pack-manager';
 
 // pack-ingest is imported DYNAMICALLY inside ensurePackIndexHealth (the same
 // lazy pattern browser-pack-manager uses): a static import would pull the
@@ -35,7 +35,15 @@ export interface PackHealthManager {
     record: { packId: string; dir: string },
     segments: readonly string[]
   ): Promise<Uint8Array | null>;
-  markEmbedded(packId: string, version: string, embedded: boolean): Promise<void>;
+  markEmbedded(packId: string, version: string, embedded: boolean, expectedDir?: string): Promise<void>;
+  isPackVersionCurrent?(record: { packId: string; version: string; dir: string }): Promise<boolean>;
+}
+
+function packRecordIsCurrent(
+  manager: PackHealthManager,
+  record: { packId: string; version: string; dir: string },
+): Promise<boolean> {
+  return manager.isPackVersionCurrent?.(record) ?? Promise.resolve(true);
 }
 
 /** Keyword-index surface for the presence probe + repair. */
@@ -183,6 +191,8 @@ async function runEnsurePackIndexHealth(
   const repaired: string[] = [];
   let checked = 0;
 
+  // Reads, file extraction, and probes stay outside the registry lock. Only
+  // the short index mutation below uses it.
   for (const record of await manager.activeRecords()) {
     checked++;
     const stored = await storedVersionDocs(
@@ -193,7 +203,20 @@ async function runEnsurePackIndexHealth(
     // heal from; leave the record alone.
     if (stored === null) continue;
 
-    const chunks = ingest.buildPackChunks(stored.manifest, stored.docs);
+    // A pack whose documents cannot be decoded (unsupported or corrupt binary)
+    // must not abort the whole pass: skip it and keep repairing the rest
+    // (PRR-001 blast radius). The record's embedded flag stays untouched so a
+    // later boot retries it.
+    let chunks;
+    try {
+      chunks = await ingest.buildPackChunks(stored.manifest, stored.docs);
+    } catch (chunkError) {
+      console.error(
+        `[pack-index-health] chunk build failed for ${record.packId}@${record.version}:`,
+        chunkError
+      );
+      continue;
+    }
     // A zero-chunk pack is healthy: no re-trigger on a second health run.
     if (chunks.length === 0) continue;
 
@@ -224,7 +247,10 @@ async function runEnsurePackIndexHealth(
     // The injected keyword target is passed as a { keyword } bundle — the
     // shape indexPackKeywords dereferences (PRR-001).
     try {
-      await ingest.indexPackKeywords(stored.manifest, stored.docs, { keyword });
+      await ingest.indexPackKeywords(stored.manifest, stored.docs, { keyword }, {
+        writeLock: withRegistryLock,
+        isCurrent: () => packRecordIsCurrent(manager, record),
+      });
     } catch (repairError) {
       // One pack's repair failure must not abort the health pass for the
       // remaining packs nor skip the boot embed pass (PRR-001 blast radius):
@@ -235,10 +261,12 @@ async function runEnsurePackIndexHealth(
       );
       continue;
     }
+    const stillCurrent = await packRecordIsCurrent(manager, record);
+    if (!stillCurrent) continue;
     // Clear the embedded flag so the boot embed pass re-embeds the vector
     // side (embedPackChunks removes by docId first, so no duplicates).
     if (record.embedded === true) {
-      await manager.markEmbedded(record.packId, record.version, false);
+      await manager.markEmbedded(record.packId, record.version, false, record.dir);
     }
     repaired.push(`${record.packId}@${record.version}`);
   }

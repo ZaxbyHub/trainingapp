@@ -294,11 +294,20 @@ export const useServiceInitialization: UseServiceInitialization = ({
     // entirely — no vector/keyword/embedding/reranker/LLM singletons are
     // touched (the desktop backend owns documents + inference). Readiness
     // listeners stay registered harmlessly; nothing will emit those events.
+    const removeListeners = (): void => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('embedding-service-ready', handleEmbeddingReady as EventListener);
+        window.removeEventListener('embedding-service-error', handleEmbeddingError as EventListener);
+        window.removeEventListener('readiness-gate-checked', handleReadinessChecked as EventListener);
+      }
+    };
+
     if (skip) {
       setCurrentStep('Ready');
       setModelLoadingProgress(100);
       setIsInitialized(true);
       return () => {
+        removeListeners();
         isMountedRef.current = false;
       };
     }
@@ -306,11 +315,7 @@ export const useServiceInitialization: UseServiceInitialization = ({
     initializeServices();
 
     return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('embedding-service-ready', handleEmbeddingReady as EventListener);
-        window.removeEventListener('embedding-service-error', handleEmbeddingError as EventListener);
-        window.removeEventListener('readiness-gate-checked', handleReadinessChecked as EventListener);
-      }
+      removeListeners();
 
       isMountedRef.current = false;
 

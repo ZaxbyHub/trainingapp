@@ -28,7 +28,7 @@
       "id": "ettin-reranker-32m-v1",
       "label": "cross-encoder/ettin-reranker-32m-v1 (reranker, ModernBERT)",
       "kind": "reranker",
-      "group": "core",
+      "group": "reranker",
       "files": [
         { "path": "reranker/ettin-reranker-32m-v1/onnx/model_quantized.onnx", "required": true, "comment": "Issue #37 R9: q8 ONNX (~33-36MB). ModernBERT model; transformers.js 3.8.1 dispatches via ModernBertForSequenceClassification. num_labels=1 → sigmoid scoring (unchanged from ms-marco). +7 nDCG@10 over ms-marco-MiniLM on MTEB-eng-v2." },
         { "path": "reranker/ettin-reranker-32m-v1/tokenizer.json", "required": true },

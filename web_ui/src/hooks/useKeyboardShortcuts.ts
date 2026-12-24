@@ -109,7 +109,7 @@ export function useKeyboardShortcuts({
         // #267 (AC6): works from the composer, ignored in other inputs.
         case 'l':
         case 'L':
-          if (event.shiftKey && onClearChat && (!editable || inComposer)) {
+          if (event.shiftKey && !isGenerating && onClearChat && (!editable || inComposer)) {
             event.preventDefault();
             onClearChat();
           }

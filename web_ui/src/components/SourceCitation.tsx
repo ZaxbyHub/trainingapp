@@ -242,7 +242,7 @@ function CitationGroup({
 }) {
   const [open, setOpen] = useState(false);
   return (
-    <div ref={containerRef} className="chat-cites">
+    <div ref={containerRef as React.Ref<HTMLDivElement>} className="chat-cites">
       <Button
         size="sm"
         className="chat-cites__toggle"

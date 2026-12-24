@@ -13,7 +13,8 @@
  */
 
 import { getMemoryBudget } from '../embeddings/memory-aware';
-import { WebLLMService, WEBLLM_DEFAULT_MODEL_ID } from './web-llm-service';
+import { WebLLMService } from './web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
 import { LLM_GGUF_URL } from '../models/model-manifest';
 import { probeAsset } from '../models/probe';
 import { isElectron } from '../desktop-session';

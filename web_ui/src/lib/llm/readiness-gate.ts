@@ -7,10 +7,9 @@
  * event that the hook listens to in order to drive `isModelReady`.
  */
 
-import { ModelReadinessGate, type ReadinessResult } from './model-readiness';
-import { getPreferredBrowserEngine } from './llm-factory';
+import type { ModelReadinessGate, ReadinessResult } from './model-readiness';
 import { LLM_MODEL_DIR } from '../models/model-manifest';
-import { WEBLLM_DEFAULT_MODEL_ID } from './web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
 import type { BrowserEngine } from '../../types/llm';
 import { READINESS_IN_FLIGHT_EVENT, type ReadinessInFlightDetail } from './readiness-events';
 
@@ -128,8 +127,47 @@ export function resetReadinessCache(): void {
 export async function ensureReadinessGateChecked(
   engineArg?: BrowserEngine
 ): Promise<ReadinessResult | null> {
-  const engine = engineArg ?? getPreferredBrowserEngine();
+  if (engineArg === undefined) return ensurePreferredReadinessGateChecked();
+  return ensureEngineReadinessGateChecked(engineArg);
+}
 
+let preferredReadinessInitPromise: Promise<ReadinessResult | null> | null = null;
+let preferredReadinessGeneration = 0;
+
+async function ensurePreferredReadinessGateChecked(): Promise<ReadinessResult | null> {
+  const preferredGeneration = readinessGeneration;
+  // Sibling no-argument callers share the resolution and the eventual check.
+  // The sibling itself may allocate a generation, so do not reject it as stale.
+  if (preferredReadinessInitPromise !== null && preferredReadinessGeneration === preferredGeneration) {
+    return preferredReadinessInitPromise;
+  }
+  const resolution = (async (): Promise<ReadinessResult | null> => {
+    let engine: BrowserEngine;
+    try {
+      const factory = await import('./llm-factory');
+      if (preferredGeneration !== readinessGeneration) return null;
+      engine = factory.getPreferredBrowserEngine();
+    } catch (error) {
+      // Preferred-engine resolution happens before the generation is allocated.
+      // Suppress this stale attempt if a newer check or reset started meanwhile.
+      if (preferredGeneration === readinessGeneration && typeof window !== 'undefined') {
+        const message = error instanceof Error ? error.message : 'Failed to resolve preferred browser engine';
+        window.dispatchEvent(new CustomEvent('readiness-gate-error', { detail: { message } }));
+      }
+      return null;
+    }
+    return ensureEngineReadinessGateChecked(engine);
+  })();
+  preferredReadinessInitPromise = resolution;
+  preferredReadinessGeneration = preferredGeneration;
+  try {
+    return await resolution;
+  } finally {
+    if (preferredReadinessInitPromise === resolution) preferredReadinessInitPromise = null;
+  }
+}
+
+async function ensureEngineReadinessGateChecked(engine: BrowserEngine): Promise<ReadinessResult | null> {
   // Cache is engine-specific: a different engine must be re-evaluated (e.g. wllama
   // does not need WebGPU, webllm does).
   if (lastReadinessResult && lastReadinessEngine === engine) {
@@ -159,6 +197,8 @@ export async function ensureReadinessGateChecked(
   let thisPromise: Promise<ReadinessResult | null>;
   const run = async (): Promise<ReadinessResult | null> => {
     try {
+      const { ModelReadinessGate } = await import('./model-readiness');
+      if (!isLatest()) return null;
       readinessGateInstance.current = new ModelReadinessGate();
       const readinessResult = await readinessGateInstance.current.checkReadiness(
         modelIdForEngine(engine),

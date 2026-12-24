@@ -3,7 +3,8 @@
  * speed/ETA calculation, and storage quota error handling.
  */
 
-import { WebLLMService, WEBLLM_DEFAULT_MODEL_ID } from './web-llm-service';
+import { WebLLMService } from './web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from './model-constants';
 
 export type DownloadStatus = 'idle' | 'downloading' | 'complete' | 'error';
 

@@ -43,10 +43,50 @@ export interface PackRegistry {
    * flip): either every change lands or none does.
    */
   commit(puts: PackVersionRecord[], deletes: Array<{ packId: string; version: string }>): Promise<void>;
+  /**
+   * Compare the complete expected rows for `packIds` (or the whole registry
+   * when `packIds` is `'all'`) and apply the mutation in one transaction. The
+   * expected set covers every affected row, so a concurrent insert, delete,
+   * active-pointer flip, or field update refuses the mutation. Returns false
+   * without writing when the comparison fails.
+   */
+  compareAndCommit(
+    packIds: readonly string[] | 'all',
+    expectedRows: readonly PackVersionRecord[],
+    puts: PackVersionRecord[],
+    deletes: Array<{ packId: string; version: string }>,
+  ): Promise<boolean>;
   clear(): Promise<void>;
 }
 
 const keyOf = (packId: string, version: string): string => `${packId}@${version}`;
+
+export function packRowSignature(row: PackVersionRecord): string {
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value !== null && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.keys(record).sort().map((key) => [key, normalize(record[key])]),
+      );
+    }
+    return value;
+  };
+  return JSON.stringify(normalize(row));
+}
+
+function packRowsMatch(
+  expected: readonly PackVersionRecord[],
+  current: readonly PackVersionRecord[],
+): boolean {
+  const expectedByKey = new Map(expected.map((row) => [keyOf(row.packId, row.version), row]));
+  const currentByKey = new Map(current.map((row) => [keyOf(row.packId, row.version), row]));
+  if (expectedByKey.size !== currentByKey.size) return false;
+  return expected.every((row) => {
+    const actual = currentByKey.get(keyOf(row.packId, row.version));
+    return actual !== undefined && packRowSignature(actual) === packRowSignature(row);
+  });
+}
 
 export function packRegistryDbName(): string {
   return `${getProfilePrefix()}-doc-qa-packs`;
@@ -109,13 +149,43 @@ export class IndexedDbPackRegistry implements PackRegistry {
     });
   }
 
+  async compareAndCommit(
+    packIds: readonly string[] | 'all',
+    expectedRows: readonly PackVersionRecord[],
+    puts: PackVersionRecord[],
+    deletes: Array<{ packId: string; version: string }>,
+  ): Promise<boolean> {
+    const db = await this.db();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const request = store.getAll();
+      request.onsuccess = () => {
+        const current = ((request.result as PackVersionRecord[]) ?? []).filter(
+          (row) => packIds === 'all' || packIds.includes(row.packId),
+        );
+        if (!packRowsMatch(expectedRows, current)) {
+          resolve(false);
+          return;
+        }
+        for (const record of puts) store.put(record, keyOf(record.packId, record.version));
+        for (const key of deletes) store.delete(keyOf(key.packId, key.version));
+      };
+      request.onerror = () => reject(request.error ?? new Error('pack registry compare failed'));
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error ?? new Error('pack registry conditional commit failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('pack registry conditional commit aborted'));
+    });
+  }
+
   async clear(): Promise<void> {
     const db = await this.db();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       tx.objectStore(STORE).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error ?? new Error('pack registry clear failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('pack registry clear aborted'));
     });
   }
 }
@@ -132,6 +202,30 @@ export class MemoryPackRegistry implements PackRegistry {
     for (const key of deletes) next.delete(keyOf(key.packId, key.version));
     this.rows = next;
   }
+  async compareAndCommit(
+    packIds: readonly string[] | 'all',
+    expectedRows: readonly PackVersionRecord[],
+    puts: PackVersionRecord[],
+    deletes: Array<{ packId: string; version: string }>,
+  ): Promise<boolean> {
+    const next = new Map(this.rows);
+    const affected = packIds === 'all' ? null : new Set(packIds);
+    const current = [...next.values()].filter(
+      (row) => affected === null || affected.has(row.packId),
+    );
+    if (!packRowsMatch(expectedRows, current)) return false;
+    const currentKeys = new Set(current.map((row) => keyOf(row.packId, row.version)));
+    const deleteKeys = deletes.map((key) => keyOf(key.packId, key.version));
+    const clearRequested = packIds === 'all' && puts.length === 0 && deletes.length === current.length &&
+      new Set(deleteKeys).size === deleteKeys.length && deleteKeys.every((key) => currentKeys.has(key));
+    if (clearRequested) {
+      await this.clear();
+    } else {
+      await this.commit(puts, deletes);
+    }
+    return true;
+  }
+
   async clear(): Promise<void> {
     this.rows.clear();
   }

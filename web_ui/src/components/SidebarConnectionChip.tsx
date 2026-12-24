@@ -22,7 +22,7 @@ import { useInferenceMode } from '../lib/inference';
 import { isElectron, useDesktopSession } from '../lib/desktop-session';
 import { useExternalConfig } from '../lib/llm/use-external-config';
 import { LLM_MODEL_DIR } from '../lib/models/model-manifest';
-import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/model-constants';
 import { focusSettingsSection, MODEL_CONNECTION_SECTION_ID } from '../lib/settings-sections';
 import { chatModelText, describeChatModel } from '../lib/chat/model-chip';
 import { Button, Icon, Tooltip, useAppShell } from '../ui';

@@ -30,7 +30,7 @@ import {
 } from '../lib/llm/external-prompts';
 import { ensureReadinessGateChecked, getReadinessResultSnapshot, resetReadinessCache } from '../lib/llm/readiness-gate';
 import { READINESS_IN_FLIGHT_EVENT, type ReadinessInFlightDetail } from '../lib/llm/readiness-events';
-import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/web-llm-service';
+import { WEBLLM_DEFAULT_MODEL_ID } from '../lib/llm/model-constants';
 import { LLM_MODEL_DIR } from '../lib/models/model-manifest';
 import { citationsToRefs } from '../lib/api/citations';
 import type { Citation } from '../lib/api/types';
@@ -1202,6 +1202,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
   }, [messages.length, terminalizeStream]);
 
   const handleClearClick = useCallback(() => {
+    if (isLoading || pendingTurnRef.current !== null || activeStreamRef.current !== null) return;
     if (clearConfirmState === 'idle') {
       setClearConfirmState('confirming');
       clearTimeoutRef.current = setTimeout(() => {
@@ -1223,7 +1224,7 @@ function ChatPageInner({ messages: messagesProp, onMessagesChange, onSaveConvers
       onNewChat();
       setClearConfirmState('idle');
     }
-  }, [clearConfirmState, terminalizeStream, onNewChat]);
+  }, [clearConfirmState, terminalizeStream, onNewChat, isLoading]);
 
   // Keyboard shortcuts — ChatPage registers the chat-scoped set (send/clear-chat
   // plus its own Ctrl+, handling for the model-blocked overlay's Open Settings

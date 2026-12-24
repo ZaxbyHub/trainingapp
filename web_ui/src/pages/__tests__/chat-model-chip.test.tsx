@@ -25,6 +25,10 @@ vi.mock('../../lib/llm/llm-factory', () => ({
 vi.mock('../../lib/llm/web-llm-service', () => ({
   WEBLLM_DEFAULT_MODEL_ID: 'test-webllm-model',
 }));
+// ChatPage reads the WebLLM default id from model-constants, not web-llm-service.
+vi.mock('../../lib/llm/model-constants', () => ({
+  WEBLLM_DEFAULT_MODEL_ID: 'test-webllm-model',
+}));
 vi.mock('../../lib/llm/readiness-gate', () => ({
   ensureReadinessGateChecked: vi.fn(() => Promise.resolve()),
   getReadinessResultSnapshot: vi.fn(() => null),

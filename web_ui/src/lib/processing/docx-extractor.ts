@@ -21,8 +21,14 @@ export async function extractDocxText(file: File): Promise<ExtractionResult> {
     // Read file as ArrayBuffer for mammoth
     const arrayBuffer = await file.arrayBuffer();
 
-    // Extract raw text from DOCX using mammoth
-    const result = await mammoth.extractRawText({ arrayBuffer });
+    // Mammoth's Node export accepts `buffer`, while its browser export accepts
+    // `arrayBuffer`. Supply both views of the same bytes so Node acceptance
+    // tests and the browser bundle use the same extraction path.
+    const input = {
+      arrayBuffer,
+      buffer: new Uint8Array(arrayBuffer),
+    } as unknown as Parameters<typeof mammoth.extractRawText>[0];
+    const result = await mammoth.extractRawText(input);
 
     const text = result.value;
 
