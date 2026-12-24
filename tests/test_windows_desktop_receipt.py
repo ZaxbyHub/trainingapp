@@ -62,6 +62,7 @@ class TestDesktopProof:
     def test_main_accepts_only_listed_nonpasses(self, monkeypatch):
         report = self.receipt_report(monkeypatch, True)
         assert 'error' not in report
+        assert report['full_suite_passed'] is False
         assert report['known_nonpass'] == len(self.known) > 0
         assert report['passed'] == report['minimum_passed'] == len(self.suite) - len(self.known) - 19
         dispositions = [entry['disposition'] for entry in report['nonpasses']]

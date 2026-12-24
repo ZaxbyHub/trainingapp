@@ -652,13 +652,15 @@ class TestSlowDisk:
         ), "Slow disk should increase load time"
         assert slow_load_time >= 0.1, "Should include simulated delay"
 
-    def test_large_vector_db_operations_slow_io(self, tmp_path, request, capsys):
-        """Test operations on large vector database with slow I/O.
+    def test_large_vector_db_operations_slow_io(self, tmp_path, request):
+        """Measure the same 500-chunk workload on every runner."""
+        if (os.name == "nt" and os.environ.get("WINDOWS_BENCH_DIAG") == "1"
+                and os.environ.get("OMP_NUM_THREADS")):
+            import torch
 
-        The 30 s limit applies only where BENCH_FLOORS_MACHINE is set. Shared CI
-        runners measured 24 to 51 s for the same work, so they print the time.
-        """
-        from bench.floors import current_machine_tag
+            previous = torch.get_num_threads()
+            request.addfinalizer(lambda: torch.set_num_threads(previous))
+            torch.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
         from vector_store import VectorStore
 
         db_path = tmp_path / "large_db_slow"
@@ -711,11 +713,7 @@ class TestSlowDisk:
         assert search_time > 0, "Search should be timed"
 
         # Performance should be reasonable (< 30s for 500 chunks on slow disk)
-        if current_machine_tag():
-            assert add_time < 30, f"Add took too long: {add_time:.2f}s"
-        else:
-            with capsys.disabled():
-                print(f"\nAdd time: {add_time:.2f}s (30s limit needs BENCH_FLOORS_MACHINE)")
+        assert add_time < 30, f"Add took too long: {add_time:.2f}s"
 
         shutil.rmtree(db_path, ignore_errors=True)
 

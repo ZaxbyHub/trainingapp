@@ -9,9 +9,7 @@ Floors rows carry a machine tag; tests select rows for the current machine via
 the BENCH_FLOORS_MACHINE environment variable (the reference laptop sets
 BENCH_FLOORS_MACHINE=reference-i5). A machine with no recorded floors simply
 falls back to the suites' legacy generous bounds - it is never skipped for
-floors, and no floor is ever invented here. One legacy bound needs a machine
-tag, because shared runners cannot hold it: the 30 s SlowDisk ingest limit in
-tests/test_low_end_hardware.py. Without a tag, that test reports the time.
+floors, and no floor is ever invented here.
 """
 from __future__ import annotations
 
