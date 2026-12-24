@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Offline desktop, course sessions and refused questions (#506, #485, #519):** The desktop app can manage documents, packs and settings on a computer with no network connection. Chat history is no longer cleared while a course has focus, until at most 60 minutes after the last input outside the course. A question refused for clinical safety, and its refusal, are no longer sent with later questions.
+
 - **Desktop generator pilot (#462)** keeps both LFM tiers and adds a separate local MedGemma Medical Training tab with per-session agreement and document search off by default. Fresh DOCX imports preserve table rows and blank cells. Local document lookups check numbered references before displaying short answers. Existing release bundles, browser generation and external providers keep their current models.
 
 - **Desktop retrieval (#413):** Hybrid search is the default. Corrected Ettin scoring is optional. Each path has a separately calibrated relevance threshold. Worker failure keeps embeddings and qualified hybrid results available. Desktop packaging rejects the defective tester.2 scoring artifact. Desktop and browser prompt budgets now account for dense CJK passages.

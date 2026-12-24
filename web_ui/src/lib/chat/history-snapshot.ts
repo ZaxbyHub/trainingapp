@@ -43,7 +43,8 @@ function isSourcelessGeneralAnswer(m: ChatMessage): boolean {
  *  3. keep only substantive turns — ALL user turns are kept (even empty ones,
  *     since an empty user turn is rare and the caller already trimmed the
  *     current one); assistant turns are kept only when they have content AND are
- *     not error/abstention cards;
+ *     not error/abstention cards or safety refusals (a refused question must not
+ *     reach the model or the search with a later question, issue 519);
  *  4. enforce role alternation — collapse consecutive same-role turns by keeping
  *     only the last, so the chat template always sees user/assistant/user/...;
  *  5. cap at the last MAX_HISTORY_TURNS messages (oldest truncated first).
@@ -86,6 +87,7 @@ export function buildHistorySnapshot(
       (m.role === 'assistant' &&
         !m.error &&
         !m.abstain &&
+        !m.safety &&
         (m.content ?? '').trim().length > 0 &&
         !(opts?.excludeGrounded === true && !isSourcelessGeneralAnswer(m)))
   );
