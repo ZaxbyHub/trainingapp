@@ -904,6 +904,10 @@ class TestMemoryProfiling:
                 chunked = processor.chunk_text(text, f"mem_test_{i}.txt")
                 chunks.extend(chunked)
 
+            # Load the model and allocate its inference buffers first. Otherwise
+            # the delta below measures them and not the stored chunks.
+            store.embedder.encode([chunk.text for chunk in chunks])
+
             if os.environ.get("WINDOWS_BENCH_DIAG") == "1":
                 from scripts.ci.windows_benchmark import snapshot
 

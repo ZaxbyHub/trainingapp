@@ -7,7 +7,8 @@ placeholder with its one real test, plus the CI guard cases from 1776ff3 and
 #531, the transcription import cases and the receipt controls. New passing cases are welcome.
 
 known_nonpasses.jsonl = the skips that this suite had in run
-51409849607 (the same on both Python versions), without the paired Tk cases.
+51409849607 (the same on both Python versions), without the paired Tk cases
+and the tests that run again since then.
 They are accepted but never counted as passes. The identity, type and reason
 must all match. A row whose test now passes or is absent is stale: remove it.
 

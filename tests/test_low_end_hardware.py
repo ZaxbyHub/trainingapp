@@ -412,9 +412,9 @@ class TestSlowCPU:
         # Warm-up run
         store.embedder.encode(test_texts[:10])
 
-        start = time.time()
+        start = time.perf_counter()
         embeddings = store.embedder.encode(test_texts)
-        baseline_time = time.time() - start
+        baseline_time = time.perf_counter() - start
 
         assert len(embeddings) == 100, "Should generate embeddings for all texts"
 
@@ -425,17 +425,18 @@ class TestSlowCPU:
         )
 
         # Simulate slow CPU by patching the sentence_transformers model's encode
-        # Use a longer delay to ensure measurable slowdown over the fast baseline
+        # The delay follows the baseline: a fixed one is lost in the timing noise
+        # of a slow runner.
         original_transform = store.embedder.model.encode
 
         def slow_transform(*args, **kwargs):
-            time.sleep(0.05)  # 50ms per batch to simulate CPU throttling
+            time.sleep(max(0.05, baseline_time))
             return original_transform(*args, **kwargs)
 
         with patch.object(store.embedder.model, "encode", slow_transform):
-            start = time.time()
+            start = time.perf_counter()
             slow_embeddings = store.embedder.encode(test_texts)
-            slow_time = time.time() - start
+            slow_time = time.perf_counter() - start
 
         print(f"Slow CPU embedding time: {slow_time:.3f}s")
 
@@ -466,10 +467,11 @@ class TestSlowCPU:
         # Warm-up search
         store.search("topic 1", n_results=5)
 
-        # Baseline query time
-        start = time.time()
+        # Baseline query time. perf_counter: a query can finish inside one
+        # time.time() tick (~15ms on Windows) and then measure exactly 0.0.
+        start = time.perf_counter()
         results = store.search("topic 5", n_results=5)
-        baseline_latency = time.time() - start
+        baseline_latency = time.perf_counter() - start
 
         assert len(results) > 0, "Should return search results"
         print(f"\nBaseline query latency: {baseline_latency*1000:.1f}ms")
@@ -482,9 +484,9 @@ class TestSlowCPU:
             return original_encode_single(text)
 
         with patch.object(store.embedder, "encode_single", slow_encode_single):
-            start = time.time()
+            start = time.perf_counter()
             slow_results = store.search("topic 10", n_results=5)
-            slow_latency = time.time() - start
+            slow_latency = time.perf_counter() - start
 
         print(f"Slow CPU query latency: {slow_latency*1000:.1f}ms")
 

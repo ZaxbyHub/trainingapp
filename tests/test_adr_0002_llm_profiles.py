@@ -14,9 +14,7 @@ narrative provenance and are not cross-validated against bench rows.
 
 Also pins the consumption surface the decision lands on (the #85 first-run gate
 reads docs/licenses.md via desktop/main/index.ts), the corrected license facts in
-INSTALL.md, and two tracked drifts with explicit dispositions:
-  - the bundled-GGUF quant string still says Q5_K_M while ADR-0002 selects the
-    measured Q4_K_M — xfail until #84 re-pins the artifact;
+INSTALL.md (including the bundled Q4_K_M quant), and one tracked drift:
   - desktop/electron-builder.yml copies no docs/ into packaged resources, so the
     wizard's packaged licenses path stays empty until #84 wires packaging.
 
