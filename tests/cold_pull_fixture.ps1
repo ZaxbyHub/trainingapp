@@ -7,9 +7,18 @@ function Start-Sleep { param($Seconds) $state.sleeps += $Seconds }
 function docker {
     $global:LASTEXITCODE = 0
     switch -Wildcard ($args -join ' ') {
+        'context show' { if ($case -eq 'remote') { 'other' } else { 'default' } }
         'context inspect *' { 'npipe:////./pipe/docker_engine' }
         'logout' { $global:LASTEXITCODE = 1 }
-        '--context default info *' { 'windows/windowsfilter' }
+        '--context default info *' {
+            $state.probes++
+            if ($case -eq 'wrong') { 'linux/overlay2' }
+            elseif ($case -eq 'denied') { $global:LASTEXITCODE = 1; 'access denied' }
+            elseif ($case -in 'Stopped','StartPending','Disabled','Running' -and $state.probes -le 4) {
+                $global:LASTEXITCODE = 1
+                'open //./pipe/docker_engine: The system cannot find the file specified.'
+            } else { 'windows/windowsfilter' }
+        }
         '--context default ps -aq' {
             if ($case -eq 'busy' -and $state.pulls) { 'busy-container' }
         }
@@ -28,8 +37,31 @@ function docker {
         default { throw "Unexpected Docker call $args" }
     }
 }
+function Get-Service {
+    param($Name)
+    if ($Name -ne 'docker') { throw 'Wrong service' }
+    if ($case -eq 'Disabled') { return @{Status='Stopped'; StartType='Disabled'} }
+    return @{Status=$case; StartType='Automatic'}
+}
+function Start-Service {
+    param($Name)
+    if ($Name -ne 'docker') { throw 'Wrong service' }
+    $state.starts++
+}
+foreach ($case in 'Stopped','StartPending','Disabled','Running','remote','wrong','denied') {
+    $state = @{pulls=0; images=0; builder=0; sleeps=@(); probes=0; starts=0}
+    $failure = ''
+    try {
+        & "$PSScriptRoot/../scripts/ci/windows-container/Initialize-ColdDocker.ps1" -BaseImage fixture
+    } catch { $failure = $_.Exception.Message }
+    if ($case -in 'remote','wrong','denied') {
+        if (!$failure -or $state.starts -or $state.builder -or $state.pulls -or $state.sleeps.Count) { throw "Unsafe $case" }
+    } elseif ($failure -or $state.starts -ne [int]($case -eq 'Stopped') -or $state.probes -ne 5 -or $state.pulls -ne 2) {
+        throw "Readiness: $case starts=$($state.starts) probes=$($state.probes) failure=$failure"
+    }
+}
 foreach ($case in 'partial', 'busy', 'cached', 'exhaust') {
-    $state = @{pulls=0; images=0; builder=0; sleeps=@()}
+    $state = @{pulls=0; images=0; builder=0; sleeps=@(); probes=0; starts=0}
     $failure = ''
     try {
         & "$PSScriptRoot/../scripts/ci/windows-container/Initialize-ColdDocker.ps1" -BaseImage fixture

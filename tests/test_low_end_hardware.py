@@ -132,6 +132,8 @@ def large_document_set(tmp_path):
 @pytest.fixture
 def simulated_2gb_memory():
     """Simulate 2GB RAM limit by monitoring actual memory usage."""
+    # Reclaim prior fixtures before sampling the baseline, not during ingestion.
+    gc.collect()
     process = psutil.Process()
     baseline_mb = process.memory_info().rss / (1024 * 1024)
 
