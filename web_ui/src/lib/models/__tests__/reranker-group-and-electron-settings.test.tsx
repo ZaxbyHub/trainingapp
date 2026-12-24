@@ -103,7 +103,8 @@ vi.mock('../embeddings/memory-aware', () => ({
 }));
 const detectEngineCapabilityMock = vi.fn(async () => null);
 vi.mock('../../engine-capability', () => ({
-  detectEngineCapability: (...args: unknown[]) => detectEngineCapabilityMock(...args),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  detectEngineCapability: (...args: any[]) => detectEngineCapabilityMock(...args),
 }));
 vi.mock('../../../components/ModelDownloadProgress', () => ({
   ModelDownloadProgress: () => null,

@@ -69,7 +69,7 @@ describe('ChatPage clear guard during initial save', () => {
     const scope = {
       save: vi.fn(() => saveGate),
       isCurrentView: () => true,
-      mutationsAreSequenced: true,
+      mutationsAreSequenced: true as const,
     };
     const orchestrator = {
       query: vi.fn(async function* () {

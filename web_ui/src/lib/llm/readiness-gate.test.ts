@@ -408,7 +408,9 @@ describe('readiness-gate', () => {
       });
 
       await expect(ensureReadinessGateChecked()).resolves.toBeNull();
-      expect(errorDetail?.message).toBe('preferred engine failed');
+      expect((errorDetail as { message?: unknown } | null)?.message).toBe(
+        'preferred engine failed',
+      );
     });
 
     it('stale generation after gate construction is ignored', async () => {
