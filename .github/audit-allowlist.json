@@ -1,4 +1,13 @@
 {
-  "$comment": "All previously allowlisted semver-major families are remediated: web_ui @huggingface/transformers 4.3.2 (sharp 0.35.5), vitest 5.x in all three package dirs (no tinypool). No entries remain; the dependency-audit gate fails closed on any unallowlisted HIGH/CRITICAL advisory.",
-  "entries": []
+  "$comment": "The previously allowlisted semver-major families stay remediated: web_ui @huggingface/transformers 4.3.2 (sharp 0.35.5), vitest 5.x in all three package dirs (no tinypool). One owned, expiring exception remains; the dependency-audit gate fails closed on any other HIGH/CRITICAL advisory, and on this one after its expiry.",
+  "entries": [
+    {
+      "id": "GHSA-rwwr-mcmf-whxp",
+      "package": "plist",
+      "reason": "The affected parseBinary first ships in plist 5.0.0, while desktop resolves 3.1.0 as a build-time-only dependency and the patched versions break electron-builder 27.",
+      "owner": "zaxbysauce",
+      "owner_issue": "https://github.com/ZaxbyHub/trainingapp/issues/533",
+      "expiry": "2027-01-21"
+    }
+  ]
 }
