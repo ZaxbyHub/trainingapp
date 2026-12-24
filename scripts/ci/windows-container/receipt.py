@@ -4,9 +4,9 @@ required.jsonl = unique (classname, name) pairs. Origin: the pairs common to
 both Windows artifacts 17346037653 and 17345179484 at
 b9aa0dea91dd9b0bc1a61da90933e28f0a732150, replacing the eval module collection
 placeholder with its one real test, plus the CI guard cases from 1776ff3 and
-the receipt controls. New passing cases are welcome.
+#531, the transcription import cases and the receipt controls. New passing cases are welcome.
 
-known_nonpasses.jsonl = the skips and the xfail that this suite had in run
+known_nonpasses.jsonl = the skips that this suite had in run
 51409849607 (the same on both Python versions), without the paired Tk cases.
 They are accepted but never counted as passes. The identity, type and reason
 must all match. A row whose test now passes or is absent is stale: remove it.

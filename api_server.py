@@ -92,7 +92,7 @@ def _resolve_and_validate_path(path: str, base_dir: Path = Path(".")) -> Path:
 
 
 def validate_numeric(value: int, min_val: int, max_val: int, param_name: str) -> int:
-    """Validate the inclusive bounds used by legacy API clients."""
+    """Validate inclusive bounds. Kept for the API regression tests."""
     if not min_val <= value <= max_val:
         raise ValueError(f"{param_name} must be between {min_val} and {max_val}")
     return value

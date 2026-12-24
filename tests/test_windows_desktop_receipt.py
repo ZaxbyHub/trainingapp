@@ -228,6 +228,13 @@ class TestDesktopProof:
         self.reject('duplicate, paired Tk or not required known nonpass'
                     if mutation in ('duplicate', 'not-required', 'paired-tk') else 'invalid known nonpass')
 
+    def test_required_inventory_rejects_duplicates(self, monkeypatch, tmp_path):
+        rows = receipt.rows(receipt.REQUIRED)
+        inventory = tmp_path / 'required.jsonl'
+        inventory.write_text(''.join(json.dumps(row) + '\n' for row in rows + rows[:1]), encoding='utf-8')
+        monkeypatch.setattr(receipt, 'REQUIRED', inventory)
+        self.reject('^invalid required inventory$')
+
     def desktop_child(self, monkeypatch, tmp_path, source, timeout):
         script = tmp_path / 'child.py'
         script.write_text(source, encoding='utf-8')

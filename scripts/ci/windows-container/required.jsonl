@@ -3826,6 +3826,7 @@
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_register_is_validated[empty-reason]"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_register_is_validated[bad-type]"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_register_is_validated[extra-field]"]
+["tests.test_windows_desktop_receipt.TestDesktopProof", "test_required_inventory_rejects_duplicates"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_desktop_child_result"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_desktop_hang_keeps_evidence"]
 ["tests.test_windows_desktop_receipt.TestDesktopProof", "test_desktop_child_failure"]

@@ -31,7 +31,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ADR_REL = "docs/adr/0002-llm-profiles.md"
@@ -424,13 +423,6 @@ def test_install_model_license_facts_corrected():
     ), "INSTALL.md GGUF section must carry the Gemma-4 Apache-2.0 fact + pointer"
 
 
-@pytest.mark.xfail(
-    reason=(
-        "ADR-0002 selects the measured Q4_K_M quant; the bundled-artifact strings "
-        "(app_paths.py DEFAULT_BUNDLED_GGUF, INSTALL.md, app_gui.py, test pins) "
-        "still say Q5_K_M until #84 re-pins packaging"
-    ),
-)
 def test_install_bundled_quant_matches_adr_decision():
     adr_text = _load(ADR_REL)
     header_cells, rows = _decision_table(adr_text)
@@ -439,7 +431,7 @@ def test_install_bundled_quant_matches_adr_decision():
     )
     adr_quant = QUANT_RE.search(_cell(qrow, header_cells, "quant")).group(0)
     install = _load(INSTALL_REL)
-    bundled = re.search(r"\*\*Bundled Model\*\*:.*\((Q[0-9]_K_[MS])\)", install)
+    bundled = re.search(r"\*\*Bundled Model\*\*:.*\((Q[0-9]_K_[MS])\b", install)
     assert bundled, "INSTALL.md bundled-model quant string not found"
     assert (
         bundled.group(1) == adr_quant
