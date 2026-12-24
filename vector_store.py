@@ -59,6 +59,10 @@ from utils import rrf_fuse
 
 logger = logging.getLogger(__name__)
 
+# Max ids per collection.get() dedup read; keeps well under the SQLite
+# bound-variable limit that chromadb 0.4.16 hits with one placeholder per id.
+_DEDUP_QUERY_SLICE = 5000
+
 # Module-level lock for ChromaDB operations to prevent concurrent read-write race conditions
 _chroma_lock = threading.RLock()
 
@@ -985,20 +989,26 @@ class VectorStore:
                         "Cannot ingest a document while its exact user deletion "
                         "is pending"
                     )
-                # One dedup read for the whole workload instead of one per batch.
+                # Dedup read for the whole workload instead of one per batch, but
+                # sliced: chromadb 0.4.16 expands ids into one SQL placeholder each,
+                # so a single read above the backend bound-variable limit (~32.7k)
+                # would fail and silently disable dedup. Query uniques in slices.
                 existing_id_set = set()
-                try:
-                    # chromadb 0.4.16 get() rejects repeated ids, so query uniques.
-                    all_ids = list(
-                        dict.fromkeys(id_ for _, ids, _ in batch_data for id_ in ids)
-                    )
-                    existing = self.collection.get(ids=all_ids)
-                    existing_id_set = set(existing["ids"]) if existing["ids"] else set()
-                except Exception as e:
-                    logger.warning(
-                        "Could not check for existing IDs, proceeding without dedup: %s",
-                        e,
-                    )
+                all_ids = list(
+                    dict.fromkeys(id_ for _, ids, _ in batch_data for id_ in ids)
+                )
+                for slice_start in range(0, len(all_ids), _DEDUP_QUERY_SLICE):
+                    slice_ids = all_ids[slice_start : slice_start + _DEDUP_QUERY_SLICE]
+                    try:
+                        existing = self.collection.get(ids=slice_ids)
+                        if existing["ids"]:
+                            existing_id_set.update(existing["ids"])
+                    except Exception as e:
+                        logger.warning(
+                            "Could not check for existing IDs in slice, "
+                            "proceeding without dedup for that slice: %s",
+                            e,
+                        )
                 # IDs accepted by an earlier batch of this same call are no longer
                 # new; the single pre-read snapshot cannot see those writes.
                 seen_ids = set()

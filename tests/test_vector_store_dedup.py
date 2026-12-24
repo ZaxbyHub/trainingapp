@@ -40,6 +40,47 @@ def _fake_collection(existing_ids):
     return coll
 
 
+def test_dedup_lookup_slices_below_backend_limit(tmp_path, mock_embedder, monkeypatch):
+    """A workload larger than the query slice still dedups against storage."""
+    import vector_store
+    from document_processor import DocumentChunk
+    from vector_store import VectorStore
+
+    db_path = tmp_path / "chroma_db"
+    db_path.mkdir()
+    monkeypatch.setattr(vector_store, "_DEDUP_QUERY_SLICE", 2)
+    pre_existing = "test.txt_0"
+
+    seen_calls = []
+
+    coll = MagicMock()
+
+    def get(ids=None, **kwargs):
+        ids = list(ids or [])
+        seen_calls.append(len(ids))
+        if len(ids) != len(set(ids)):
+            raise ValueError("DuplicateIDError: repeated ids")
+        return {"ids": [i for i in ids if i in pre_existing_set]}
+
+    pre_existing_set = {pre_existing}
+    coll.get.side_effect = get
+    coll.add = MagicMock()
+    coll.count = MagicMock(return_value=1)
+
+    with patch("vector_store.EmbeddingModel", return_value=mock_embedder):
+        with patch("vector_store.chromadb"):
+            store = VectorStore(db_path=str(db_path))
+            store.collection = coll
+            chunks = [
+                DocumentChunk(text=f"chunk {i}", source="test.txt", chunk_index=i)
+                for i in range(5)
+            ]
+            added = store.add_chunks(chunks, chunk_batch_size=2)
+            # 5 unique ids, slice=2 => reads of 2,2,1; pre-existing excluded.
+            assert seen_calls == [2, 2, 1]
+            assert added == 4
+
+
 def test_add_chunks_dedups_duplicate_and_existing_across_batches(
     tmp_path, mock_embedder
 ):
