@@ -72,9 +72,7 @@ def _is_canonical_uuid4(value: Any) -> bool:
     except (ValueError, AttributeError):
         return False
     return (
-        str(parsed) == value
-        and parsed.version == 4
-        and parsed.variant == uuid.RFC_4122
+        str(parsed) == value and parsed.version == 4 and parsed.variant == uuid.RFC_4122
     )
 
 
@@ -615,7 +613,7 @@ class VectorStore:
                     return 0
                 except Exception as reset_exc:
                     logger.warning(
-                        "Failed to recover from stale Chroma collection; using metadata fallback %s: %s",
+                        "Stale Chroma collection recovery failed; metadata fallback %s: %s",
                         fallback,
                         reset_exc,
                     )
@@ -830,23 +828,30 @@ class VectorStore:
                 ]
                 batch_data.append((texts, ids, metadatas))
 
-        # Phase 2: Compute embeddings OUTSIDE _chroma_lock (CPU-intensive, no ChromaDB access)
-        all_embeddings: List[List[float]] = []
-        for texts, _, _ in batch_data:
-            if embed_batch_size is not None:
-                embeddings = self.embedder.encode(texts, batch_size=embed_batch_size)
-            else:
-                embeddings = self.embedder.encode(texts)
-            # Normalize to list (handles both real np.ndarray and test mocks)
-            if not isinstance(embeddings, list):
+        # Phase 2: Compute embeddings OUTSIDE _chroma_lock (CPU-intensive, no ChromaDB access).
+        # With no explicit embed batch size, encode the whole workload in a single call so
+        # the embedder runs at its maximum internal batching and pays per-call overhead once.
+        # The workload is unchanged: same texts, same order, same embeddings.
+        def _as_embedding_list(raw, n_texts):
+            if not isinstance(raw, list):
                 try:
-                    embeddings = embeddings.tolist()
+                    raw = raw.tolist()
                 except Exception:
-                    embeddings = list(embeddings)
-            # Handle mocks that return 1 embedding regardless of batch size
-            if len(embeddings) == 1 and len(texts) > 1:
-                embeddings = [embeddings[0] for _ in texts]
-            all_embeddings.extend(embeddings)
+                    raw = list(raw)
+            if len(raw) == 1 and n_texts > 1:
+                raw = [raw[0] for _ in range(n_texts)]
+            return raw
+
+        all_embeddings: List[List[float]] = []
+        if embed_batch_size is None:
+            all_texts = [text for texts, _, _ in batch_data for text in texts]
+            all_embeddings = _as_embedding_list(
+                self.embedder.encode(all_texts), len(all_texts)
+            )
+        else:
+            for texts, _, _ in batch_data:
+                embeddings = self.embedder.encode(texts, batch_size=embed_batch_size)
+                all_embeddings.extend(_as_embedding_list(embeddings, len(texts)))
 
         # Phase 3: Write to ChromaDB + BM25 INSIDE _chroma_lock (atomic)
         added = 0
@@ -866,8 +871,8 @@ class VectorStore:
                     )
                     if isinstance(key, str)
                 }
-                blocked_doc_keys = (
-                    self._block_pending_user_deletes_for_ingest_locked(doc_keys)
+                blocked_doc_keys = self._block_pending_user_deletes_for_ingest_locked(
+                    doc_keys
                 )
                 if blocked_doc_ids is not None:
                     blocked_doc_ids.update(blocked_doc_keys)
@@ -909,7 +914,10 @@ class VectorStore:
                 pre_rotated_generations = {}
 
                 def rollback_after_metadata_persistence_failure():
-                    for key, (was_present, old_entry) in previous_document_entries.items():
+                    for key, (
+                        was_present,
+                        old_entry,
+                    ) in previous_document_entries.items():
                         if was_present:
                             documents_metadata[key] = old_entry
                         else:
@@ -920,7 +928,10 @@ class VectorStore:
                             # Keep the already durable token; restoring the old
                             # token would make changed content deletable by stale UI.
                             entry["generation"] = generation
-                    for key, (was_present, old_value) in previous_metadata_counts.items():
+                    for key, (
+                        was_present,
+                        old_value,
+                    ) in previous_metadata_counts.items():
                         if was_present:
                             self.metadata[key] = old_value
                         else:
@@ -929,7 +940,8 @@ class VectorStore:
                         if added_chunk_ids:
                             self.collection.delete(ids=added_chunk_ids)
                             remaining_ids = (
-                                self.collection.get(ids=added_chunk_ids).get("ids") or []
+                                self.collection.get(ids=added_chunk_ids).get("ids")
+                                or []
                             )
                             if remaining_ids:
                                 raise RuntimeError(
@@ -958,7 +970,7 @@ class VectorStore:
                                 unavailable_error,
                             )
                         logger.error(
-                            "add_chunks: exact Chroma rollback failed after metadata save failure: %s",
+                            "add_chunks: exact Chroma rollback failed after metadata save: %s",
                             rollback_error,
                         )
 
@@ -973,31 +985,31 @@ class VectorStore:
                         "Cannot ingest a document while its exact user deletion "
                         "is pending"
                     )
+                # One dedup read for the whole workload instead of one per batch.
+                existing_id_set = set()
+                try:
+                    all_ids = [id_ for _, ids, _ in batch_data for id_ in ids]
+                    existing = self.collection.get(ids=all_ids)
+                    existing_id_set = set(existing["ids"]) if existing["ids"] else set()
+                except Exception as e:
+                    logger.warning(
+                        "Could not check for existing IDs, proceeding without dedup: %s",
+                        e,
+                    )
+
                 for batch_idx, (texts, ids, metadatas) in enumerate(batch_data):
                     batch_embeddings = all_embeddings[
                         embedding_idx : embedding_idx + len(texts)
                     ]
                     embedding_idx += len(texts)
 
-                    # Check for existing IDs
-                    existing_ids = set()
-                    try:
-                        existing = self.collection.get(ids=ids)
-                        existing_ids = (
-                            set(existing["ids"]) if existing["ids"] else set()
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            "Could not check for existing IDs, proceeding without dedup: %s",
-                            e,
-                        )
+                    existing_ids = existing_id_set
 
                     new_indices = [
                         j
                         for j, id_ in enumerate(ids)
                         if id_ not in existing_ids
-                        and self._ingest_doc_key(metadatas[j])
-                        not in blocked_doc_keys
+                        and self._ingest_doc_key(metadatas[j]) not in blocked_doc_keys
                     ]
 
                     if new_indices:
@@ -1008,8 +1020,7 @@ class VectorStore:
                         keys_to_rotate = {
                             key
                             for key in (
-                                self._ingest_doc_key(metadatas[j])
-                                for j in new_indices
+                                self._ingest_doc_key(metadatas[j]) for j in new_indices
                             )
                             if isinstance(key, str)
                         }
@@ -1120,9 +1131,7 @@ class VectorStore:
                     ):
                         entry["generation"] = str(uuid.uuid4())
                         generation_updated_keys.add(meta_key)
-                    entry["chunks"] = max(
-                        entry.get("chunks", 0), chunk.chunk_index + 1
-                    )
+                    entry["chunks"] = max(entry.get("chunks", 0), chunk.chunk_index + 1)
 
                 self.metadata["document_count"] = len(self.metadata["documents"])
                 self.metadata["chunk_count"] = self.collection.count()
@@ -1137,7 +1146,6 @@ class VectorStore:
                         error,
                     )
                     raise
-
 
         if bm25_error is not None:
             raise bm25_error
@@ -1218,8 +1226,8 @@ class VectorStore:
                     key = self._ingest_doc_key(meta)
                     if key is not None:
                         doc_keys.add(key)
-                blocked_doc_keys = (
-                    self._block_pending_user_deletes_for_ingest_locked(doc_keys)
+                blocked_doc_keys = self._block_pending_user_deletes_for_ingest_locked(
+                    doc_keys
                 )
                 blocked_pack_keys = set()
                 for meta in metadatas:
@@ -1508,7 +1516,9 @@ class VectorStore:
                             page=meta.get("page"),
                             doc_id=meta.get("doc_id"),
                             source_path=meta.get("source_path"),
-                            chunk_id=ids[index] if index < len(ids) else meta.get("chunk_id"),
+                            chunk_id=ids[index]
+                            if index < len(ids)
+                            else meta.get("chunk_id"),
                             pack_id=meta.get("pack_id"),
                             pack_version=meta.get("pack_version"),
                             pack_published_at=meta.get("pack_published_at"),
@@ -1876,7 +1886,9 @@ class VectorStore:
                 bm25_hits = (
                     [
                         (index, score, bm25_index.chunks[index])
-                        for index, score in bm25_index.search(query, top_k=n_results * 2)
+                        for index, score in bm25_index.search(
+                            query, top_k=n_results * 2
+                        )
                         if 0 <= index < len(bm25_index.chunks)
                     ]
                     if bm25_index is not None
@@ -1898,9 +1910,7 @@ class VectorStore:
                 vector_ranked = [
                     (i, score) for i, (_, _, score) in enumerate(vector_results)
                 ]
-                bm25_ranked = [
-                    (index + OFFSET, score) for index, score, _ in bm25_hits
-                ]
+                bm25_ranked = [(index + OFFSET, score) for index, score, _ in bm25_hits]
                 bm25_chunks = {index: chunk for index, _, chunk in bm25_hits}
 
                 fused = rrf_fuse([vector_ranked, bm25_ranked])
@@ -2438,7 +2448,11 @@ class VectorStore:
                                 "source_path": entry.get("source_path", key),
                                 "chunks": entry.get("chunks", 0),
                                 "added_at": entry.get("added_at", ""),
-                                **({"generation": generation} if valid_generation else {}),
+                                **(
+                                    {"generation": generation}
+                                    if valid_generation
+                                    else {}
+                                ),
                                 "can_delete": bool(
                                     valid_generation
                                     and doc_id not in claimed
@@ -2486,7 +2500,9 @@ class VectorStore:
         if (
             not isinstance(chunk_ids, list)
             or not chunk_ids
-            or any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids)
+            or any(
+                not isinstance(chunk_id, str) or not chunk_id for chunk_id in chunk_ids
+            )
             or len(set(chunk_ids)) != len(chunk_ids)
         ):
             return "ambiguous"
@@ -2742,9 +2758,7 @@ class VectorStore:
             return self._resume_pending_user_delete_locked(key, doc_id, marker)
 
         try:
-            exact = self.collection.get(
-                where={"doc_id": doc_id}, include=["metadatas"]
-            )
+            exact = self.collection.get(where={"doc_id": doc_id}, include=["metadatas"])
         except Exception as error:
             logger.warning("delete_user_document: exact lookup failed: %s", error)
             return "failed"
@@ -2784,9 +2798,7 @@ class VectorStore:
                 return "missing"
             identity = "legacy_source"
             source_display = (
-                entry.get("source_display", key)
-                if isinstance(entry, dict)
-                else key
+                entry.get("source_display", key) if isinstance(entry, dict) else key
             )
             try:
                 legacy = self.collection.get(
@@ -2803,7 +2815,9 @@ class VectorStore:
                 return "ambiguous"
             if any(not isinstance(meta, dict) for meta in metadatas):
                 return "ambiguous"
-            if migrated_source_only_entry and any(meta.get("doc_id") for meta in metadatas):
+            if migrated_source_only_entry and any(
+                meta.get("doc_id") for meta in metadatas
+            ):
                 # Stable rows at the same source cannot establish ownership
                 # for a migrated source key when its exact stable ID is absent.
                 return "missing"
@@ -2816,9 +2830,7 @@ class VectorStore:
                 return "protected"
             if any(meta.get("doc_id") for meta in metadatas):
                 return "ambiguous"
-            expected_chunks = (
-                entry.get("chunks") if isinstance(entry, dict) else None
-            )
+            expected_chunks = entry.get("chunks") if isinstance(entry, dict) else None
             if (
                 isinstance(expected_chunks, bool)
                 or not isinstance(expected_chunks, int)
