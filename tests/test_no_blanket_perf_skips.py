@@ -101,10 +101,6 @@ MODULE_ALLOWLIST = {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
     },
-    "test_app_gui_role_header_timestamp.py": {
-        "count": 1,
-        "reason": _LEGACY_SKIP_REASON,
-    },
     "test_phase1_adversarial.py": {
         "count": 1,
         "reason": _LEGACY_SKIP_REASON,
@@ -214,16 +210,6 @@ DECORATOR_ALLOWLIST = {
         },
         "Requires real embedding model — incompatible with conftest m": {
             "reason": "Requires real embedding model — incompatible with conftest m",
-            "sites": 1,
-        },
-    },
-    "test_rag_engine.py": {
-        "RAGConfig.from_dict defaults n_results to 4, not 6": {
-            "reason": "RAGConfig.from_dict defaults n_results to 4, not 6",
-            "sites": 1,
-        },
-        "Cold engine returns no LLM stats before lazy initialization": {
-            "reason": "Cold engine returns no LLM stats before lazy initialization",
             "sites": 1,
         },
     },

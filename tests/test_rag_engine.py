@@ -378,7 +378,6 @@ class TestRAGConfig:
         assert config.n_results == 5
         assert config.max_tokens == 1024
 
-    @pytest.mark.skip(reason="RAGConfig.from_dict defaults n_results to 4, not 6")
     def test_config_backward_compatibility(self):
         """Test RAGConfig from_dict with missing fields."""
         data = {"db_path": "./test_db"}
@@ -388,7 +387,8 @@ class TestRAGConfig:
         # Should use defaults for missing fields
         assert config.db_path == "./test_db"
         assert config.chunk_size == 512  # Default
-        assert config.n_results == 6  # Default
+        assert config.n_results == RAGConfig().n_results == 4
+        assert RAGConfig.from_dict({**data, "n_results": 6}).n_results == 6
 
 
 class TestQueryResult:
@@ -416,7 +416,6 @@ class TestQueryResult:
 class TestRAGEngineStats:
     """Tests for RAG engine statistics."""
 
-    @pytest.mark.skip(reason="Cold engine returns no LLM stats before lazy initialization")
     def test_get_stats(self):
         """Test getting engine statistics."""
         with patch("rag_engine.VectorStore") as mock_vector_store:
@@ -436,6 +435,10 @@ class TestRAGEngineStats:
                     mock_llm.return_value = mock_llm_instance
 
                     engine = RAGEngine()
+                    assert engine.get_stats()["llm"] is None
+                    mock_llm.assert_not_called()
+                    engine._ensure_llm()
+                    mock_llm.assert_called_once()
                     stats = engine.get_stats()
 
                     assert stats["document_count"] == 5
