@@ -26,7 +26,7 @@
  *  - A course plays in a cross-origin iframe, so its input never reaches this
  *    window (issue 485). While the player frame has focus on a visible page,
  *    the clear defers like a busy turn, but only up to COURSE_ACTIVITY_MAX_MIN
- *    after the last input in the app: an abandoned course still clears.
+ *    after the last input outside it: an abandoned course still clears.
  *  - A successful clear surfaces the notice through `onCleared()`.
  *  - Requires Web Locks (secure context). Without them the watch is disabled
  *    entirely (degraded class, disclosed) — the alternative (a tab-local
