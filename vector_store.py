@@ -996,6 +996,9 @@ class VectorStore:
                         "Could not check for existing IDs, proceeding without dedup: %s",
                         e,
                     )
+                # IDs accepted by an earlier batch of this same call are no longer
+                # new; the single pre-read snapshot cannot see those writes.
+                seen_ids = set()
 
                 for batch_idx, (texts, ids, metadatas) in enumerate(batch_data):
                     batch_embeddings = all_embeddings[
@@ -1009,8 +1012,10 @@ class VectorStore:
                         j
                         for j, id_ in enumerate(ids)
                         if id_ not in existing_ids
+                        and id_ not in seen_ids
                         and self._ingest_doc_key(metadatas[j]) not in blocked_doc_keys
                     ]
+                    seen_ids.update(ids[j] for j in new_indices)
 
                     if new_indices:
                         batch_chunks = chunks[
