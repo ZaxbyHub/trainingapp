@@ -988,7 +988,10 @@ class VectorStore:
                 # One dedup read for the whole workload instead of one per batch.
                 existing_id_set = set()
                 try:
-                    all_ids = [id_ for _, ids, _ in batch_data for id_ in ids]
+                    # chromadb 0.4.16 get() rejects repeated ids, so query uniques.
+                    all_ids = list(
+                        dict.fromkeys(id_ for _, ids, _ in batch_data for id_ in ids)
+                    )
                     existing = self.collection.get(ids=all_ids)
                     existing_id_set = set(existing["ids"]) if existing["ids"] else set()
                 except Exception as e:
