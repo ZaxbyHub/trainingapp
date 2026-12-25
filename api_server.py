@@ -413,6 +413,45 @@ def _clinical_refusal(question: str) -> Optional[QuestionResponse]:
     )
 
 
+def _strip_refused_history(history):
+    """Issue 519: wire history carries no safety flag, so re-classify user
+    turns server-side. A refused question must not reach the model with the
+    next question; its refusal answer is dropped only when it is the refusal
+    text, so a normal answer following a misclassified-looking question is
+    kept. Malformed entries pass through unchanged."""
+    if history is None:
+        return None
+    kept = []
+    i = 0
+    while i < len(history):
+        turn = history[i]
+        if (
+            not isinstance(turn, dict)
+            or not isinstance(turn.get("role"), str)
+            or not isinstance(turn.get("content"), str)
+        ):
+            kept.append(turn)
+            i += 1
+            continue
+        if turn["role"] == "assistant" and turn["content"] == SAFETY_REFUSAL_TEXT:
+            i += 1
+            continue
+        if turn["role"] == "user" and classify_topic(turn["content"]).out_of_scope:
+            nxt = history[i + 1] if i + 1 < len(history) else None
+            if (
+                isinstance(nxt, dict)
+                and nxt.get("role") == "assistant"
+                and nxt.get("content") == SAFETY_REFUSAL_TEXT
+            ):
+                i += 2
+            else:
+                i += 1
+            continue
+        kept.append(turn)
+        i += 1
+    return kept
+
+
 def _learn_for(result) -> List[dict]:
     """Learn-panel entries for one query result (issue #82).
 
@@ -1178,7 +1217,7 @@ async def ask_question(request: QuestionRequest, auth: dict = Security(require_a
         # Issue #37 R6: thread conversation_history through to the engine.
         query_options = {
             "n_results": request.n_results,
-            "conversation_history": request.history,
+            "conversation_history": _strip_refused_history(request.history),
         }
         if pinned_evidence is not None:
             query_options["pinned_evidence"] = pinned_evidence
@@ -1526,7 +1565,7 @@ if HAS_SSE:
             query_options = {
                 "n_results": request.n_results,
                 "stream_callback": stream_callback,
-                "conversation_history": request.history,
+                "conversation_history": _strip_refused_history(request.history),
                 "cancellation_event": cancellation_event,
             }
             if pinned_evidence is not None:
