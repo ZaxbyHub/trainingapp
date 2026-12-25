@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from engine_factory import create_engine_from_settings
+from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
 
 try:
     import customtkinter as ctk
@@ -330,6 +331,42 @@ def _classify_error(err: Exception, operation: str) -> str:
         ):
             return "Token limit exceeded. Try reducing Max Tokens in Settings."
         return f"Query failed. Make sure at least one LLM backend is configured in Settings.\n\nError: {err}"  # noqa: E501
+
+
+def _strip_refused_history(history):
+    """Issue 541: mirror of api_server._strip_refused_history for the GUI ask
+    path. Stored history carries no safety flag, so re-classify user turns:
+    drop an out-of-scope user turn plus the following assistant turn whatever
+    its text, and drop orphan assistant turns whose content equals
+    SAFETY_REFUSAL_TEXT. Malformed/non-dict turns pass through unchanged;
+    None in → None out."""
+    if history is None:
+        return None
+    kept = []
+    i = 0
+    while i < len(history):
+        turn = history[i]
+        if (
+            not isinstance(turn, dict)
+            or not isinstance(turn.get("role"), str)
+            or not isinstance(turn.get("content"), str)
+        ):
+            kept.append(turn)
+            i += 1
+            continue
+        if turn["role"] == "assistant" and turn["content"] == SAFETY_REFUSAL_TEXT:
+            i += 1
+            continue
+        if turn["role"] == "user" and classify_topic(turn["content"]).out_of_scope:
+            nxt = history[i + 1] if i + 1 < len(history) else None
+            if isinstance(nxt, dict) and nxt.get("role") == "assistant":
+                i += 2
+            else:
+                i += 1
+            continue
+        kept.append(turn)
+        i += 1
+    return kept
 
 
 def get_resource_path(relative_path: str) -> str:
@@ -3007,6 +3044,32 @@ class DocumentQAApp(CTk):
             return
         self._destroy_empty_state()
 
+        # Issue 541: gate the current question before the engine check and
+        # before any input-state churn, mirroring api_server.py:1180-1184.
+        classification = classify_topic(question)
+        if classification.out_of_scope:
+            logger.info(
+                "[trainingapp-audit] %s",
+                json.dumps(
+                    {
+                        "event": "clinical_refusal",
+                        "category": "clinical",
+                        "matchedRules": list(classification.matched_rules),
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+            self.question_entry.delete("1.0", "end")
+            self._add_message(
+                "user", question, timestamp=datetime.now().strftime("%H:%M")
+            )
+            self._add_message(
+                "assistant",
+                SAFETY_REFUSAL_TEXT,
+                timestamp=datetime.now().strftime("%H:%M"),
+            )
+            return
+
         if not self.engine:
             messagebox.showerror("Error", "Engine not initialized")
             return
@@ -3054,7 +3117,9 @@ class DocumentQAApp(CTk):
                 # Pass stream_callback and cancellation_event to engine.query
                 result = self.engine.query(
                     question,
-                    conversation_history=self.conversation_history,
+                    conversation_history=_strip_refused_history(
+                        self.conversation_history
+                    ),
                     stream_callback=on_token,
                     cancellation_event=self._operation_cancelled,
                 )
