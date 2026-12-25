@@ -3046,7 +3046,19 @@ class DocumentQAApp(CTk):
 
         # Issue 541: gate the current question before the engine check and
         # before any input-state churn, mirroring api_server.py:1180-1184.
-        if classify_topic(question).out_of_scope:
+        classification = classify_topic(question)
+        if classification.out_of_scope:
+            logger.info(
+                "[trainingapp-audit] %s",
+                json.dumps(
+                    {
+                        "event": "clinical_refusal",
+                        "category": "clinical",
+                        "matchedRules": list(classification.matched_rules),
+                    },
+                    separators=(",", ":"),
+                ),
+            )
             self.question_entry.delete("1.0", "end")
             self._add_message(
                 "user", question, timestamp=datetime.now().strftime("%H:%M")

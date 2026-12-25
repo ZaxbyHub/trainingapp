@@ -230,6 +230,29 @@ def test_clinical_refusal_question_never_reaches_engine():
     )
 
 
+def test_clinical_refusal_emits_audit_log_without_question_text(caplog):
+    """GUI refusal emits the clinical_refusal audit event (matched rules only)."""
+    import logging
+
+    engine = _Engine()
+    app = _make_app(REFUSED_QUESTION, list(NORMAL_HISTORY), engine)
+    with caplog.at_level(logging.INFO, logger="app_gui"):
+        app._ask_question()
+    audit = [
+        record
+        for record in caplog.records
+        if "[trainingapp-audit]" in record.getMessage()
+        and "clinical_refusal" in record.getMessage()
+    ]
+    assert len(audit) == 1, (
+        "GUI refusal must emit exactly one [trainingapp-audit] clinical_refusal "
+        f"event; got {audit!r}"
+    )
+    assert (
+        REFUSED_QUESTION not in audit[0].getMessage()
+    ), "audit event must log matched rules only, never the question text"
+
+
 def test_clinical_refusal_question_not_appended_to_conversation_history():
     """Refusal leaves prior history exactly unchanged (no clear, no append)."""
     engine = _Engine()
@@ -251,7 +274,6 @@ def test_clinical_refusal_leaves_input_and_operation_state_unchanged():
     engine = _Engine()
     app = _make_app(REFUSED_QUESTION, list(NORMAL_HISTORY), engine)
     app._ask_question()
-    time.sleep(1.5)
     assert (
         app.question_entry.configure_calls == []
     ), f"refusal must not disable the question entry; got {app.question_entry.configure_calls!r}"
@@ -323,7 +345,6 @@ def test_clinical_refusal_without_engine_still_refuses():
 
     with _mock.patch.object(app_gui.messagebox, "showerror", lambda *a, **k: None):
         app._ask_question()
-    time.sleep(1.0)
     assert _refusal_surfaced(
         app
     ), "out-of-scope question must be refused even when no engine is initialized"
