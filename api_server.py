@@ -416,9 +416,11 @@ def _clinical_refusal(question: str) -> Optional[QuestionResponse]:
 def _strip_refused_history(history):
     """Issue 519: wire history carries no safety flag, so re-classify user
     turns server-side. A refused question must not reach the model with the
-    next question; its refusal answer is dropped only when it is the refusal
-    text, so a normal answer following a misclassified-looking question is
-    kept. Malformed entries pass through unchanged."""
+    next question, and the assistant answer that followed it is dropped too,
+    whatever its text: a stored answer to a refused question may predate the
+    safety rails. Orphaned refusal text is dropped as well. Dict turns
+    missing role or content pass through unchanged; non-dict or non-string
+    turns are rejected by request validation before this runs."""
     if history is None:
         return None
     kept = []
@@ -438,11 +440,7 @@ def _strip_refused_history(history):
             continue
         if turn["role"] == "user" and classify_topic(turn["content"]).out_of_scope:
             nxt = history[i + 1] if i + 1 < len(history) else None
-            if (
-                isinstance(nxt, dict)
-                and nxt.get("role") == "assistant"
-                and nxt.get("content") == SAFETY_REFUSAL_TEXT
-            ):
+            if isinstance(nxt, dict) and nxt.get("role") == "assistant":
                 i += 2
             else:
                 i += 1

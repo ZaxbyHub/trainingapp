@@ -308,9 +308,10 @@ function parseQuestionRequest(body: Buffer | null): { ok: true; value: { questio
 
 // Issue #519: wire history carries no safety flag, so re-classify user turns
 // server-side. A refused question must not reach the model with the next
-// question; its refusal answer is dropped only when it is the refusal text,
-// so a normal answer following a misclassified-looking question is kept.
-// Malformed entries pass through unchanged (downstream drops them).
+// question, and the assistant answer that followed it is dropped too,
+// whatever its text: a stored answer to a refused question may predate the
+// safety rails. Orphaned refusal text is dropped as well. Malformed entries
+// pass through unchanged; the engine drops entries it cannot use.
 export function stripRefusedHistoryTurns(history: unknown[]): unknown[] {
   const wellFormed = (turn: unknown): { role: string; content: string } | null =>
     typeof turn === 'object' && turn !== null
@@ -328,7 +329,7 @@ export function stripRefusedHistoryTurns(history: unknown[]): unknown[] {
     if (turn.role === 'assistant' && turn.content === SAFETY_REFUSAL_TEXT) continue;
     if (turn.role === 'user' && classifyTopic(turn.content).outOfScope) {
       const next = wellFormed(history[i + 1]);
-      if (next !== null && next.role === 'assistant' && next.content === SAFETY_REFUSAL_TEXT) i++;
+      if (next !== null && next.role === 'assistant') i++;
       continue;
     }
     kept.push(history[i]);

@@ -928,7 +928,11 @@ components:
           maxItems: 20
           items:
             $ref: "#/components/schemas/HistoryTurn"
-          description: Prior conversation turns for contextualized retrieval
+          description: >-
+            Prior conversation turns for contextualized retrieval. The server
+            re-classifies user turns and strips refused (out-of-scope clinical)
+            questions together with the assistant answer that followed them,
+            plus orphaned refusal answers, before generation.
         pinned_slide:
           $ref: "#/components/schemas/PinnedSlideRequest"
     PinnedSlideRequest:

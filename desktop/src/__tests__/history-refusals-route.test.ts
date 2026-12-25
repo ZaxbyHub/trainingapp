@@ -62,21 +62,56 @@ it.each(['/ask', '/ask/stream'])('drops an orphaned refusal answer on %s', async
   });
 });
 
-it.each(['/ask', '/ask/stream'])('keeps a normal answer after a refused-looking question on %s', async (path) => {
+it.each(['/ask', '/ask/stream'])('drops the following assistant answer whatever its text on %s', async (path) => {
   await withServer(async (post, query) => {
     const response = await post(path, {
       question: 'Follow up?',
       history: [
         { role: 'user', content: REFUSED_QUESTION },
-        { role: 'assistant', content: 'Study answer about dosing tables.' },
+        { role: 'assistant', content: 'Take 400mg twice daily.' },
       ],
     });
     expect(response.status).toBe(200);
     await response.text();
     expect(query).toHaveBeenCalledOnce();
-    expect(query.mock.calls[0]?.[1]?.history).toEqual([
-      { role: 'assistant', content: 'Study answer about dosing tables.' },
-    ]);
+    expect(query.mock.calls[0]?.[1]?.history).toEqual([]);
+  });
+});
+
+it.each(['/ask', '/ask/stream'])('drops a trailing refused user turn on %s', async (path) => {
+  await withServer(async (post, query) => {
+    const response = await post(path, {
+      question: 'Follow up?',
+      history: [...NORMAL, { role: 'user', content: REFUSED_QUESTION }],
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[1]?.history).toEqual(NORMAL);
+  });
+});
+
+it.each(['/ask', '/ask/stream'])('passes empty history through on %s', async (path) => {
+  await withServer(async (post, query) => {
+    const response = await post(path, { question: 'Follow up?', history: [] });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[1]?.history).toEqual([]);
+  });
+});
+
+it.each(['/ask', '/ask/stream'])('keeps a near-match refusal orphan on %s', async (path) => {
+  await withServer(async (post, query) => {
+    const nearMatch = SAFETY_REFUSAL_TEXT + ' (edited)';
+    const response = await post(path, {
+      question: 'Follow up?',
+      history: [...NORMAL, { role: 'assistant', content: nearMatch }],
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[1]?.history).toEqual([...NORMAL, { role: 'assistant', content: nearMatch }]);
   });
 });
 
@@ -96,6 +131,34 @@ it.each(['/ask', '/ask/stream'])('drops consecutive refused pairs on %s', async 
     expect(query).toHaveBeenCalledOnce();
     expect(query.mock.calls[0]?.[1]?.history).toEqual([]);
   });
+});
+
+it('does not apply the refusal strip on /medical/stream (medical mode is untouched)', async () => {
+  const token = 'training-test';
+  const engine = Object.assign(new StubEngine(), {
+    startMedical: vi.fn(async (_id: string) => {}),
+    endMedical: vi.fn(async (_id: string) => {}),
+  });
+  const query = vi.spyOn(engine, 'query');
+  const server = createBackendServer({ guard: createLoopbackGuard({ token }), engine });
+  const port = await listenOnRandomPort(server);
+  const post = (path: string, body: unknown) => fetch('http://127.0.0.1:' + port + '/medical/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Desktop-Token': token },
+    body: JSON.stringify(body),
+  });
+  try {
+    const { session } = await (await post('session', { action: 'start', agreed: true })).json() as { session: string };
+    const response = await post('stream', {
+      session, question: 'Quiz me on anatomy',
+      history: [...NORMAL, { role: 'assistant', content: SAFETY_REFUSAL_TEXT }],
+    });
+    expect(await response.text()).toContain('"done":true');
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[1]?.history).toEqual([...NORMAL, { role: 'assistant', content: SAFETY_REFUSAL_TEXT }]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 it.each(['/ask', '/ask/stream'])('passes normal-only history through unchanged on %s', async (path) => {
