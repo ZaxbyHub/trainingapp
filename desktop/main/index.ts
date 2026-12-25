@@ -19,6 +19,7 @@ import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell, utili
 import { createSafeStorageSecretStore } from './security/secret-store.js';
 import { registerPermissionHandlers } from './security/permissions.js';
 import { appRouteSegments, registerAppProtocol, registerAppSchemePrivileges } from './protocol.js';
+import { startStorageFlush } from './storage-flush.js';
 import { createAuditCallerAssertion, assertSenderNotOwnedElsewhere } from './audit-caller.js';
 import {
   createBackendHost,
@@ -1529,6 +1530,7 @@ export function bootstrap(): void {
         ...(lookupInstalledPackPath === undefined ? {} : { lookupInstalledPackPath }),
       });
     }
+    startStorageFlush(session.defaultSession);
     createMainWindow();
   }).catch((err: unknown) => {
     console.error('[trainingapp-desktop] startup failure:', err);
