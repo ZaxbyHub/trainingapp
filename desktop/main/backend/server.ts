@@ -306,6 +306,37 @@ function parseQuestionRequest(body: Buffer | null): { ok: true; value: { questio
   return { ok: true, value: { question, n_results, history: Array.isArray(obj.history) ? obj.history : undefined, ...(pinnedSlide === null ? {} : { pinned_slide: pinnedSlide }) } };
 }
 
+// Issue #519: wire history carries no safety flag, so re-classify user turns
+// server-side. A refused question must not reach the model with the next
+// question, and the assistant answer that followed it is dropped too,
+// whatever its text: a stored answer to a refused question may predate the
+// safety rails. Orphaned refusal text is dropped as well. Malformed entries
+// pass through unchanged; the engine drops entries it cannot use.
+export function stripRefusedHistoryTurns(history: unknown[]): unknown[] {
+  const wellFormed = (turn: unknown): { role: string; content: string } | null =>
+    typeof turn === 'object' && turn !== null
+      && typeof (turn as { role?: unknown }).role === 'string'
+      && typeof (turn as { content?: unknown }).content === 'string'
+      ? (turn as { role: string; content: string })
+      : null;
+  const kept: unknown[] = [];
+  for (let i = 0; i < history.length; i++) {
+    const turn = wellFormed(history[i]);
+    if (turn === null) {
+      kept.push(history[i]);
+      continue;
+    }
+    if (turn.role === 'assistant' && turn.content === SAFETY_REFUSAL_TEXT) continue;
+    if (turn.role === 'user' && classifyTopic(turn.content).outOfScope) {
+      const next = wellFormed(history[i + 1]);
+      if (next !== null && next.role === 'assistant') i++;
+      continue;
+    }
+    kept.push(history[i]);
+  }
+  return kept;
+}
+
 function documentIdentifier(path: string): string | null {
   const segment = /^\/documents\/([^/]+)$/.exec(path)?.[1];
   if (segment === undefined) return null;
@@ -936,6 +967,9 @@ export function createBackendServer(opts: BackendServerOptions): http.Server {
                 sendJson(res, 200, { question: parsed.value.question, answer: SAFETY_REFUSAL_TEXT, sources: [], context_length: 0, inference_time: 0, grounding: 'general', learn: [], citations: [], safety }, cors);
               }
               return;
+            }
+            if (!medical && parsed.value.history !== undefined) {
+              parsed.value.history = stripRefusedHistoryTurns(parsed.value.history);
             }
             const checkChatAdmission = () => {
               reconcileSession();
