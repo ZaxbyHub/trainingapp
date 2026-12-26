@@ -363,6 +363,30 @@ def _condition(job: dict) -> str:
     return cond
 
 
+def test_perf_thresholds_stages_verified_embeddings_before_pytest():
+    jobs = _load_workflow("test.yml")["jobs"]
+    steps = jobs["perf-thresholds"]["steps"]
+    (install,) = [
+        i for i, step in enumerate(steps) if step.get("name") == "Install dependencies"
+    ]
+    stage = "python scripts/ci/windows-container/stage_bge.py"
+    staged = [i for i, step in enumerate(steps) if step.get("run") == stage]
+    assert len(staged) == 1, "stage the pinned BGE weights exactly once"
+    index = staged[0]
+    assert "if" not in steps[index] and not steps[index].get("continue-on-error")
+    (suite,) = [
+        i for i, step in enumerate(steps)
+        if step.get("run", "").startswith("python -m pytest ")
+    ]
+    assert install < index < suite
+    # Keep both hosted native invocations on the measured ingestion profile.
+    (native,) = [s for s in jobs["test"]["steps"] if s.get("name") == "Run tests"]
+    for settings in (native["env"], steps[suite]["env"]):
+        assert settings["INGEST_BENCH_LANE"] == "native"
+        assert settings["WINDOWS_BENCH_DIAG"] == "1"
+        assert settings["OMP_NUM_THREADS"] == settings["MKL_NUM_THREADS"] == "4"
+
+
 def test_changes_job_exists_and_invokes_classifier():
     for name in EXPECTED_WIRING:
         wf = _load_workflow(name)
