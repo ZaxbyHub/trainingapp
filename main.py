@@ -10,10 +10,10 @@ Usage:
     python main.py --ingest DIR # Ingest documents from directory
 """
 
-import os
-import sys
 import argparse
 import logging
+import os
+import sys
 
 
 def create_parser():
@@ -55,7 +55,10 @@ def create_parser():
 
 def main():
     # Set up file logging for PyInstaller frozen mode (console=False swallows stdout)
-    log_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Document Q&A Assistant")
+    log_dir = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+        "Document Q&A Assistant",
+    )
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, "app.log")
     logging.basicConfig(
@@ -118,7 +121,12 @@ def main():
 
             while True:
                 try:
-                    question = input("\nYou: ").strip()
+                    raw_question = input("\nYou: ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+
+                try:
+                    question = raw_question.strip()
                     if question.lower() in ["quit", "exit", "q"]:
                         break
                     if not question:
@@ -133,7 +141,7 @@ def main():
                     if result.sources:
                         print(f"(Sources: {', '.join(result.sources)})")
 
-                except (EOFError, KeyboardInterrupt):
+                except KeyboardInterrupt:
                     break
 
             print("\nGoodbye!")
@@ -149,8 +157,10 @@ def main():
             print("Install with: pip install customtkinter")
             print("\nUse --cli for command line mode or --api for server mode")
             sys.exit(1)
-        except Exception as e:
-            logging.getLogger(__name__).critical("Unhandled exception during GUI launch", exc_info=True)
+        except Exception:
+            logging.getLogger(__name__).critical(
+                "Unhandled exception during GUI launch", exc_info=True
+            )
             sys.exit(1)
 
 
