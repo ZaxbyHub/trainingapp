@@ -62,14 +62,20 @@ transcribes it with faster-whisper (defaults: model `distil-large-v3`,
 compute type `int8`, language `en`), and writes one
 `<objectId>_transcripts.js` per media OBJECT id — the same byte format and
 id space as native sidecars, so the extractor reads ASR output through its
-unchanged decode path. The cache is keyed by CONTENT —
-`CACHE_FORMAT_VERSION | sha256(media bytes) | model | compute_type`
-(`packtool/storyline/transcribe.py` `cache_composite`) — never by
-filename, because publish filenames churn across re-exports; a re-run
-over unchanged media is all cache hits. The ASR language is not part of
-the key (the documented command uses the fixed default `en`), so a
-transcription with a different `--language` needs a fresh cache dir. The JSON report is written on every path (including fatal
-errors) and the exit code is non-zero when any failure is recorded.
+unchanged decode path.
+
+You can reuse a single cache directory for multiple languages. The
+`cache_composite` helper in `packtool/storyline/transcribe.py` combines
+`CACHE_FORMAT_VERSION | sha256(media bytes) | model | compute_type | language`.
+Unchanged bytes with the same settings can reuse cached cues even if the
+publish filenames change. The first run with a new `--language` transcribes
+that variant. Switching back reuses the earlier transcript.
+
+Version 2 adds language to the key. Each variant must be transcribed once
+after upgrading from version 1. You can keep the old files.
+
+The tool writes a JSON report even on fatal errors and returns a nonzero
+exit code if any item fails.
 `faster_whisper` is imported lazily, so `python
 packtool/storyline/transcribe.py --help` works on machines without it.
 
