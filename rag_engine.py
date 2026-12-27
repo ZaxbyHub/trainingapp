@@ -991,6 +991,8 @@ class RAGEngine:
 
 
 if __name__ == "__main__":
+    from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
+
     engine = RAGEngine()
 
     if len(sys.argv) > 1:
@@ -1005,13 +1007,29 @@ if __name__ == "__main__":
     print("\nEngine stats:")
     print(json.dumps(engine.get_stats(), indent=2))
 
-    if engine.llm:
-        while True:
+    while True:
+        try:
             question = input("\nAsk a question (or 'quit'): ").strip()
-            if question.lower() in ["quit", "exit", "q"]:
-                break
+        except (EOFError, KeyboardInterrupt):
+            break
 
+        if question.lower() in ["quit", "exit", "q"]:
+            break
+        if not question:
+            continue
+
+        if classify_topic(question).out_of_scope:
+            print(f"\nAnswer: {SAFETY_REFUSAL_TEXT}")
+            continue
+
+        try:
             result = engine.query(question)
-            print(f"\nAnswer: {result.answer}")
-            print(f"Sources: {result.sources}")
-            print(f"Time: {result.inference_time:.2f}s")
+        except RuntimeError as error:
+            if engine.llm is not None or engine.llm_init_error is None:
+                raise
+            print(error, file=sys.stderr)
+            raise SystemExit(1) from None
+
+        print(f"\nAnswer: {result.answer}")
+        print(f"Sources: {result.sources}")
+        print(f"Time: {result.inference_time:.2f}s")

@@ -89,13 +89,21 @@ def main():
     elif args.cli or args.ingest or args.query:
         # CLI mode - use engine_factory for consistent initialization
         from engine_factory import create_engine_from_env
-        
-        engine = create_engine_from_env()
+        from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
 
+        engine = None
         if args.ingest:
+            engine = create_engine_from_env()
             print(f"\nIngesting documents from: {args.ingest}")
             stats = engine.ingest_directory(args.ingest)
             print(f"\nResult: {stats}")
+
+        if args.query and classify_topic(args.query).out_of_scope:
+            print(SAFETY_REFUSAL_TEXT)
+            return
+
+        if engine is None:
+            engine = create_engine_from_env()
 
         if args.query:
             result = engine.query(args.query)
@@ -116,12 +124,16 @@ def main():
                     if not question:
                         continue
 
+                    if classify_topic(question).out_of_scope:
+                        print(f"\nAssistant: {SAFETY_REFUSAL_TEXT}")
+                        continue
+
                     result = engine.query(question)
                     print(f"\nAssistant: {result.answer}")
                     if result.sources:
                         print(f"(Sources: {', '.join(result.sources)})")
 
-                except KeyboardInterrupt:
+                except (EOFError, KeyboardInterrupt):
                     break
 
             print("\nGoodbye!")
