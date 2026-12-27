@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from inspect import getattr_static
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
@@ -1195,8 +1196,12 @@ class VectorStore:
                 registry entry here).
 
         Raises:
-            ValueError: If a chunk_id already exists and on_conflict is
-                "error" (the default), or if on_conflict is not a known mode.
+            ValueError: For invalid chunk data, a stored ID conflict in "error"
+                mode, or an unknown mode with a conflict. Replacement also
+                rejects duplicate IDs or a batch above the client limit before
+                deleting existing chunks.
+            PendingDocumentDeleteError: If a pending deletion blocks a pack
+                chunk or leaves no chunks eligible for ingestion.
         """
         if not chunks_with_vectors:
             return
@@ -1282,33 +1287,65 @@ class VectorStore:
             if not ids:
                 return
 
-            # Batch existence check BEFORE any writes
+            # Bound the lookup as in add_chunks, keeping the write columns aligned.
+            unique_ids = list(dict.fromkeys(ids))
             all_existing_ids = set()
-            try:
-                existing = self.collection.get(ids=ids)
-                all_existing_ids = set(existing["ids"]) if existing["ids"] else set()
-            except Exception as e:
-                logger.warning("Could not check for existing IDs in batch: %s", e)
-            if all_existing_ids and on_conflict == "replace":
-                # Replace mode (issue #69): delete-then-insert for the
-                # colliding ids, keeping BM25 consistent via the removed
-                # chunks' doc_id metadata.
-                removed_metadatas: List[Any] = []
+            for slice_start in range(0, len(unique_ids), _DEDUP_QUERY_SLICE):
+                slice_ids = unique_ids[slice_start : slice_start + _DEDUP_QUERY_SLICE]
                 try:
-                    removed = self.collection.get(
-                        ids=sorted(all_existing_ids), include=["metadatas"]
-                    )
-                    removed_metadatas = removed.get("metadatas") or []
+                    existing = self.collection.get(ids=slice_ids)
+                    all_existing_ids.update(existing["ids"] or [])
                 except Exception as e:
                     logger.warning(
-                        "Could not fetch metadata for replaced chunk ids: %s", e
+                        "Could not check for existing IDs in slice, "
+                        "proceeding without dedup for that slice: %s",
+                        e,
                     )
+
+            if all_existing_ids and on_conflict == "replace":
+                # A sliced lookup can succeed for a batch Chroma would reject
+                # on add. Check the complete incoming payload before deleting.
+                if len(unique_ids) != len(ids):
+                    raise ValueError("Duplicate chunk IDs in replacement batch")
+
+                client = getattr(self, "client", None)
+                # Distinguish an absent limit from an error reading the property.
+                if getattr_static(client, "max_batch_size", None) is not None:
+                    max_batch_size = client.max_batch_size
+                    if (
+                        isinstance(max_batch_size, int)
+                        and not isinstance(max_batch_size, bool)
+                        and 0 < max_batch_size < len(ids)
+                    ):
+                        raise ValueError(
+                            f"Batch size {len(ids)} exceeds maximum batch size "
+                            f"{max_batch_size}"
+                        )
+
+                # Fetch old document IDs for the BM25 purge before deleting.
+                colliding_ids = sorted(all_existing_ids)
+                removed_metadatas: List[Any] = []
+                metadata_read_failed = False
+                for slice_start in range(0, len(colliding_ids), _DEDUP_QUERY_SLICE):
+                    slice_ids = colliding_ids[
+                        slice_start : slice_start + _DEDUP_QUERY_SLICE
+                    ]
+                    try:
+                        removed = self.collection.get(
+                            ids=slice_ids, include=["metadatas"]
+                        )
+                        removed_metadatas.extend(removed.get("metadatas") or [])
+                    except Exception as e:
+                        metadata_read_failed = True
+                        logger.warning(
+                            "Could not fetch metadata for replaced chunk ids: %s", e
+                        )
                 purged_doc_ids = {
                     meta.get("doc_id")
                     for meta in removed_metadatas
                     if isinstance(meta, dict) and meta.get("doc_id")
                 }
-                self.collection.delete(ids=sorted(all_existing_ids))
+                self.collection.delete(ids=colliding_ids)
                 if purged_doc_ids and self.bm25_index and self.bm25_index.chunks:
                     try:
                         remaining = [
@@ -1332,6 +1369,9 @@ class VectorStore:
                             e,
                         )
                         self._bm25_needs_rebuild = True
+                if metadata_read_failed:
+                    # The purge cannot account for the unknown old document IDs.
+                    self._bm25_needs_rebuild = True
                 all_existing_ids = set()
             if all_existing_ids:
                 if on_conflict != "error":
