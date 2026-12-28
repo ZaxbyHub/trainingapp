@@ -67,7 +67,17 @@ for ($attempt = 1; $attempt -le 4; $attempt++) {
     Write-Host "Pinned base pull attempt $attempt failed (exit $pullExit); backing off before retry"
     Start-Sleep -Seconds (30 * $attempt)
 }
+if ($pullExit -ne 0) {
+    if ($env:GITHUB_STEP_SUMMARY) {
+        try {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8 -ErrorAction Stop `
+                -Value 'Docker Hub pull failed after four attempts to download the pinned Python image.'
+        } catch {
+            Write-Warning 'Could not write the pull failure to the job summary.' -WarningAction Continue
+        }
+    }
+    throw 'Pinned base pull did not complete'
+}
 $output | ForEach-Object { Write-Host $_ }
-if ($pullExit -ne 0) { throw 'Pinned base pull did not complete' }
 if ($output -match 'Already exists|Already present|up to date') { throw 'Expected fresh base layers, found cached content' }
 if (@($output -match '^\w+: Pull complete\s*$').Count -lt 1) { throw 'Expected at least one freshly downloaded base layer' }
