@@ -76,6 +76,7 @@ if ($pullExit -ne 0) {
             Write-Warning 'Could not write the pull failure to the job summary.' -WarningAction Continue
         }
     }
+    Write-Host "Pinned base pull attempt $attempt failed (exit $pullExit)"
     throw 'Pinned base pull did not complete'
 }
 $output | ForEach-Object { Write-Host $_ }
