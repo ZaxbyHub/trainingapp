@@ -191,18 +191,6 @@ DECORATOR_ALLOWLIST = {
             "sites": 2,
         },
     },
-    "test_app_paths.py": {
-        "Required model directories not present in CI": {
-            "reason": "Required model directories not present in CI",
-            "sites": 1,
-        },
-    },
-    "test_main_gguf_path.py": {
-        "Requires model path infrastructure": {
-            "reason": "Requires model path infrastructure",
-            "sites": 1,
-        },
-    },
     "test_phase2_adversarial.py": {
         "Source behavior changed — KeyboardInterrupt not caught, URL ": {
             "reason": "Source behavior changed — KeyboardInterrupt not caught, URL ",

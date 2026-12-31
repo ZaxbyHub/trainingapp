@@ -31,15 +31,15 @@ class TestGGUFPathCLIArgument:
         args = parser.parse_args([])
         assert args.gguf_path is None
     
-    @pytest.mark.skip(reason="Requires model path infrastructure")
-    def test_argument_works_with_other_arguments(self):
-        """Test that --gguf-path works alongside other arguments."""
+    def test_removed_model_path_is_rejected_even_with_gguf_path(self, capsys):
+        """A valid GGUF flag does not make the removed OpenVINO flag valid."""
         parser = create_parser()
         test_gguf_path = "/path/to/model.gguf"
         test_model_path = "/path/to/openvino/model"
-        args = parser.parse_args(['--gguf-path', test_gguf_path, '--model-path', test_model_path])
-        assert args.gguf_path == test_gguf_path
-        assert args.model_path == test_model_path
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(['--gguf-path', test_gguf_path, '--model-path', test_model_path])
+        assert exc.value.code == 2
+        assert "unrecognized arguments: --model-path" in capsys.readouterr().err
 
 
 if __name__ == "__main__":

@@ -251,9 +251,8 @@ class TestGetBundledModelPath:
         assert result is not None
         assert result.name == "phi3-mini-int4.gguf"
 
-    @pytest.mark.skip(reason="Required model directories not present in CI")
-    def test_falls_back_to_phi35_model(self, monkeypatch, tmp_path):
-        """Returns phi3.5 model when both default and phi3-mini are absent."""
+    def test_does_not_discover_removed_openvino_model(self, monkeypatch, tmp_path):
+        """The removed OpenVINO model is not a bundled GGUF candidate."""
         models_dir = tmp_path / "models"
         models_dir.mkdir()
         phi35_file = models_dir / "phi3.5-mini-instruct-int4-cw-ov"
@@ -263,8 +262,7 @@ class TestGetBundledModelPath:
         monkeypatch.setattr(app_paths, '__file__', str(tmp_path / "app_paths.py"))
 
         result = app_paths.get_bundled_model_path()
-        assert result is not None
-        assert result.name == "phi3.5-mini-instruct-int4-cw-ov"
+        assert result is None
 
     def test_falls_back_to_test_model(self, monkeypatch, tmp_path):
         """Returns test_model.gguf when all higher-priority models are absent."""
