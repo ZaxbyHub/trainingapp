@@ -213,7 +213,7 @@ import ts from 'typescript';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { app, ipcMain, BrowserWindow } from 'electron';
+import { app, ipcMain, session, BrowserWindow } from 'electron';
 import * as electronModule from 'electron';
 import { LlamaEngine } from '../../main/backend/inference/llama-engine.js';
 import { nativeDepsIt } from './fixtures/native-deps-gate.js';
@@ -1342,6 +1342,8 @@ describe('audit-outbox-custody-routes (rev 17 — plan Part 4 v27): request-thre
         BrowserWindow.getAllWindows().length > 0 &&
         (BrowserWindow.getAllWindows()[0]!.webContents.on as ReturnType<typeof vi.fn>).mock.calls.some((c) => c[0] === 'destroyed'), 8000);
       expect(settled, 'the ACTUAL shipped whenReady callback registered the audit custody IPC surface and created the main window (the subscribe registration follows the host start, the destroyed registration follows createMainWindow — the callback\'s last work)').toBe(true);
+      const flushed = await boundedPoll(() => (session.defaultSession.flushStorageData as ReturnType<typeof vi.fn>).mock.calls.length > 0, 8000);
+      expect(flushed, 'bootstrap started the periodic storage flush on the default session').toBe(true);
       const handleCalls = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls as Array<[string, unknown]>;
       const onCalls = (ipcMain.on as ReturnType<typeof vi.fn>).mock.calls as Array<[string, unknown]>;
       const subscribe = handleCalls.filter((c) => c[0] === 'desktop:audit:subscribe').at(-1)![1] as (event: unknown, prefix: unknown, sender: unknown, expectedEpoch: unknown) => Promise<unknown>;

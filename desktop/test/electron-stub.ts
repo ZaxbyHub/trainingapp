@@ -168,6 +168,7 @@ export const session = {
   defaultSession: {
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
+    flushStorageData: vi.fn(),
   },
 };
 
@@ -257,6 +258,7 @@ export function __resetElectronStub(): void {
   utilityProcess.fork.mockImplementation(defaultFork);
   session.defaultSession.setPermissionRequestHandler.mockReset();
   session.defaultSession.setPermissionCheckHandler.mockReset();
+  session.defaultSession.flushStorageData.mockClear();
   dialog.showErrorBox.mockClear();
   dialog.showMessageBox.mockReset();
   dialog.showMessageBox.mockResolvedValue({ response: 0, checkboxChecked: false });
