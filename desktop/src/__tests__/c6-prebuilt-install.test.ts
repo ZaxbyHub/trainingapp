@@ -809,4 +809,72 @@ describe('c6 PackManager prebuilt-index install (issue #73 AC2)', () => {
       expect(activeB.active).toBe(1);
     },
   );
+
+  // Issue #494: chunks_fts.chunk_id is UNINDEXED, so a statement that filters
+  // on it scans the whole table. One scan for each chunk or document made pack
+  // changes quadratic. Statements are counted; time is not measured.
+  itReal('install, upgrade and removal scan chunks_fts a fixed number of times', { timeout: 60_000 }, async () => {
+    const { openStore, PackManager, HashEmbedder } = await loadModules();
+    const packV1 = await buildAndUnpackPack('c6-fts', '1.0.0');
+    const packV2 = await buildAndUnpackPack('c6-fts', '1.1.0');
+    const root = makeTempDir('c6-ws-');
+    const store = openStore({ dbPath: path.join(root, 'store.db'), dims: 384 });
+    openStores.push(store);
+    const db = store.db as unknown as SqlDb;
+    const prepare = db.prepare.bind(db);
+    let scans = 0;
+    let rowidDeletes = 0;
+    db.prepare = (sql: string) => {
+      if (sql === 'DELETE FROM chunks_fts WHERE rowid = ?') rowidDeletes += 1;
+      else if (sql.includes('chunks_fts') && !sql.startsWith('INSERT')) scans += 1;
+      return prepare(sql);
+    };
+    const manager = new PackManager({
+      store,
+      embedder: new HashEmbedder({ dims: 384 }),
+      packsRoot: path.join(root, 'packs'),
+      repoRoot: REPO_ROOT,
+      packsSecurity: { embeddingModelId: 'hash' },
+    });
+    const ftsRows = (): Array<{ chunk_id: string; text: string }> =>
+      prepare('SELECT chunk_id, text FROM chunks_fts ORDER BY chunk_id').all() as Array<{
+        chunk_id: string;
+        text: string;
+      }>;
+
+    await manager.install(packV1);
+    const chunkIds = (prepare('SELECT id FROM chunks ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
+    const installed = ftsRows();
+    expect(chunkIds.length).toBeGreaterThan(1);
+    expect(installed.map((r) => r.chunk_id)).toEqual(chunkIds);
+    expect({ scans, rowidDeletes }).toEqual({ scans: 1, rowidDeletes: 0 });
+
+    // Upgrade with unchanged documents: each live row is replaced by rowid.
+    scans = 0;
+    await manager.install(packV2);
+    expect({ scans, rowidDeletes }).toEqual({ scans: 2, rowidDeletes: chunkIds.length });
+    expect(ftsRows()).toEqual(installed);
+
+    // Rollback: one scan for the deactivation and one for the write.
+    scans = 0;
+    rowidDeletes = 0;
+    await manager.rollback('c6-fts', '1.0.0');
+    expect({ scans, rowidDeletes }).toEqual({ scans: 2, rowidDeletes: chunkIds.length });
+    expect(ftsRows()).toEqual(installed);
+
+    // Removal: one scan, although the pack has more than one document.
+    scans = 0;
+    rowidDeletes = 0;
+    expect((prepare('SELECT COUNT(*) AS n FROM docs').get() as { n: number }).n).toBeGreaterThan(1);
+    await manager.remove('c6-fts');
+    expect({ scans, rowidDeletes }).toEqual({ scans: 1, rowidDeletes: chunkIds.length });
+    expect(ftsRows()).toEqual([]);
+
+    // Duplicate leftovers for an incoming chunk are replaced, not kept.
+    const leftover = prepare('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)');
+    leftover.run(chunkIds[0], 'stale leftover');
+    leftover.run(chunkIds[0], 'stale leftover');
+    await manager.install(packV1);
+    expect(ftsRows()).toEqual(installed);
+  });
 });

@@ -222,10 +222,13 @@ interface ChunkPayload {
 
 /** Structural subset of better-sqlite3's statement API this module uses. */
 interface Statement {
-  run(...params: unknown[]): { changes: number | bigint };
+  run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
 }
+
+/** chunk id -> rowids of its chunks_fts rows. */
+type FtsRowids = Map<string, Array<number | bigint>>;
 
 // --- identity helpers (byte-match twins of ingest/pipeline.ts and
 // pack_manager.py:89-107; pinned by the cross-backend parity test) ---
@@ -760,11 +763,12 @@ export class PackManager {
         // incoming inserts; the delete-then-insert below dedupes). #278: the
         // deletion releases only the OUTGOING pack's claim — a doc another pack
         // or the user still claims keeps its content and is NOT "replaced".
+        const ftsRowids: FtsRowids = outgoingDocs.length > 0 ? this.liveFtsRowidsLocked() : new Map();
         for (const { row, docs } of outgoingDocs) {
           for (const [relPath, info] of Object.entries(docs)) {
             const incoming = manifest.docs.find((entry) => entry.path === relPath);
             if (incoming === undefined || incoming.sha256 !== info.doc_sha256) {
-              const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+              const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`, ftsRowids);
               if (outcome === 'deleted') {
                 replacedDocIds.push(info.doc_id);
               } else if (outcome === 'kept-for-claimant') {
@@ -1034,10 +1038,11 @@ export class PackManager {
       for (const { row } of docMaps) {
         this.stmt('UPDATE packs SET active = 0 WHERE id = ? AND version = ?').run(row.id, row.version);
       }
+      const ftsRowids = this.liveFtsRowidsLocked();
       for (const { row, docs } of docMaps) {
         for (const info of Object.values(docs)) {
           if (!remainingActiveDocIds.has(info.doc_id)) {
-            this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+            this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`, ftsRowids);
           }
         }
       }
@@ -1475,6 +1480,7 @@ export class PackManager {
   private deleteDocumentLocked(
     docId: string,
     claimant: string,
+    ftsRowids: FtsRowids,
   ): 'deleted' | 'kept-for-claimant' | 'nothing-live' {
     this.stmt('DELETE FROM doc_claims WHERE doc_id = ? AND claimant = ?').run(docId, claimant);
     const remaining = this.stmt('SELECT COUNT(*) AS n FROM doc_claims WHERE doc_id = ?').get(docId) as
@@ -1490,7 +1496,7 @@ export class PackManager {
     if (chunkIds.length === 0 && docsRow === undefined) return 'nothing-live';
     for (const chunkId of chunkIds) {
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunkId);
+      this.deleteFtsRowsLocked(ftsRowids, chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunkId);
     }
     this.stmt('DELETE FROM chunks WHERE doc_id = ?').run(docId);
@@ -1633,6 +1639,40 @@ export class PackManager {
     return storeDocIdBySha;
   }
 
+  /** Rowids of the live fts rows for each chunk id. chunks_fts.chunk_id is
+   * UNINDEXED, so each DELETE by chunk_id scans the whole table and a pack
+   * change becomes quadratic. Read the rowids once for each transaction step
+   * and delete by rowid. fts5 permits duplicate chunk ids, thus the array. */
+  private liveFtsRowidsLocked(): FtsRowids {
+    const rowids: FtsRowids = new Map();
+    const rows = this.stmt('SELECT rowid AS rowid, chunk_id FROM chunks_fts').all() as Array<{
+      rowid: number | bigint;
+      chunk_id: string;
+    }>;
+    for (const row of rows) {
+      const known = rowids.get(row.chunk_id);
+      if (known === undefined) rowids.set(row.chunk_id, [row.rowid]);
+      else known.push(row.rowid);
+    }
+    return rowids;
+  }
+
+  private deleteFtsRowsLocked(ftsRowids: FtsRowids, chunkId: string): void {
+    for (const rowid of ftsRowids.get(chunkId) ?? []) {
+      this.stmt('DELETE FROM chunks_fts WHERE rowid = ?').run(rowid);
+    }
+    ftsRowids.delete(chunkId);
+  }
+
+  private replaceFtsRowLocked(ftsRowids: FtsRowids, chunkId: string, text: string): void {
+    this.deleteFtsRowsLocked(ftsRowids, chunkId);
+    const inserted = this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(
+      chunkId,
+      normalizeForSearch(text),
+    );
+    ftsRowids.set(chunkId, [inserted.lastInsertRowid]);
+  }
+
   /** Write (or rewrite) a version's live chunk rows. Identity is content-hash,
    * so identical content elsewhere in the store is intentionally REPLACED by
    * the same rows (the single live copy C2's replace mode produces). fts5 has
@@ -1641,11 +1681,11 @@ export class PackManager {
    * sha-derived); chunks.doc_id binds to the SELECTED store doc id. */
   private writeLiveChunksLocked(manifest: PackManifest, chunks: ChunkPayload[], vectors: number[][]): Map<string, string> {
     const storeDocIdBySha = this.insertDocsAndClaimLocked(manifest);
+    const ftsRowids = this.liveFtsRowidsLocked();
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!;
       const docId = storeDocIdBySha.get(chunk.docId) ?? chunk.docId;
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM chunks WHERE id = ?').run(chunk.chunkId);
       this.stmt('INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, ?, ?, ?)').run(
@@ -1659,7 +1699,7 @@ export class PackManager {
         chunk.chunkId,
         JSON.stringify(vectors[i]),
       );
-      this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
+      this.replaceFtsRowLocked(ftsRowids, chunk.chunkId, chunk.text);
     }
     this.stampIncomingModelLocked(this.resolveEffectiveModelId(manifest.embedding.model_id, this.embedder.modelId));
     return storeDocIdBySha;
@@ -1683,11 +1723,11 @@ export class PackManager {
     // store/migrate.ts — so this ordering is load-bearing in both worlds).
     // Claims + store-id selection as in the rebuild path (#278, PC2-5).
     const storeDocIdBySha = this.insertDocsAndClaimLocked(manifest);
+    const ftsRowids = this.liveFtsRowidsLocked();
     for (let i = 0; i < imported.chunks.length; i += 1) {
       const chunk = imported.chunks[i]!;
       const docId = storeDocIdBySha.get(chunk.docId) ?? chunk.docId;
       this.stmt('DELETE FROM embeddings WHERE chunk_id = ?').run(chunk.chunkId);
-      this.stmt('DELETE FROM chunks_fts WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM links WHERE chunk_id = ?').run(chunk.chunkId);
       this.stmt('DELETE FROM chunks WHERE id = ?').run(chunk.chunkId);
       this.stmt('INSERT INTO chunks (id, doc_id, chunk_index, text, content_hash) VALUES (?, ?, ?, ?, ?)').run(
@@ -1701,7 +1741,7 @@ export class PackManager {
         chunk.chunkId,
         JSON.stringify(imported.vectors[i]),
       );
-      this.stmt('INSERT INTO chunks_fts (chunk_id, text) VALUES (?, ?)').run(chunk.chunkId, normalizeForSearch(chunk.text));
+      this.replaceFtsRowLocked(ftsRowids, chunk.chunkId, chunk.text);
     }
     // Only links validated as belonging to this imported pack are authoritative.
     for (const link of imported.links) {
@@ -1971,8 +2011,9 @@ export class PackManager {
    * row and managed files stay (C2 _deactivate contract, #278 claimant-aware:
    * a doc another pack or the user still claims keeps its content). */
   private deactivateLocked(row: PacksRow): void {
+    const ftsRowids = this.liveFtsRowidsLocked();
     for (const info of Object.values(this.docsMapForRow(row))) {
-      const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`);
+      const outcome = this.deleteDocumentLocked(info.doc_id, `pack:${row.id}`, ftsRowids);
       if (outcome === 'deleted') continue;
       // Deactivate proceeds: the content is either kept for another claimant
       // (#278) or nothing was live — the next reactivation of this version
