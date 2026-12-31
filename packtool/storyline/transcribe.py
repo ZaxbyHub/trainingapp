@@ -15,9 +15,9 @@ Usage:
         [--cpu-threads N]
 
 Media identity: the cache is keyed by CONTENT (sha256 of the media bytes) plus
-the ASR parameters (format version, model, compute type) — never by filename
-(publish filenames embed sample-rate/index metadata that churns across
-re-publishes). Transcript OUTPUT is keyed by the media OBJECT id — the same
+the ASR parameters (format version, model, compute type, language). Publish
+filenames can churn across re-publishes while the media bytes stay the same.
+Transcript OUTPUT is keyed by the media OBJECT id — the same
 id space native `story_content/<id>_transcripts.js` sidecars use (issue #77
 localization H7) — so re-publishes whose filenames churn still resolve.
 
@@ -52,7 +52,7 @@ MODEL_ALIASES = {
     "medium.en": "Systran/faster-whisper-medium.en",
 }
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 TRANSCRIPT_SUFFIX = "_transcripts.js"
 _MEDIA_EXTS = (".mp3", ".mp4")
 
@@ -238,25 +238,38 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def cache_composite(media_sha256: str, model_id: str, compute_type: str) -> str:
-    return f"{CACHE_FORMAT_VERSION}|{media_sha256}|{model_id}|{compute_type}"
+def cache_composite(
+    media_sha256: str,
+    model_id: str,
+    compute_type: str,
+    language: str = DEFAULT_LANGUAGE,
+) -> str:
+    return f"{CACHE_FORMAT_VERSION}|{media_sha256}|{model_id}|{compute_type}|{language}"
 
 
 def cache_entry_path(
-    cache_dir: str, media_sha256: str, model_id: str, compute_type: str
+    cache_dir: str,
+    media_sha256: str,
+    model_id: str,
+    compute_type: str,
+    language: str = DEFAULT_LANGUAGE,
 ) -> str:
-    composite = cache_composite(media_sha256, model_id, compute_type)
+    composite = cache_composite(media_sha256, model_id, compute_type, language)
     key_hash = hashlib.sha256(composite.encode("utf-8")).hexdigest()
     return os.path.join(cache_dir, "transcripts", media_sha256[:12], key_hash + ".json")
 
 
 def load_cues(
-    cache_dir: str, media_sha256: str, model_id: str, compute_type: str
+    cache_dir: str,
+    media_sha256: str,
+    model_id: str,
+    compute_type: str,
+    language: str = DEFAULT_LANGUAGE,
 ) -> Optional[dict]:
     """Return the cached payload, or None on a miss. A stored entry whose key
     components do not match the request is treated as a MISS (guardrail:
     stale/mis-keyed entries can never be served)."""
-    path = cache_entry_path(cache_dir, media_sha256, model_id, compute_type)
+    path = cache_entry_path(cache_dir, media_sha256, model_id, compute_type, language)
     if not os.path.isfile(path):
         return None
     try:
@@ -270,6 +283,7 @@ def load_cues(
         "media_sha256": media_sha256,
         "model": model_id,
         "compute_type": compute_type,
+        "language": language,
     }
     if stored != expected:
         return None
@@ -286,14 +300,16 @@ def store_cues(
     cues: List[dict],
     duration_ms: Optional[int],
     note: Optional[str] = None,
+    language: str = DEFAULT_LANGUAGE,
 ) -> str:
-    path = cache_entry_path(cache_dir, media_sha256, model_id, compute_type)
+    path = cache_entry_path(cache_dir, media_sha256, model_id, compute_type, language)
     payload = {
         "key": {
             "format_version": CACHE_FORMAT_VERSION,
             "media_sha256": media_sha256,
             "model": model_id,
             "compute_type": compute_type,
+            "language": language,
         },
         "model_alias": _alias_of(model_id),
         "duration_ms": duration_ms,
@@ -514,7 +530,7 @@ def run_transcription(
             media_sha = sha256_file(media_path)
             entry["media_sha256"] = media_sha
 
-            cached = load_cues(cache_dir, media_sha, model_id, compute_type)
+            cached = load_cues(cache_dir, media_sha, model_id, compute_type, language)
             if cached is not None:
                 cues = cached["cues"]
                 note = cached.get("note")
@@ -535,6 +551,7 @@ def run_transcription(
                     cues,
                     result.get("duration_ms"),
                     note=note,
+                    language=language,
                 )
                 entry["status"] = "transcribed"
                 transcribed += 1

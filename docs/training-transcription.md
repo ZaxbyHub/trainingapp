@@ -54,24 +54,24 @@ voiced audio; 22 of the 37 videos are silent bumpers with no audio stream).
 
 ## Cache and invalidation rule
 
-Cache key (content-addressed, never filename-derived — publish filenames
-embed sample-rate/index metadata that churns across re-publishes):
+The cache key combines the media content and the transcription settings.
+Renaming a media file during a new publish leaves its key unchanged.
 
 ```
-composite = "<format_version>|<sha256(media bytes)>|<model id>|<compute type>"
+composite = "<format_version>|<sha256(media bytes)>|<model id>|<compute type>|<language>"
 entry     = <cache-dir>/transcripts/<sha256[:12]>/<sha256(composite)>.json
 ```
 
-The entry JSON stores the cues plus the full key components for auditability.
-On read, the stored components are compared to the request; ANY mismatch
-(different bytes, model, compute type, or format version) is treated as a
-cache MISS and the media is re-transcribed. Rules:
+Each entry stores the cues and all five key fields. The tool checks those
+fields on every read and transcribes the media again if any field differs.
 
-- Re-publish with unchanged media (same bytes) → 100% cache hits, 0 ASR calls.
-- Changed audio content under the same filename → different content hash →
-  re-transcription.
-- Model or compute-type change → different key → full re-transcription.
-- Cache format change → bump `CACHE_FORMAT_VERSION` (re-keys everything).
+- Reuse one cache directory for all languages. The default is `en`.
+- Changing the media bytes, model, compute type or `--language` selects a
+  different entry. The first request for that combination runs ASR.
+  Switching back can reuse the original cues.
+- Cache format version 2 adds language to the key. After an upgrade from
+  version 1, the first run for each combination transcribes the media
+  again. You can keep the existing cache files.
 
 ## Output contract
 
