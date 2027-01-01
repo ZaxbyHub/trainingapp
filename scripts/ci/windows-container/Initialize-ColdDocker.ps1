@@ -50,6 +50,28 @@ function Reset-ColdDockerStore {
     Write-Host 'cold_before_pull: containers=0 images=0 build_cache=0'
 }
 
+function Get-PullFailureCategory {
+    param([object[]]$PullOutput)
+
+    # Only fixed labels may leave this function. A response can contain credentials.
+    $text = ($PullOutput -join "`n").ToLowerInvariant()
+    $patterns = [ordered]@{
+        'disk-full' = @('no space left on device', 'not enough space on the disk', 'disk full')
+        'rate-limit' = @('too many requests', 'toomanyrequests', 'rate limit')
+        'network' = @(
+            'i/o timeout', 'tls handshake timeout', 'connection reset', 'connection refused',
+            'no such host', 'network is unreachable', 'context deadline exceeded'
+        )
+        'registry-auth' = @('unauthorized', 'authentication required', 'pull access denied')
+    }
+    foreach ($category in $patterns.Keys) {
+        foreach ($phrase in $patterns[$category]) {
+            if ($text.Contains($phrase)) { return $category }
+        }
+    }
+    return 'unknown'
+}
+
 # The same pinned manifest has intermittently returned 401. Logout is
 # best effort. Every retry must independently prove a cold store.
 for ($attempt = 1; $attempt -le 4; $attempt++) {
@@ -68,15 +90,17 @@ for ($attempt = 1; $attempt -le 4; $attempt++) {
     Start-Sleep -Seconds (30 * $attempt)
 }
 if ($pullExit -ne 0) {
+    $category = Get-PullFailureCategory -PullOutput $output
     if ($env:GITHUB_STEP_SUMMARY) {
         try {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8 -ErrorAction Stop `
-                -Value 'Docker Hub pull failed after four attempts to download the pinned Python image.'
+                -Value "Pull of the pinned Docker Hub Python image failed after $attempt attempts ($category)."
         } catch {
             Write-Warning 'Could not write the pull failure to the job summary.' -WarningAction Continue
         }
     }
     Write-Host "Pinned base pull attempt $attempt failed (exit $pullExit)"
+    Write-Host "Pull failure category: $category"
     throw 'Pinned base pull did not complete'
 }
 $output | ForEach-Object { Write-Host $_ }
