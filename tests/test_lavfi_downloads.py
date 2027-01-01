@@ -104,6 +104,24 @@ def _closed(errors):
     assert all(error.fp is not None and error.fp.closed for error in errors)
 
 
+def test_verified_primary_has_no_alternate_notice(monkeypatch, tmp_path, capsys):
+    urls = _urls()
+    calls = []
+
+    def open_url(request, timeout):
+        url = _url(request)
+        calls.append((url, timeout))
+        return io.BytesIO(_bytes(url))
+
+    build, downloads = _setup(monkeypatch, tmp_path, urls, open_url)
+    build.inputs(None)
+    assert calls == [(url, 90) for url in urls]
+    for url in urls:
+        assert (downloads / _name(url)).read_bytes() == _bytes(url)
+    out, err = capsys.readouterr()
+    assert "alternate" not in (out + err).lower(), "primary reported as alternate"
+
+
 def test_locked_row_order_and_verified_alternates(monkeypatch, tmp_path, capsys):
     urls = _urls()
     calls, errors, responses = [], [], []
