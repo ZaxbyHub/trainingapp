@@ -10,10 +10,10 @@ Usage:
     python main.py --ingest DIR # Ingest documents from directory
 """
 
-import os
-import sys
 import argparse
 import logging
+import os
+import sys
 
 
 def create_parser():
@@ -55,7 +55,10 @@ def create_parser():
 
 def main():
     # Set up file logging for PyInstaller frozen mode (console=False swallows stdout)
-    log_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Document Q&A Assistant")
+    log_dir = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+        "Document Q&A Assistant",
+    )
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, "app.log")
     logging.basicConfig(
@@ -88,14 +91,23 @@ def main():
 
     elif args.cli or args.ingest or args.query:
         # CLI mode - use engine_factory for consistent initialization
+        from cli_safety import should_refuse
         from engine_factory import create_engine_from_env
-        
-        engine = create_engine_from_env()
+        from safety_classifier import SAFETY_REFUSAL_TEXT
 
+        engine = None
         if args.ingest:
+            engine = create_engine_from_env()
             print(f"\nIngesting documents from: {args.ingest}")
             stats = engine.ingest_directory(args.ingest)
             print(f"\nResult: {stats}")
+
+        if args.query and should_refuse(args.query):
+            print(SAFETY_REFUSAL_TEXT)
+            return
+
+        if engine is None:
+            engine = create_engine_from_env()
 
         if args.query:
             result = engine.query(args.query)
@@ -110,10 +122,19 @@ def main():
 
             while True:
                 try:
-                    question = input("\nYou: ").strip()
+                    raw_question = input("\nYou: ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+
+                try:
+                    question = raw_question.strip()
                     if question.lower() in ["quit", "exit", "q"]:
                         break
                     if not question:
+                        continue
+
+                    if should_refuse(question):
+                        print(f"\nAssistant: {SAFETY_REFUSAL_TEXT}")
                         continue
 
                     result = engine.query(question)
@@ -137,8 +158,10 @@ def main():
             print("Install with: pip install customtkinter")
             print("\nUse --cli for command line mode or --api for server mode")
             sys.exit(1)
-        except Exception as e:
-            logging.getLogger(__name__).critical("Unhandled exception during GUI launch", exc_info=True)
+        except Exception:
+            logging.getLogger(__name__).critical(
+                "Unhandled exception during GUI launch", exc_info=True
+            )
             sys.exit(1)
 
 
