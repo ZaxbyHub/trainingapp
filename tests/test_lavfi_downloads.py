@@ -87,6 +87,7 @@ def _safe(error, name, route, status, capsys):
     assert re.search(rf"\b{status}\b", str(error))
     assert error.__cause__ is None and error.__suppress_context__
     out, err = capsys.readouterr()
+    assert "verified alternate" not in out + err
     report = "".join(traceback.format_exception(error)) + out + err
     for secret in (
         ARCHIVE,
@@ -245,6 +246,8 @@ def test_corrupt_alternate_has_no_success_notice(monkeypatch, tmp_path, capsys):
         ("host", 403, None, "primary", 403),
         ("path", 403, None, "primary", 403),
         ("suffix", 403, None, "primary", 403),
+        ("query", 403, None, "primary", 403),
+        ("fragment", 403, None, "primary", 403),
         ("deb", 429, None, "primary", 429),
         ("deb", 403, 404, "alternate", 404),
     ],
@@ -261,6 +264,9 @@ def test_terminal_http_errors(
         "host": package.replace(ARCHIVE, ARCHIVE + ".invalid"),
         "path": package.replace("/pool/", "/pool-other/"),
         "suffix": package + ".txt",
+        # Keep the raw suffix eligible so only the delimiter excludes each URL.
+        "query": package + "?temporary_key=copy.deb",
+        "fragment": package + "#temporary_key.deb",
     }[kind]
     errors, calls = [], []
 
@@ -268,6 +274,8 @@ def test_terminal_http_errors(
         requested = _url(request)
         calls.append((requested, timeout))
         code = alternate if requested == _alt(url) else primary
+        if code is None:
+            pytest.fail("unexpected alternate request")
         raise _http(code, errors)
 
     build, downloads = _setup(monkeypatch, tmp_path, [url], open_url)
@@ -301,6 +309,70 @@ def test_alternate_failure_is_hidden(monkeypatch, tmp_path, error_type, capsys):
     _safe(caught.value, _name(url), "alternate", 403, capsys)
     assert calls == [(url, 90), (_alt(url), 90)]
     assert list(downloads.iterdir()) == []
+    _closed(errors)
+
+
+def _alternate_download(monkeypatch, tmp_path, response):
+    url = next(row for row in _urls() if _deb(row))
+    calls, errors = [], []
+
+    def open_url(request, timeout):
+        requested = _url(request)
+        calls.append((requested, timeout))
+        if requested == url:
+            raise _http(403, errors)
+        return response
+
+    build, _ = _setup(monkeypatch, tmp_path, [url], open_url)
+    return build, url, calls, errors
+
+
+def test_interrupted_alternate_read_stops_build(monkeypatch, tmp_path, capsys):
+    class Interrupted(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError(PRIVATE)
+            return super().read(size)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("incomplete download reached verification or extraction")
+
+    response = Interrupted(b"partial")
+    build, url, calls, errors = _alternate_download(monkeypatch, tmp_path, response)
+    monkeypatch.setattr(sys, "argv", ["build.py", "build"])
+    monkeypatch.setattr(build, "verify", unexpected)
+    monkeypatch.setattr(build, "compile_device", unexpected)
+    with pytest.raises(RuntimeError) as caught:
+        build.main()
+    _safe(caught.value, _name(url), "alternate", 403, capsys)
+    assert calls == [(url, 90), (_alt(url), 90)]
+    assert response.closed
+    _closed(errors)
+
+
+@pytest.mark.parametrize("operation", ["open", "write"])
+def test_alternate_destination_error_is_unchanged(operation, monkeypatch, tmp_path):
+    failure = OSError("synthetic disk error")
+    response = io.BytesIO(b"partial")
+    build, url, calls, errors = _alternate_download(monkeypatch, tmp_path, response)
+    original = Path.open
+
+    class BrokenDestination(io.BytesIO):
+        def write(self, data):
+            raise failure
+
+    def open_path(path, mode="r", *args, **kwargs):
+        if mode != "xb":
+            return original(path, mode, *args, **kwargs)
+        if operation == "open":
+            raise failure
+        return BrokenDestination()
+
+    monkeypatch.setattr(Path, "open", open_path)
+    with pytest.raises(OSError) as caught:
+        build.inputs(None)
+    assert caught.value is failure and response.closed
+    assert calls == [(url, 90), (_alt(url), 90)]
     _closed(errors)
 
 

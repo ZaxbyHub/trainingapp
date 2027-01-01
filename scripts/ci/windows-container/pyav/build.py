@@ -72,6 +72,15 @@ def _open_locked_input(url, basename):
         raise RuntimeError(f"{basename}: alternate failed after HTTP 403") from None
 
 
+def _read_alternate(response, basename):
+    try:
+        return response.read(64 * 1024)
+    except Exception:
+        raise RuntimeError(
+            f"{basename}: alternate read failed after HTTP 403"
+        ) from None
+
+
 def inputs(version):
     for line in (HERE / "sources.lock").read_text().splitlines():
         digest, url = line.split()
@@ -80,7 +89,11 @@ def inputs(version):
             continue
         response, used_alternate = _open_locked_input(url, path.name)
         with response, path.open("xb") as out:
-            shutil.copyfileobj(response, out)
+            if used_alternate:
+                while chunk := _read_alternate(response, path.name):
+                    out.write(chunk)
+            else:
+                shutil.copyfileobj(response, out)
         verify(path, digest)
         if used_alternate:
             print(f"{path.name}: verified alternate after HTTP 403")
