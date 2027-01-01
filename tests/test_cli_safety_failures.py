@@ -1,6 +1,7 @@
 """Failure regressions for terminal queries and lazy model initialization."""
 
 import builtins
+import json
 import logging
 import os
 import runpy
@@ -10,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from safety_classifier import SAFETY_REFUSAL_TEXT
-from tests.test_cli_safety_gate import CLINICAL, ROOT, STUDY, _repl_stubs
+from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
+from tests.test_cli_safety_gate import CLINICAL, ROOT, STUDY, _repl_stubs, _run
 
 pytestmark = pytest.mark.unit
 
@@ -109,3 +110,53 @@ def test_repl_propagates_unrelated_runtime_error(
     engine.query.assert_called_once_with(STUDY)
     assert read.call_count == 1
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("mode", ["single", "interactive", "repl_lazy"])
+def test_terminal_audit_contains_only_refusal_metadata(
+    mode, monkeypatch, capsys, caplog, tmp_path
+):
+    marker = "[trainingapp-audit] "
+    with caplog.at_level(logging.INFO, logger="cli_safety"):
+        _run(mode, [STUDY], monkeypatch, capsys, tmp_path)
+        assert marker not in caplog.text
+        _run(mode, [CLINICAL], monkeypatch, capsys, tmp_path)
+
+    records = [r for r in caplog.records if r.getMessage().startswith(marker)]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert json.loads(records[0].getMessage().removeprefix(marker)) == {
+        "event": "clinical_refusal",
+        "category": "clinical",
+        "matchedRules": list(classify_topic(CLINICAL).matched_rules),
+    }
+    assert CLINICAL not in caplog.text
+    assert STUDY not in caplog.text
+
+
+def test_refused_query_skips_engine_creation(monkeypatch, tmp_path):
+    factory = Mock(side_effect=AssertionError("refused query started the engine"))
+    stubs = {"engine_factory": SimpleNamespace(create_engine_from_env=factory)}
+    monkeypatch.setattr(os, "environ", dict(os.environ, LOCALAPPDATA=str(tmp_path)))
+    monkeypatch.setattr(logging, "basicConfig", lambda **kwargs: None)
+
+    _run_script("main.py", ["--query", CLINICAL], vars(builtins), stubs, monkeypatch)
+
+    factory.assert_not_called()
+
+
+def test_standalone_ctrl_c_during_generation_exits_cleanly(monkeypatch):
+    engine = SimpleNamespace(
+        llm=object(),
+        llm_init_error=None,
+        get_stats=lambda: {},
+        query=Mock(side_effect=KeyboardInterrupt()),
+    )
+    read = Mock(side_effect=[STUDY])
+    try:
+        _run_repl(engine, read, monkeypatch)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C during a query escaped the standalone loop")
+
+    engine.query.assert_called_once_with(STUDY)
+    assert read.call_count == 1

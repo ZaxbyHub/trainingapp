@@ -428,9 +428,7 @@ class RAGEngine:
             stats["partial"] = bool(successful_sources)
             stats["blocked_doc_ids"] = sorted(blocked_doc_ids)
             outcome = (
-                "Partially ingested"
-                if successful_sources
-                else "No documents ingested"
+                "Partially ingested" if successful_sources else "No documents ingested"
             )
             stats["message"] = (
                 f"{outcome}; pending deletion blocked document identities: "
@@ -555,8 +553,10 @@ class RAGEngine:
             )
 
         # A pin is an explicit evidence request, including short slide prompts.
-        if not pinned_evidence and len(words) <= 3 and any(
-            keyword in question.lower() for keyword in greeting_keywords
+        if (
+            not pinned_evidence
+            and len(words) <= 3
+            and any(keyword in question.lower() for keyword in greeting_keywords)
         ):
             try:
                 answer = self.llm.answer_question(
@@ -752,6 +752,7 @@ class RAGEngine:
         # list. It is bounded by the resolver and does not consume regular
         # retrieval top-k. Deduplicate chunks already found by ordinary RAG.
         if pinned_evidence:
+
             def _evidence_key(chunk):
                 doc_id = getattr(chunk, "doc_id", None)
                 chunk_index = getattr(chunk, "chunk_index", None)
@@ -774,7 +775,9 @@ class RAGEngine:
                 chunk.text for chunk, _score in final_chunks_with_scores
             )
             sources = list(
-                dict.fromkeys(chunk.source for chunk, _score in final_chunks_with_scores)
+                dict.fromkeys(
+                    chunk.source for chunk, _score in final_chunks_with_scores
+                )
             )
             chunks_retrieved = len(final_chunks_with_scores)
 
@@ -991,7 +994,8 @@ class RAGEngine:
 
 
 if __name__ == "__main__":
-    from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
+    from cli_safety import should_refuse
+    from safety_classifier import SAFETY_REFUSAL_TEXT
 
     engine = RAGEngine()
 
@@ -1018,12 +1022,14 @@ if __name__ == "__main__":
         if not question:
             continue
 
-        if classify_topic(question).out_of_scope:
+        if should_refuse(question):
             print(f"\nAnswer: {SAFETY_REFUSAL_TEXT}")
             continue
 
         try:
             result = engine.query(question)
+        except KeyboardInterrupt:
+            break
         except RuntimeError as error:
             if engine.llm is not None or engine.llm_init_error is None:
                 raise

@@ -91,8 +91,9 @@ def main():
 
     elif args.cli or args.ingest or args.query:
         # CLI mode - use engine_factory for consistent initialization
+        from cli_safety import should_refuse
         from engine_factory import create_engine_from_env
-        from safety_classifier import SAFETY_REFUSAL_TEXT, classify_topic
+        from safety_classifier import SAFETY_REFUSAL_TEXT
 
         engine = None
         if args.ingest:
@@ -101,7 +102,7 @@ def main():
             stats = engine.ingest_directory(args.ingest)
             print(f"\nResult: {stats}")
 
-        if args.query and classify_topic(args.query).out_of_scope:
+        if args.query and should_refuse(args.query):
             print(SAFETY_REFUSAL_TEXT)
             return
 
@@ -132,7 +133,7 @@ def main():
                     if not question:
                         continue
 
-                    if classify_topic(question).out_of_scope:
+                    if should_refuse(question):
                         print(f"\nAssistant: {SAFETY_REFUSAL_TEXT}")
                         continue
 
