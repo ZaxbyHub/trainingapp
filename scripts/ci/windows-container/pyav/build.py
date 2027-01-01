@@ -11,6 +11,8 @@ import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 DLL = "avdevice-62-6a083fbc7c2774f0ed607443d44f35ba.dll"
@@ -43,18 +45,45 @@ def verify(path, expected):
         raise ValueError(f"{path.name}: expected {expected}, got {actual}")
 
 
+def _open_locked_input(url, basename):
+    try:
+        return urllib.request.urlopen(url, timeout=90), False
+    except HTTPError as error:
+        status = error.code
+        error.close()
+        if (
+            status != 403
+            or not url.startswith("https://archive.ubuntu.com/ubuntu/pool/")
+            or not url.endswith(".deb")
+            or "?" in url
+            or "#" in url
+        ):
+            raise RuntimeError(f"{basename}: primary HTTP {status}") from None
+
+    mirror = url.replace("https://archive.ubuntu.com", "https://mirrors.kernel.org", 1)
+    try:
+        return urllib.request.urlopen(mirror, timeout=90), True
+    except HTTPError as error:
+        status = error.code
+        error.close()
+        raise RuntimeError(f"{basename}: alternate HTTP {status}") from None
+    except Exception:
+        # The last HTTP status came from the primary. Omit transport details.
+        raise RuntimeError(f"{basename}: alternate failed after HTTP 403") from None
+
+
 def inputs(version):
     for line in (HERE / "sources.lock").read_text().splitlines():
         digest, url = line.split()
-        path = Path(url.rsplit("/", 1)[1])
+        path = Path(urlsplit(url).path.rsplit("/", 1)[-1])
         if version and not path.name.startswith(("pefile-", f"av-16.0.1-cp{version}-")):
             continue
-        with (
-            urllib.request.urlopen(url, timeout=90) as response,
-            path.open("xb") as out,
-        ):
+        response, used_alternate = _open_locked_input(url, path.name)
+        with response, path.open("xb") as out:
             shutil.copyfileobj(response, out)
         verify(path, digest)
+        if used_alternate:
+            print(f"{path.name}: verified alternate after HTTP 403")
         if path.name.startswith("pefile-"):
             sys.path.insert(0, str(path.resolve()))
 
