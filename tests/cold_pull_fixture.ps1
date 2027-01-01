@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $env:PATH = ''
 $env:RUNNER_ENVIRONMENT = 'github-hosted'
+$env:GITHUB_STEP_SUMMARY = $null  # Simulated failures must stay out of the runner summary.
 $env:DOCKER_HOST = $env:DOCKER_CONTEXT = $null
 function Start-Sleep { param($Seconds) $state.sleeps += $Seconds }
 function docker {

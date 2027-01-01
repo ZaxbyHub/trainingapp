@@ -89,6 +89,7 @@ jobs:
           if errorlevel 1 exit /b 1
           "%HNSW_PYTHON%" -I -B scripts\ci\windows-container\hnsw.py "${{ matrix.python }}" ..\hnsw
           exit /b %errorlevel%
+      # Retry the pinned Docker Hub pull for up to four attempts, with backoff of 30, 60 and 90 seconds.
       - name: Require cold Docker store
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
