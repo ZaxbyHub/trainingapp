@@ -46,6 +46,11 @@ keep the query string and discard the fragment.
 
 ### Pack-only feed with a review step
 
+**This feed omits the `app` entries.** If you replace a shared feed at the
+same URL with this pack-only output, Desktop stops showing application update
+notices. To keep those notices, include the application updates using the
+[manual publishing steps](#manual-publishing-including-application-updates) below.
+
 Use Node 24 and a checkout with the locked `desktop` dependencies already
 installed. Run both commands from the repository root in private staging.
 Put the completed pack archives in `release`. The assembler reads regular

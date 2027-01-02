@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import {
+import fs, {
   existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { registerHooks, createRequire } from 'node:module';
+import { registerHooks, createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { writeNewFiles } from './pack-feed.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
@@ -139,6 +141,37 @@ function checkedFeed(f) {
   assert.equal(checker.verifyPackFeedSignature(bytes, readFileSync(f.final + '.sig'), f.trusted).ok, true);
   return feed;
 }
+
+test('second write failure removes both new feed files', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-feed-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const feed = join(dir, 'pack-feed.json');
+  const signature = feed + '.sig';
+  const bytes = Buffer.from('reviewed feed');
+  const outputs = [[feed, bytes], [signature, Buffer.from('signature')]];
+
+  const write = fs.writeFileSync;
+  let writes = 0;
+  const fault = t.mock.method(fs, 'writeFileSync', (fd, ...args) => {
+    if (typeof fd === 'number' && ++writes === 2) {
+      assert.deepEqual(readFileSync(feed), bytes);
+      assert.equal(readFileSync(signature).length, 0);
+      throw Object.assign(new Error('simulated signature write failure'), { code: 'EIO' });
+    }
+    return write(fd, ...args);
+  });
+  try {
+    // The writer imports the named builtin. Keep the mock strictly synchronous.
+    syncBuiltinESMExports();
+    assert.throws(() => writeNewFiles(outputs), { message: 'simulated signature write failure' });
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(writes, 2);
+  assert.equal(existsSync(feed), false);
+  assert.equal(existsSync(signature), false);
+});
 
 test('sign refuses added archive', async (t) => {
   const f = await fixture(t);
