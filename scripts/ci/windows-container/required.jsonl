@@ -1293,6 +1293,7 @@
 ["tests.test_ci_paths", "test_desktop_runner_census_negative_control"]
 ["tests.test_ci_paths", "test_desktop_runner_census_shipped_tree"]
 ["tests.test_ci_paths", "test_expected_wiring_is_complete"]
+["tests.test_ci_paths", "test_harness_contracts_runs_pack_feed_publisher_suites"]
 ["tests.test_ci_paths", "test_job_wiring_and_polarity[conformance.yml]"]
 ["tests.test_ci_paths", "test_job_wiring_and_polarity[test.yml]"]
 ["tests.test_ci_paths", "test_job_wiring_and_polarity[web-ui.yml]"]

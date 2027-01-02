@@ -3,9 +3,9 @@
 # filters do not all trigger on — bench/** (the harness runners) and
 # scripts/** (the shared kill wrapper). It also covers web_ui/scripts/** and
 # .github/workflows/** + pins.json (the action-pin record), which
-# desktop-build.yml triggers on too (issue #507). This workflow runs
-# exactly those specs whenever a governed subject or the specs themselves
-# change, so the guards are never inert on the surface they govern.
+# desktop-build.yml triggers on too (issue #507). The pack feed publisher
+# uses Node's test runner directly, so changes to its scripts, schemas or
+# Desktop verifier also run both publisher suites after the locked install.
 #
 # Informational-tier today: the desktop suite runs in desktop-build's
 # informational workflow, and merge-blocking promotion of the contract suite
@@ -19,6 +19,13 @@ on:
     paths:
       - 'bench/**'
       - 'scripts/**'
+      - '.nvmrc'
+      - 'contracts/pack.schema.json'
+      - 'contracts/pack-feed.schema.json'
+      - 'contracts/store.schema.sql'
+      - 'desktop/main/update-checker.ts'
+      - 'desktop/main/backend/packs/pack-archive-rules.ts'
+      - 'desktop/main/backend/packs/pack-size-limits.ts'
       - 'web_ui/scripts/**'
       - '.github/workflows/**'
       - 'desktop/src/__tests__/harness-*.test.ts'
@@ -31,6 +38,13 @@ on:
     paths:
       - 'bench/**'
       - 'scripts/**'
+      - '.nvmrc'
+      - 'contracts/pack.schema.json'
+      - 'contracts/pack-feed.schema.json'
+      - 'contracts/store.schema.sql'
+      - 'desktop/main/update-checker.ts'
+      - 'desktop/main/backend/packs/pack-archive-rules.ts'
+      - 'desktop/main/backend/packs/pack-size-limits.ts'
       - 'web_ui/scripts/**'
       - '.github/workflows/**'
       - 'desktop/src/__tests__/harness-*.test.ts'
@@ -67,6 +81,11 @@ jobs:
 
       - name: Install desktop dependencies
         run: npm --prefix desktop ci --no-audit --no-fund
+
+      - name: Pack feed publisher tests
+        run: >-
+          node --test --test-concurrency=1 --test-reporter=tap
+          scripts/assemble-pack-feed.test.mjs scripts/pack-feed-review.test.mjs
 
       - name: Harness contract guards (kill wrapper, parse, runner seams, pin precision)
         # Filename filters, not a fixed file list (final-critic): any future
