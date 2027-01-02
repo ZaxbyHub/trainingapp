@@ -44,6 +44,57 @@ Attach both `pack-feed.json` and `pack-feed.json.sig` to the same release. Clien
 the companion URL by appending `.sig` to the configured URL's path before redirects. They
 keep the query string and discard the fragment.
 
+### Pack-only feed with a review step
+
+**This feed omits the `app` entries.** If you replace a shared feed at the
+same URL with this pack-only output, Desktop stops showing application update
+notices. To keep those notices, include the application updates using the
+[manual publishing steps](#manual-publishing-including-application-updates) below.
+
+Use Node 24 and a checkout with the locked `desktop` dependencies already
+installed. Run both commands from the repository root in private staging.
+Put the completed pack archives in `release`. The assembler reads regular
+top-level `.zip` files (case-insensitive) in filename order. Each archive
+must fit in 512 MiB and contain a root `pack.json` of at most 5 MiB. This
+step checks the archive metadata and manifest. Verify document contents and
+installation separately. For browser clients, also observe the 50 MiB limit
+below. The feed schema rejects dots and underscores in pack IDs, including
+IDs in `supersedes`, even when the manifest allows them.
+
+Choose the HTTPS directory where clients will download the ZIPs. Omit
+credentials, query strings and fragments. The tool encodes each original
+filename as one URL segment. Supply an explicit generation time. By default,
+each entry uses its manifest's `published_at`. To publish the entire set with
+one date, add `--published-at` and an RFC 3339 timestamp.
+
+```bash
+node scripts/assemble-pack-feed.mjs --packs release --base-url https://updates.example.test/v1/ --generated-at 2027-01-01T00:00:00Z --out draft.json
+```
+
+**Stop and review `draft.json`.** Check the pack IDs, versions, generation
+and publication times, `supersedes` lists, HTTPS destinations, ZIP sizes and
+SHA-256 digests. Confirm that every intended pack is present. Keep the
+unsigned draft private. Move the reviewed draft and the same ZIPs to the
+offline signing environment and keep the directory unchanged during signing.
+
+Replace `KEY_PATH` with the path to the offline Ed25519 private key and
+`KEY_ID` with its trusted publisher ID (see ADR-0010 §4 for custody).
+
+```bash
+node scripts/sign-pack-feed.mjs --draft draft.json --packs release --private-key KEY_PATH --key-id KEY_ID --out pack-feed.json
+```
+
+The signer rebuilds the inventory and checks it against the draft before
+reading the key. The release owner chooses the destination and dates.
+Both commands refuse to overwrite files. Each feed must fit in 5 MiB.
+The final `pack-feed.json` and `pack-feed.json.sig` are separate writes.
+An interruption can leave a partial pair. In that case, start again with
+fresh output paths. Publish only after signing succeeds and you have
+checked both files. The commands do not upload anything. Serve the ZIPs
+unchanged at the reviewed URLs and stage the feed and companion together.
+
+### Manual publishing, including application updates
+
 1. Build the artifacts (installer, pack zips) and compute digests:
    `sha256sum <artifact>` (lowercase hex, 64 chars).
 2. Sign each digest with the release signing key (offline store; see ADR-0010 §4 for custody):

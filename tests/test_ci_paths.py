@@ -234,7 +234,9 @@ def test_python_empty_diff_fails_open():
         # of the 15 rows after its old place down by one; required.jsonl lists
         # the current IDs, so change it with any reorder here.
         pytest.param(
-            "conformance", [".github/workflows/desktop-build.yml"], True,
+            "conformance",
+            [".github/workflows/desktop-build.yml"],
+            True,
             id="conformance-files21-True",
         ),
     ],
@@ -375,7 +377,8 @@ def test_perf_thresholds_stages_verified_embeddings_before_pytest():
     index = staged[0]
     assert "if" not in steps[index] and not steps[index].get("continue-on-error")
     (suite,) = [
-        i for i, step in enumerate(steps)
+        i
+        for i, step in enumerate(steps)
         if step.get("run", "").startswith("python -m pytest ")
     ]
     assert install < index < suite
@@ -676,6 +679,49 @@ _AUDIT_GUARD_ROSTER = [
     "tests/test_qualification_windows_preflight.py",
     "tests/test_qualification_suite_receipts.py",
 ]
+
+
+def test_harness_contracts_runs_pack_feed_publisher_suites():
+    """The desktop Vitest filters cannot discover the publisher's root Node suites."""
+    wf = _load_workflow("harness-contracts.yml")
+    triggers = wf[True]  # PyYAML parses the unquoted key "on" as True.
+    inputs = {
+        "scripts/**",
+        ".github/workflows/**",
+        ".nvmrc",
+        "contracts/pack.schema.json",
+        "contracts/pack-feed.schema.json",
+        "contracts/store.schema.sql",
+        "desktop/main/update-checker.ts",
+        "desktop/main/backend/packs/pack-archive-rules.ts",
+        "desktop/main/backend/packs/pack-size-limits.ts",
+        "desktop/package.json",
+        "desktop/package-lock.json",
+    }
+    assert "master" in triggers["push"]["branches"]
+    for event in ("push", "pull_request"):
+        paths = triggers[event]["paths"]
+        missing = inputs - set(paths)
+        assert not missing, f"{event} misses publisher inputs: {missing}"
+        exclusions = [path for path in paths if path.startswith("!")]
+        assert not exclusions, f"Check publisher coverage for exclusions: {exclusions}"
+
+    job = wf["jobs"]["harness-contracts"]
+    steps = job["steps"]
+    runs = [step.get("run") for step in steps]
+    # Match the whole parsed command. A comment or echo can name both files.
+    command = (
+        "node --test --test-concurrency=1 --test-reporter=tap "
+        "scripts/assemble-pack-feed.test.mjs scripts/pack-feed-review.test.mjs"
+    )
+    assert runs.count(command) == 1, "Harness Contracts must run both pack feed suites"
+    publisher = runs.index(command)
+    install = runs.index("npm --prefix desktop ci --no-audit --no-fund")
+    assert install < publisher
+    for scope in (job, steps[install], steps[publisher]):
+        assert "if" not in scope, "The publisher check must run on every change"
+        assert not scope.get("continue-on-error"), "Publisher failures must fail CI"
+    assert steps[publisher].get("working-directory", ".") == "."
 
 
 def test_desktop_build_store_interop_parity_step_skips_packtool_setup():
